@@ -23,12 +23,30 @@ param(
     # -Profile 是 -InputFile 的别名，子任务配置里统一写 Profile
     [string]$Profile = '',
     [ValidateSet('uia', 'annotated', 'template')][string]$Mode = 'uia',
-    [string]$Log = ''
+    [string]$Log = '',
+    [int]$WorkspaceProcess = 0,
+    [long]$WorkspaceStarted = 0,
+    [int]$WorkspaceHost = 0,
+    [long]$WorkspaceHostStarted = 0
 )
 
 if ($Mode -in @('annotated', 'template') -and -not $InputFile) { $InputFile = $Profile }
 
 $ErrorActionPreference = 'Stop'
+function Assert-WorkspaceTarget {
+    if (-not $WorkspaceProcess) { return }
+    if ($Mode -eq 'uia' -or $WorkspaceProcess -le 0 -or $WorkspaceHost -le 0) { throw '独立回放目标无效。' }
+    $owner = [Diagnostics.Process]::GetProcessById($WorkspaceHost)
+    try {
+        if ($owner.HasExited -or $owner.StartTime.ToUniversalTime().Ticks -ne $WorkspaceHostStarted) { throw '工作区后台已改变。' }
+        $launcher = [Diagnostics.Process]::GetProcessById($WorkspaceProcess)
+        try {
+            if ($launcher.HasExited -or $launcher.StartTime.ToUniversalTime().Ticks -ne $WorkspaceStarted -or
+                $launcher.SessionId -ne $owner.SessionId) { throw '回放父进程已改变。' }
+        } finally { $launcher.Dispose() }
+    } finally { $owner.Dispose() }
+}
+Assert-WorkspaceTarget
 $script:ReplayRunId = if ($env:YOMORI_GUI_REPLAY_ID -cmatch '\A[0-9a-f]{12}\z') { $env:YOMORI_GUI_REPLAY_ID } else { [Guid]::NewGuid().ToString('N').Substring(0, 12) }
 $script:ReplayFallbackLog = Join-Path ([System.IO.Path]::GetTempPath()) 'Yomori-GuiReplay.log'
 $script:ReplayLogUnavailable = $false
@@ -250,6 +268,7 @@ function Find-Window($titleContains, $processName) {
         [System.Windows.Automation.TreeScope]::Children,
         [System.Windows.Automation.Condition]::TrueCondition)
     foreach ($w in $windows) {
+        if ($WorkspaceProcess -and $w.Current.ProcessId -ne $WorkspaceProcess) { continue }
         $proc = ''
         try { $proc = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName } catch {}
         if ($Mode -eq 'uia') {
@@ -374,6 +393,7 @@ $stepCount = if ($Mode -eq 'uia') { @($doc.actions).Count } else { @($doc.steps)
 Write-RplLog ('开始回放（' + $Mode + '）：' + $InputFile + '（' + $stepCount + ' 步）；日志：' + $Log)
 $window = Find-Window $title $proc
 if ($null -eq $window) {
+    if ($WorkspaceProcess) { throw '未找到本次启动的父程序窗口。' }
     Write-RplLog ('✗ 找不到目标窗口：标题含「' + $title + '」/ 进程含「' + $proc + '」。请先运行录制时那个程序。')
     # 顺手把当前会话的顶层窗口列出来：跨账户/跨会话时最常见的原因就是
     # 「窗口在，但归另一个进程（launcher/壳）所有」，没有这份清单只能靠猜。
@@ -405,6 +425,8 @@ function Describe-Window([IntPtr]$hwnd) {
 }
 
 $targetHwnd = [IntPtr]$window.Current.NativeWindowHandle
+Assert-WorkspaceTarget
+if ($WorkspaceProcess -and [GuiRplNative]::PidOf($targetHwnd) -ne $WorkspaceProcess) { throw '回放窗口已改变。' }
 $focused = [GuiRplNative]::Focus($targetHwnd)
 if (-not $focused) {
     # 不当场放弃：mouse_event 注入的点击落在**光标下面那个窗口**上，跟"谁是前台"无关。
@@ -415,7 +437,10 @@ else { Write-RplLog '目标窗口已在前台。' }
 
 function Assert-ClickPoint([IntPtr]$hwnd, [int]$x, [int]$y, [string]$stage) {
     $targetPid = [GuiRplNative]::PidOf($hwnd)
+    Assert-WorkspaceTarget
     $root = [GuiRplNative]::RootAt($x, $y)
+    if ($WorkspaceProcess -and ($targetPid -ne $WorkspaceProcess -or $root -ne $hwnd -or
+        [GuiRplNative]::GetForegroundWindow() -ne $hwnd)) { throw '当前窗口或落点已改变，取消本次回放。' }
     if ($root -eq $hwnd) { return $true }
     $rootPid = if ($root -eq [IntPtr]::Zero) { 0 } else { [GuiRplNative]::PidOf($root) }
     if ($rootPid -ne $targetPid) {
@@ -464,6 +489,7 @@ if ($Mode -eq 'annotated') {
         $nowAspect = [double]$probe.Width / [double]$probe.Height
         $drift = [Math]::Abs($nowAspect - $markedAspect) / $markedAspect
         if ($drift -gt 0.02) {
+            if ($WorkspaceProcess) { throw '回放窗口宽高比与标注不符。' }
             Write-RplLog ('⚠ 宽高比不一致（差 {0:P1}）：截图 {1:F3} / 当前窗口 {2:F3}。界面很可能已重排，比例坐标不一定落在原控件上。' -f $drift, $markedAspect, $nowAspect)
         }
     }

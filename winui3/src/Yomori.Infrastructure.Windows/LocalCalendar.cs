@@ -235,6 +235,16 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             var children = new List<Child>();
             foreach (var child in task.Subtasks.Where(c => c.Enabled))
             {
+                if (child.Kind == SubtaskConfig.GuiClickKind)
+                {
+                    if (channel.Length != 0 || string.IsNullOrEmpty(child.Id) || children.Any(c => c.Id == child.Id) ||
+                        task.Subtasks.Count(s => s.Id == child.Id) != 1 || !_workspace.AllowReplay)
+                        throw new InvalidOperationException("回放只支持单独授权的本机脚本和唯一子任务。");
+                    var replay = DescribeReplay(item, child);
+                    if (!_replays.Contains(replay)) throw new InvalidOperationException("请重新核对回放配置和父程序并授权。");
+                    children.Add(new(child.Id, child.Name, child.ProfilePath, child.DelaySeconds, Locator: child.Locator, Fingerprint: replay.Digest));
+                    continue;
+                }
                 if (child.Kind != SubtaskConfig.ScriptKind ||
                     children.Any(c => c.Id == child.Id) || child.Name.Length > 120 || child.Id.Length > 64)
                     throw new InvalidOperationException("子任务仅支持有唯一标识的脚本。");

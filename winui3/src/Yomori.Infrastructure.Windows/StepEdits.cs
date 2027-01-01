@@ -31,6 +31,19 @@ public sealed partial class LocalCalendar
                 target.Args = args;
             }
         }
+        else if (method == "save-replay")
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl) || seconds is not (>= 0 and <= 3600) ||
+                enabled == null || destination is not (0 or 1)) throw new InvalidOperationException("请核对回放方式、名称和延时。");
+            var replay = child == null ? new SubtaskConfig() : items.SingleOrDefault(s => s.Id == child && s.Kind == SubtaskConfig.GuiClickKind)
+                ?? throw new InvalidOperationException("原回放子任务已改变。");
+            replay.Name = name.Trim();
+            replay.Enabled = enabled.Value;
+            replay.DelaySeconds = seconds.Value;
+            replay.Locator = destination == 0 ? "annotated" : "template";
+            replay.ProfilePath = Workspace.ReplayLeaf(executable, ".json");
+            if (child == null) items.Add(replay);
+        }
         else if (method == "task-log")
         {
             if (enabled == null) throw new InvalidOperationException("请选择是否读取日志。");

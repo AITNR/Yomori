@@ -2,17 +2,17 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 47, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 48, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
 public sealed record Welcome(Guid Workspace, int Major, int Minor, Guid Epoch, int Pid, string[] Capabilities, string? Error, string? Build = null);
 public sealed record Cursor(Guid Epoch, long Sequence);
 public sealed record TaskPaths(string? Program, string? Log, bool Changed);
-public sealed record ArgumentView(string Program, string Text, bool Approved);
-public sealed record ChildInfo(string Id, string Name, bool Enabled, string Kind, int DelaySeconds, string? Executable);
+public sealed record ArgumentView(string Program, string Text, bool Approved, Guid? Confirmation = null);
+public sealed record ChildInfo(string Id, string Name, bool Enabled, string Kind, int DelaySeconds, string? Executable, string? Locator = null);
 public sealed record LogSettings(string Encoding, string View, string Keywords, bool FollowTail);
 public sealed record TaskInfo(string Id, string Name, bool Enabled, long Version, string? Executable,
     ChildInfo[]? Children = null, int TimeoutMinutes = 0, string? Log = null, LogSettings? LogOptions = null, string TimeoutAction = "kill_and_continue", string WaitMode = "direct_process", string? MonitorProgram = null, string? MonitorKeyword = null);

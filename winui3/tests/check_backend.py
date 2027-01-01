@@ -286,6 +286,8 @@ def close():
 try:
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-replay"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-local", "--allow-replay", "--allow-mcp-write"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-agent-repair"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-auto-connect"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-auto-connect", "--allow-agent"], timeout=12).returncode == 2
@@ -884,6 +886,43 @@ try:
     close()
     print("PASS real timeout cleanup and continuation, timeout policy undo", flush=True)
     boot()
+    replay = dict(Target=timed_task, Name="回放", Executable="plan.json", Seconds=2, Enabled=True, Destination=0)
+    local_edit("save-replay", **dict(replay, Executable="../plan.json"), error="rejected")
+    change = uuid.uuid4().hex
+    local_edit("save-replay", **replay, op=change)
+    projected = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)
+    gui, = projected["Children"]
+    assert gui["Kind"] == "gui_click" and gui["Locator"] == "annotated" and gui["Executable"] == "plan.json"
+    call("preview-replay", Target=timed_task, Child=gui["Id"], Channel="", error="denied")
+    prior_count = count()
+    local_edit("start", Target=timeout_slot, error="rejected")
+    assert count() == prior_count
+    close()
+    media = package / "agent-rust" / "gui"
+    media.mkdir(parents=True, exist_ok=True)
+    for leaf in ("GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs"):
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "tools" / leaf, media / leaf)
+    command.append("--allow-replay")
+    boot()
+    view = call("snapshot")["Snapshot"]
+    selection = dict(Revision=view["Revision"], Target=timed_task, Channel="", Child=gui["Id"])
+    replay_path = scripts / "plan.json"
+    for invalid in [dict(version=2), dict(version=2, window=dict(process="Other"), steps=[dict(kind="annotated", xRel=0, yRel=0)]),
+                    dict(version=2, window=dict(process="HostWorker"), steps=[dict(kind="annotated", xRel=1, yRel=0)])]:
+        replay_path.write_text(json.dumps(invalid))
+        call("preview-replay", **selection, error="invalid")
+    replay_path.write_text(json.dumps(dict(version=2, window=dict(process="HostWorker"), steps=[dict(kind="annotated", xRel=.3, yRel=.4)])))
+    offer = call("preview-replay", **selection)["Arguments"]
+    assert not offer["Approved"] and offer["Program"] == "HostWorker.exe"
+    # The next Control process cannot use the offer issued to a different PID.
+    call("grant-replay", **selection, Instance=offer["Confirmation"], Enabled=True, error="invalid")
+    call("grant-replay", **selection, Enabled=False)
+    assert count() == prior_count
+    close()
+    command.remove("--allow-replay")
+    boot()
+    local_edit("undo", Target=change)
+    print("PASS unapproved GUI subtask denied before parent launch and undo", flush=True)
     watch = dict(Target=timed_task, Name="process_name", Executable="HostWorker.exe")
     local_edit("wait-mode", **watch, error="rejected")
     local_edit("wait-mode", **dict(watch, Executable="../HostWorker.exe"), Enabled=True, error="rejected")

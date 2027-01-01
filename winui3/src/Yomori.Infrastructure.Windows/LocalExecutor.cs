@@ -86,11 +86,60 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             var timer = Stopwatch.StartNew();
             log.Record(work, index, "started", child: child);
             Completion result;
-            try { result = await RunProcessAsync(work.Batch, child.File, child.Args, 2, stop); }
+            try
+            {
+                result = child.Locator == null ? await RunProcessAsync(work.Batch, child.File, child.Args, 2, stop)
+                    : await ReplayAsync(work.Batch, step, child, parent, stop);
+            }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { log.Record(work, index, "uncertain", timer.ElapsedMilliseconds, child: child); throw; }
             log.Record(work, index, result.State, timer.ElapsedMilliseconds, result.ExitCode, child);
             if (result.State == "uncertain") throw new InvalidOperationException("无法确认子任务清理结果。");
+            if (child.Locator != null && result.State != "completed" && !stop.IsCancellationRequested)
+                throw new InvalidOperationException("本机回放未完成，请检查原进程和回放记录。");
+        }
+    }
+    private async Task<Completion> ReplayAsync(string batch, Launch step, Child child, Process parent, CancellationToken stop)
+    {
+        if (step.File == null || child.Locator == null || parent.HasExited || child.Fingerprint == null)
+            return new("failed", null, "回放目标已退出或授权无效。");
+        using var files = new Workspace.ReplayFiles(workspace, step.File, child.File, child.Locator);
+        if (files.Digest != child.Fingerprint || workspace.ApprovedPath(workspace.ProgramKey(step.File)) != step.File || parent.HasExited)
+            return new("failed", null, "回放文件或父进程已改变。");
+        var shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        using var host = Process.GetCurrentProcess();
+        using var replay = new Process { StartInfo = new ProcessStartInfo(shell)
+        {
+            CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(files.Script)!
+        } };
+        var replayLog = Path.Combine(workspace.Root, "logs", batch + ".replay.log");
+        Workspace.CheckPath(Path.GetDirectoryName(replayLog)!);
+        Workspace.CheckPath(replayLog);
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-File", files.Script, "-Mode", child.Locator,
+            "-InputFile", files.Profile, "-WorkspaceProcess", parent.Id.ToString(), "-WorkspaceStarted",
+            parent.StartTime.ToUniversalTime().Ticks.ToString(), "-WorkspaceHost", host.Id.ToString(), "-WorkspaceHostStarted",
+            host.StartTime.ToUniversalTime().Ticks.ToString(), "-Log", replayLog })
+            replay.StartInfo.ArgumentList.Add(arg);
+        stop.ThrowIfCancellationRequested();
+        if (!replay.Start()) return new("failed", null, "无法启动随包回放组件。");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        limit.CancelAfter(TimeSpan.FromMinutes(2));
+        try
+        {
+            log.Remember(batch, replay);
+            await replay.WaitForExitAsync(limit.Token);
+            return replay.ExitCode == 0 ? new("completed", 0, null) : new("failed", replay.ExitCode, "回放未完成，请检查目标窗口和标注。");
+        }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested)
+        { return new(stop.IsCancellationRequested ? "stopped" : "timeout", null, null); }
+        finally
+        {
+            if (!replay.HasExited)
+            {
+                try { replay.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (replay.HasExited) { }
+                await replay.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            }
         }
     }
     // An observation is never a grant to stop the matching process. Only the launcher

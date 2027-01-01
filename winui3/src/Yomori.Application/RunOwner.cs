@@ -2,7 +2,7 @@ using Yomori.Domain.Runs;
 
 namespace Yomori.Backend;
 
-public sealed record Child(string Id, string Name, string File, int DelaySeconds, string Args = "");
+public sealed record Child(string Id, string Name, string File, int DelaySeconds, string Args = "", string? Locator = null, string? Fingerprint = null);
 public sealed record LogSource(string Encoding, string View, string[] Keywords, bool FollowTail, string Preset, string Pattern);
 public sealed record Launch(string? File, int TimeoutMinutes, int WaitSeconds, string Name, IReadOnlyList<Child> Children, string? Log = null, string Args = "", LogSource? Source = null, string TimeoutAction = "kill_and_continue", string WaitMode = "direct_process", string? MonitorPath = null, string? MonitorKeyword = null);
 public sealed record Work(string Batch, string Slot, string Claim, IReadOnlyList<Launch> Steps, string Channel, string? Generation, string? Command, bool TimeoutShots = false, bool ErrorShots = false,

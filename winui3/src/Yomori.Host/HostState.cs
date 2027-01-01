@@ -492,6 +492,12 @@ internal sealed partial class HostState : IDisposable
                 case "read-task-paths":
                     try { return new(id, Position, Paths: _calendar.Paths(c)); }
                     catch (InvalidOperationException ex) { return Failure(id, "stale", "paths", ex.Message, "请刷新并重新选择通道。"); }
+                case "preview-replay": case "grant-replay":
+                    if (!_workspace.AllowReplay || !_allowLocal || peer <= 0 || _config.WizardPending || c.Operation != Guid.Empty)
+                        return Failure(id, "denied", "replay", "未授权本机回放。", "请核对工作区后台启动选项。");
+                    if (_maintenance || _blocked || _active.HasValue || _packages.Busy || _inputOperation.HasValue) return Busy(id);
+                    try { return new(id, Position, Arguments: _calendar.Replay(c, peer)); }
+                    catch (InvalidOperationException error) { return Failure(id, "invalid", "replay", error.Message, "请重新检查回放文件。"); }
                 case "read-arguments": case "grant-arguments":
                     try
                     {
@@ -537,7 +543,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -563,7 +569,9 @@ internal sealed partial class HostState : IDisposable
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, _workspace.ProgramKey(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
-                    new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds, _workspace.ProgramKey(child.ScriptPath))).ToArray(),
+                    new ChildInfo(child.Id, child.Name, child.Enabled, child.Kind, child.DelaySeconds,
+                        child.Kind == "gui_click" ? Path.GetFileName(child.ProfilePath) : _workspace.ProgramKey(child.ScriptPath),
+                        child.Kind == "gui_click" ? child.Locator : null)).ToArray(),
                 t.Task.TimeoutMinutes, t.Task.ExternalLogActive ? _workspace.LogKey(t.Task.ExternalLogPath) : null,
                 new LogSettings(t.Task.ExternalLogEncoding, t.Task.ExternalLogView, t.Task.ExternalLogKeywordsText,
                     t.Task.ExternalLogFollowTail), t.Task.TimeoutAction, t.Task.WaitMode,
@@ -666,7 +674,7 @@ internal sealed partial class HostState : IDisposable
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,

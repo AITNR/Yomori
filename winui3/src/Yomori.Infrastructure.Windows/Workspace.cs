@@ -5,10 +5,11 @@ namespace Yomori.Backend.Windows;
 
 // No directory supplied by the client is ever resolved here. Preview roots are separate
 // from the application's AppPaths, even when launched from a portable installation.
-public sealed class Workspace : IDisposable
+public sealed partial class Workspace : IDisposable
 {
     private readonly FileStream _lock;
     private readonly Dictionary<string, FileStream> _authorized = new(StringComparer.OrdinalIgnoreCase);
+    public bool AllowReplay { get; init; }
     public string Root { get; }
     public string Scripts => Path.Combine(Root, "scripts");
     internal string Packages => Path.Combine(Scripts, "packages");
