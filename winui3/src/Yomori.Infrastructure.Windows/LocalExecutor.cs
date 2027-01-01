@@ -56,7 +56,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(work.Batch, step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword, step.Children));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
@@ -198,7 +198,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
 
     private async Task<Completion> RunProcessAsync(string batch, string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task<Completion?>>? children = null, string timeoutAction = TimeoutActions.StopAll,
-        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null)
+        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null, IReadOnlyList<Child>? steps = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
@@ -217,13 +217,35 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         {
             UseShellExecute = false, Arguments = arguments, WorkingDirectory = Path.GetDirectoryName(path)!
         }};
+        // A prior script or wait can outlive preflight. Hold the approved inputs through
+        // process creation, then independently pin them again when each replay fires.
+        List<Workspace.ReplayFiles>? pins = null;
         try
         {
+            if (steps != null)
+            {
+                foreach (var child in steps)
+                {
+                    if (child.Locator == null) continue;
+                    stop.ThrowIfCancellationRequested();
+                    Workspace.ReplayFiles pin;
+                    try { pin = new(workspace, path, child.File, child.Locator); }
+                    catch (InvalidOperationException) { return new("failed", null, "无法核对回放文件，未启动父程序。请检查文件并重新授权。"); }
+                    (pins ??= []).Add(pin);
+                    if (pin.Digest != child.Fingerprint)
+                        return new("failed", null, "回放文件已改变，未启动父程序。请重新核对并授权。");
+                }
+            }
+            stop.ThrowIfCancellationRequested();
             if (!process.Start()) return new("failed", null, "无法启动目标。");
         }
         catch (System.ComponentModel.Win32Exception e)
         {
             return new("failed", null, $"启动本机程序失败，系统错误 {e.NativeErrorCode}。");
+        }
+        finally
+        {
+            if (pins != null) foreach (var pin in pins) pin.Dispose();
         }
         try { log.Remember(batch, process); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or

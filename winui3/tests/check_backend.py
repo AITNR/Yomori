@@ -451,7 +451,23 @@ def replay_checks(timed_task, timeout_slot, marker):
         pid = int(starts.read_text().splitlines()[-1])
         subprocess.run(["pwsh", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 1}};exit 0"],
                        check=True, timeout=10)
+        if local_replay:
+            wait_op = uuid.uuid4().hex
+            local_edit("append-wait", Target=timeout_slot, Seconds=3, Destination=0, Enabled=True, op=wait_op)
+            selection.update(Revision=call("snapshot")["Snapshot"]["Revision"])
+            waiting = local_edit("start", Target=timeout_slot)["Run"]
+            profile(dict(action, ms=25))
+            try:
+                blocked = until(lambda: call("operation", Operation=waiting["Operation"])["Run"],
+                                lambda r: r["State"] != "running", 20)
+                assert blocked["State"] == "failed" and "未启动父程序" in blocked["Reason"], blocked
+                assert count() == prior_count + 1
+            finally:
+                profile(action)
+            print("PASS changed replay during pre-connect wait blocked before parent start", flush=True)
         assert not confirmation("grant-replay", Enabled=False)["Arguments"]["Approved"]
+        if local_replay:
+            local_edit("undo", Target=wait_op)
         print("PASS same-client approval, file replacement, single use, replay failure stops owned parent", flush=True)
     finally:
         finish.touch()
@@ -534,6 +550,60 @@ def sky_checks(imported):
     command.remove("--allow-graphics")
     sky_config.write_bytes(before_review)
     print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
+
+
+def concurrent_control_checks():
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    initial = call("snapshot")["Snapshot"]
+    epoch = initial["Position"]["Epoch"]
+    settings = initial["Settings"]
+    barrier = threading.Barrier(5, timeout=20)
+    def read_many(index):
+        with subprocess.Popen([str(client), workspace, "view-requests", epoch], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, encoding="utf8") as viewer:
+            watchdog = threading.Timer(120, viewer.kill)
+            watchdog.start()
+            try:
+                revision = settings["Revision"]
+                samples = []
+                for i in range(1020):
+                    if i == 20:
+                        barrier.wait()
+                    start = time.perf_counter_ns()
+                    viewer.stdin.write('{"Method":"snapshot"}\n')
+                    viewer.stdin.flush()
+                    line = viewer.stdout.readline()
+                    elapsed = time.perf_counter_ns() - start
+                    reply = json.loads(line)
+                    assert not reply["Error"] and reply["Position"]["Epoch"] == epoch
+                    current = reply["Snapshot"]["Settings"]
+                    assert current["Revision"] >= revision
+                    revision = current["Revision"]
+                    delta = revision - settings["Revision"]
+                    assert current["Notifications"] == (settings["Notifications"] ^ bool(delta % 2))
+                    if i >= 20:
+                        samples.append(elapsed)
+                viewer.stdin.close()
+                assert viewer.wait(10) == 0
+                return dict(client=index, changes=delta, samples_ns=samples)
+            finally:
+                watchdog.cancel()
+                if viewer.poll() is None:
+                    viewer.kill()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        reads = [pool.submit(read_many, i) for i in range(4)]
+        barrier.wait()
+        for i in range(8):
+            write("settings", settings["Revision"] + i, Enabled=settings["Notifications"] ^ (i % 2 == 0))
+        results = [future.result() for future in reads]
+    after = call("snapshot")["Snapshot"]
+    assert after["Position"]["Epoch"] == epoch and after["Settings"]["Revision"] == settings["Revision"] + 8
+    assert after["Settings"]["Notifications"] == settings["Notifications"]
+    timings = sorted(t for r in results for t in r["samples_ns"])
+    (build / "concurrent-control.json").write_text(json.dumps(dict(epoch=epoch, host=process.pid, clients=results)))
+    print("PASS concurrent snapshots", len(timings), "settings writes 8 p50_ms", timings[1999] / 1e6, "p95_ms", timings[3799] / 1e6,
+          "max_ms", timings[-1] / 1e6, flush=True)
 
 
 def locked_terminal_check():
@@ -746,6 +816,7 @@ try:
         task = local_edit("save-task", Name="replay fixture", Executable="HostWorker.exe")["ObjectId"]
         slot = local_edit("save-slot", Name=task)["ObjectId"]
         archive_checks(task, slot)
+        concurrent_control_checks()
         close()
         replay_checks(task, slot, scripts / "ui-lifecycle.flag")
         close()
