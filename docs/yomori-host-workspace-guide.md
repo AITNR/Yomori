@@ -68,7 +68,7 @@ $id
 .\client\Yomori.Control.exe $id notices
 ```
 
-- 接入失败时，先核对编号、当前 Windows 账户、完整包目录和后台版本。不要删除 .host.lock 或操作记录。升级或回退前退出所有同包工作区，备份整份工作区目录，保留上一版完整包。
+- 接入失败时，先核对编号、当前 Windows 账户、完整包目录和后台版本。不要删除 .host.lock 或操作记录。升级或回退前退出所有同包工作区，备份整份工作区目录，保留上一版完整包。安装中断后先确认安装器已退出，再用已核验的完整安装包覆盖原目录，检查后台和控制端版本一致后再接入。
 - 代理中断后，在核实弹窗查看未决通道、原命令和原因。到原会话检查脚本进程与保存结果。新代理上线不会自动结算或重派旧命令。
 - 在单路显存直传窗口中选择「检查 Skydive 目标」，保持窗口位于前台，先关闭人工输入并结束任务。只显示此刻副会话的前台程序名和客户区尺寸，不共享窗口或开启 AI 控制。切换窗口、代理换代和传输中断会使检查失效。检查失败时可从本地 workspace.sky-check 和 workspace.sky-inspect 诊断中核对错误码。
 - 画面提示 20 秒未观察到新帧时，先检查桌面是否静止或最小化，再区分直传发布与本窗口呈现。后台不会因此重连或停止任务。排查时分别查看本地 ui-watchdog、workspace.progress.host-gate、workspace.agent、workspace.progress.gpu-publish 和 workspace.progress.presentation 记录。

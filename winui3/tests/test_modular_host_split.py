@@ -15,6 +15,14 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_interrupted_setup_rejects_local_runs_and_job_tokens(self):
+        from unittest.mock import patch
+        from check_workspace_rollback import interrupt_setup
+        for env in ({}, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
+                    {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted", "GH_TOKEN": "fixture"}):
+            with patch.dict("os.environ", env, clear=True), self.assertRaisesRegex(RuntimeError, "hosted rollback fixture"):
+                interrupt_setup(None, None, None)
+
     def test_replay_review_releases_gate_and_rechecks_before_grant(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8").split("async Task ReadReplayAsync", 1)[1]

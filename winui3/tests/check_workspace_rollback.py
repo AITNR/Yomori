@@ -98,8 +98,79 @@ def retire_portable(target, retired):
             time.sleep(min(.1 * (2 ** attempt), 1))
 
 
+def interrupt_setup(scratch, target, setup):
+    # Only the verified candidate on a disposable, elevated runner. Start suspended so
+    # no Inno child can outlive the private job. Never search for installers by name.
+    if os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('GH_TOKEN'):
+        raise RuntimeError('Installer interruption requires the hosted rollback fixture')
+    import _winapi
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    if (not __debug__ or not ct.windll.shell32.IsUserAnAdmin() or
+            scratch.resolve().parent != Path(os.environ['RUNNER_TEMP']).resolve() or
+            setup.resolve().parent != scratch / 'candidate' or target.resolve() != scratch / '工作区 installed'):
+        raise RuntimeError('Installer interruption requires the hosted rollback fixture')
+    kernel = ct.WinDLL('kernel32', use_last_error=True)
+    def bind(name, result, *args):
+        fn = getattr(kernel, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+    def check(ok):
+        if not ok:
+            raise ct.WinError(ct.get_last_error())
+    create = bind('CreateJobObjectW', wt.HANDLE, wt.LPVOID, wt.LPCWSTR)
+    assign = bind('AssignProcessToJobObject', wt.BOOL, wt.HANDLE, wt.HANDLE)
+    terminate = bind('TerminateJobObject', wt.BOOL, wt.HANDLE, wt.UINT)
+    resume = bind('ResumeThread', wt.DWORD, wt.HANDLE)
+    query = bind('QueryInformationJobObject', wt.BOOL, wt.HANDLE, ct.c_int, wt.LPVOID, wt.DWORD, wt.LPVOID)
+    # [InstallDelete] removes this legacy directory after the install checks and before copying files.
+    marker = target / 'agent' / 'obsolete.fixture'
+    marker.parent.mkdir()
+    marker.write_text('disposable')
+    log = scratch / 'interrupted-setup.log'
+    args = [str(setup), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS',
+            '/NOCLOSEAPPLICATIONS', f'/DIR={target}', f'/LOG={log}']
+    job = create(None, None)
+    check(job)
+    process = thread = None
+    assigned = False
+    try:
+        process, thread, pid, _ = _winapi.CreateProcess(str(setup), subprocess.list2cmdline(args), None, None,
+            False, 0x00000004, None, str(scratch), subprocess.STARTUPINFO())  # CREATE_SUSPENDED
+        check(assign(job, process))
+        assigned = True
+        check(resume(thread) == 1)
+        deadline = time.monotonic() + 90
+        while marker.exists():
+            if time.monotonic() >= deadline or _winapi.WaitForSingleObject(process, 5) == 0:
+                raise RuntimeError('Installer did not reach the replacement boundary')
+        assert _winapi.WaitForSingleObject(process, 0) == 258  # WAIT_TIMEOUT
+    finally:
+        try:
+            if assigned:
+                check(terminate(job, 73))
+                # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION has 4 LARGE_INTEGERs followed by 4 DWORDs.
+                counters = (wt.DWORD * 12)()
+                deadline = time.monotonic() + 15
+                while True:
+                    check(query(job, 1, ct.byref(counters), ct.sizeof(counters), None))
+                    if counters[10] == 0:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Installer process tree did not exit')
+                    time.sleep(.05)
+            elif process:
+                _winapi.TerminateProcess(process, 74)
+        finally:
+            for handle in (thread, process, job):
+                if handle:
+                    _winapi.CloseHandle(handle)
+    assert log.is_file() and not marker.exists() and counters[9] >= 2
+    print('PASS interrupted actual setup at legacy cleanup, isolated job drained', pid, counters[9], flush=True)
+
+
 def interrupt_replacement(scratch, target, data, old, new, installed):
-    # Simulate the exact on-disk boundary without terminating an installer or launching mixed files.
+    # Exercise the actual installer boundary and the exact mixed-file state separately.
     assert target.resolve().parent == scratch and data.parent.name == 'HostWorkspaces'
     def snapshot():
         return {p.relative_to(data): digest(p) for p in data.rglob('*') if p.is_file()}
@@ -115,6 +186,11 @@ def interrupt_replacement(scratch, target, data, old, new, installed):
                                       '/NOCLOSEAPPLICATIONS', f'/DIR={target}', f'/LOG={log}'], timeout=120)
             assert refused.returncode != 0 and log.exists()
             assert all(digest(target / name) == expected for name, expected in old[2].items())
+        interrupt_setup(scratch, target, new[1])
+        assert snapshot() == saved and (target / 'config.json').read_bytes() == b'{"sentinel":"original"}'
+        install(old[1], target, 'recover-interrupted-setup')
+        assert all(digest(target / name) == expected for name, expected in old[2].items())
+        print('PASS reinstalled verified ancestor after real setup interruption', flush=True)
         # Interruption after the host was replaced, before the paired client was copied.
         shutil.copyfile(new[0] / host, target / host)
         assert digest(target / host) == new[2][host] and digest(target / control) == old[2][control]

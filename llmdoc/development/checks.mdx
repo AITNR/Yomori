@@ -101,7 +101,7 @@ code:
 | 如何核对引导、授权和登录启动？ | 用 check_backend.py 核对未完成引导、保留并撤销原选择、无实际上传、后端 PID、待核实操作优先。检查随机工作区的启动项路径、同名冲突、参数和关闭后的回读。实际登录另测。 工作区引导完成后还需明确授权并开启日历。选择稍后核对时，手动、自动和 MCP 启动都应被拒绝。重看引导后原隐私选择及完成时间保持不变。 |
 | 如何验证工作区历史异常与覆盖升级？ | check_backend.py 检查运行中拒绝、关闭模型时的筛选、54 行分页、通知和统计不变。安装日志按 install.host-lock 核对 Windows 错误码与独占打开结果，busy-host 必须被拦截，退出后 overwrite 必须成功。 |
 | 如何检查多画面与两个视图？ | TestWorkspaceTiles 验证布局。WorkspaceDisplay 切换主画面，WorkspaceWindow.Graphics 跨窗等待释放。核对 GraphicsSession 的两种角色、独立续约和 HostState.Graphics 的进程身份。check_backend.py 验证两种释放顺序与过期请求，真实像素另验。 |
-| 如何验证安装、维护和跨版本回退？ | 在 rollback 作业核对两份归档与 SHA、安装版和绿色版各三次代次、文件数、配置、任务与操作号。check_workspace_ui.py 的 reject_mixed_package 不得留下操作记录，interrupted_rollback 须保留原运行待核实，测试程序只启动一次。 verify-host-package.yml 调用 build.yml。核对 app-package 摘要、安装文件和绿色包。自选目录安装后启动配套后端，确认占用时安装器拒绝覆盖，正常关闭后覆盖升级，核对用户文件未变。 |
+| 如何验证安装、维护和跨版本回退？ | 在 rollback 作业核对安装器清理时中断、作业进程归零、祖先覆盖恢复，以及两份归档与 SHA、安装版和绿色版各三次代次、文件数、配置、任务与操作号。check_workspace_ui.py 的 reject_mixed_package 不得留下操作记录，interrupted_rollback 须保留原运行待核实，测试程序只启动一次。 verify-host-package.yml 调用 build.yml。核对 app-package 摘要、安装文件和绿色包。自选目录安装后启动配套后端，确认占用时安装器拒绝覆盖，正常关闭后覆盖升级，核对用户文件未变。 |
 | 如何核对手动输入及相对移动？ | 检查 HostState.Input、ManualInput、GraphicsWorker 的焦点、时限、租约、回执和脱敏记录。HeldGestureProbe 模拟长按、失焦、超时、部分失败和逆序释放。check_backend.py 核对两种输入锁和同账户别名。实际落点与键态另测。 核对 ManualGrant.AcceptMotion 及 WorkspaceAgent.MotionGeneration，确认序号与目标绑定。HeldGestureProbe 检查边界，AgentWindowChecks 的假代理检查旧代次拒绝。 |
 | 如何验证工作区传参？ | 对照 ScriptArguments.cs 的授权与 LocalCalendar 认领前检查。check_backend.py 使用 HostWorker 和副本分别写入回执，检查带空格参数、未授权拒绝、撤销、重启及日志脱敏。 |
 | 如何检查工作区原日志与统计页面？ | 在近期运行打开日志页，核对跟随最新与固定批次、清空和撤销。耗时统计只计有记录的主任务，包含等待和子任务的批次重启前后结果相同。后台换代后重新打开页面。 |
