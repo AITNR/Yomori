@@ -425,8 +425,10 @@ try:
     write("settings", 1, Enabled=True)
     print("PASS handshake, exclusive owner, local authorization, revisions, settings and V2 edits", flush=True)
     # Separate install paths have separate pipe names but must share one workspace writer.
-    with tempfile.TemporaryDirectory(prefix="Yomori second install ") as directory:
-        second_root = Path(directory)
+    # Windows TEMP can use an 8.3 user alias. Launch both images by their full
+    # resolved paths, as for the first package. Keep the peer image check strict.
+    with tempfile.TemporaryDirectory(prefix="Yomori second install ", dir=package.parent) as directory:
+        second_root = Path(directory).resolve(strict=True)
         for component in ("server", "client"):
             shutil.copytree(package / component, second_root / component)
         second_command = [str(second_root / "server" / server.name), "--workspace", workspace]
@@ -2019,8 +2021,26 @@ try:
         stamp, = json.loads(saved)
         process.kill()
         process.wait(10)
+        # Place a non-process intent before the interrupted run. No operation lookup
+        # should be necessary to retain the worker identity behind this entry.
+        earlier = uuid.UUID(int=1)
+        journal = exiting / "operations"
+        saved_edit = next(row for row in (json.loads(f.read_bytes()) for f in journal.glob("*.json"))
+                          if row["Intent"]["Method"] == "save-task")
+        saved_edit["Intent"]["Operation"] = str(earlier)
+        saved_edit["State"] = "pending"
+        (journal / (earlier.hex + ".json")).write_text(json.dumps(saved_edit), encoding="utf-8")
         boot()
+        blocked = snap()
+        assert uuid.UUID(blocked["Unresolved"]) == earlier
+        cursor = dict(Epoch=blocked["Position"]["Epoch"], Sequence=0)
+        until(lambda: call("changes", After=cursor)["Changes"],
+              lambda rows: any(row["Kind"] == "process-observation" and
+                               row["Id"] == uuid.UUID(interrupted["Operation"]).hex for row in rows))
+        observation.write_text(json.dumps([dict(stamp, StartedUtc=1)]))
+        call("acknowledge-interruption", Operation=earlier.hex, Enabled=True)
         watching = until(snap, lambda v: str(stamp["Pid"]) in (v["Warning"] or ""))
+        print("PASS live worker retained behind an earlier pending edit", flush=True)
         assert watching["Active"] is None and watching["Latest"]["State"] == "uncertain"
         proof = dict(Operation=interrupted["Operation"], Target=interrupted["Batch"], Enabled=True)
         try:

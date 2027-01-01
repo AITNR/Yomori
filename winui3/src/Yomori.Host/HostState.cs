@@ -407,6 +407,7 @@ internal sealed partial class HostState : IDisposable
                         Error = new Fault("interrupted", "recovery", "原操作结果未知，已人工核实。", "请检查工作区当前数据。") };
                     Workspace.Save(_holdPath, c.Operation);
                     Save(acknowledged);
+                    _recoveryWarnings.Remove(c.Operation);
                     _blocked = FirstUnresolved.HasValue;
                     _warning = _blocked ? "仍有待核实记录。" : null;
                     _maintenance = true;
