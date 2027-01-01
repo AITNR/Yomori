@@ -43,10 +43,30 @@ public sealed partial class LocalCalendar
         return head.Revision == revision ? head.Operation : null;
     }
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null, string? cleanupGeneration = null)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null, string? cleanupGeneration = null, Guid observation = default)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
+        if (method == "task-stall")
+        {
+            config.CheckCurrent();
+            config.CheckChannel(channel);
+            var endpoint = _agents?.Require(channel);
+            if (enabled != true || name != "confirm-task-stall" || child != null || seconds is not (>= 60 and <= 3600) ||
+                channel == "" || observation == Guid.Empty || stallSession(channel)?.Observation != observation || configVersion != config.Version ||
+                endpoint == null || cleanupGeneration == null || endpoint.CleanupGeneration != cleanupGeneration || config.AgentReadiness(endpoint) != "ready")
+                throw new InvalidOperationException("请重新核对当前通道的画面、代理和静止阈值。");
+            var selected = ResolvePaths(before, ScriptDefinition(before, target), channel);
+            if (!CanGuard(selected.Task) || !string.Equals(selected.Task.ScriptPath,
+                _workspace.ApprovedPath(_workspace.ProgramKey(selected.Task.ScriptPath)), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("请选择等待脚本退出且不含退出清理和界面回放的工作区脚本。");
+            if (selected.Task.PreviewStallEnabled && selected.Task.PreviewStallForceStop && selected.Task.PreviewStallSeconds == seconds)
+            {
+                _stallGrants[(selected.Id, channel)] = new(selected.Version, selected.Task.ScriptPath, seconds.Value,
+                    cleanupGeneration, config.Version, observation);
+                return selected.Id;
+            }
+        }
         if (method == "task-game")
         {
             if (enabled != true || name != "confirm-owned-game" || child != null ||
@@ -125,7 +145,7 @@ public sealed partial class LocalCalendar
                 }
                 Persist(doc, revision);
                 break;
-            case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-game": case "remove-watchdog": case "task-picture": case "task-log": case "arguments":
+            case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-log": case "arguments":
                 EditStep(revision, method, target, child, name, executable, seconds, enabled, destination, logOptions);
                 break;
             case "archive-task":
@@ -180,10 +200,21 @@ public sealed partial class LocalCalendar
         if (method is "undo" or "import-calendar") _replays.Clear();
         else _replays.RemoveWhere(g => g.Task == target);
         if (method is "undo" or "import-calendar") _grants.Clear();
-        else if (method is "arguments" or "save-task" or "archive-task" or "delete-task" or "save-child" or "save-replay" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "wait-keep-game" or "task-game" or "remove-watchdog" or "task-picture" or "task-log")
+        else if (method is "arguments" or "save-task" or "archive-task" or "delete-task" or "save-child" or "save-replay" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "wait-keep-game" or "task-game" or "task-stall" or "remove-watchdog" or "task-picture" or "task-log")
             _grants.RemoveWhere(g => g.Task == target);
         // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));
+        if (method is "undo" or "import-calendar") _stallGrants.Clear();
+        else foreach (var key in _stallGrants.Keys.Where(k => k.Task == target).ToArray()) _stallGrants.Remove(key);
+        if (method == "task-stall")
+        {
+            var saved = Read();
+            var item = ResolvePaths(saved, saved.Library.Single(t => t.Id == target), channel);
+            if (saved.Revision != revision + 1 || !item.Task.PreviewStallEnabled || !item.Task.PreviewStallForceStop ||
+                item.Task.PreviewStallSeconds != seconds || stallSession(channel)?.Observation != observation)
+                throw new InvalidDataException("任务或画面已改变，请重新授权。");
+            _stallGrants[(item.Id, channel)] = new(item.Version, item.Task.ScriptPath, seconds!.Value, cleanupGeneration!, config.Version, observation);
+        }
         if (method is "undo" or "import-calendar") _gameGrants.Clear();
         else if (target != null && method is ("task-paths" or "task-game")) RevokeGames(key => key.Task == target);
         if (method == "task-game")

@@ -20,7 +20,19 @@ public sealed partial class WorkspaceAgent : IDisposable
     private readonly object _logGate = new();
     private WorkspaceLogs.Remote? _remote;
     private Work? _shotOwner;
-    public sealed record PictureTask(string Batch, string Command, int Index, string Name, int Seconds, Guid Token, string Generation, int Total);
+    public sealed record PictureTask(string Batch, string Command, int Index, string Name, int Seconds, Guid InitialToken, string Generation, int Total)
+    {
+        internal WorkspaceStall? Guard { get; init; }
+        internal Guid Observation { get; init; }
+        internal CancellationToken Stop { get; init; }
+        internal volatile WorkspaceStall.Binding? Binding;
+        internal int Querying;
+        internal long NextProbe;
+        public Guid Token => Binding?.Token ?? InitialToken;
+        public bool ForceRequested => Guard != null;
+    }
+    private int _stallUncertain;
+    public bool TakeStallWarning() => Interlocked.Exchange(ref _stallUncertain, 0) != 0;
     private volatile PictureTask? _pictureTask;
     public PictureTask? CurrentPictureTask(string? batch)
     {
@@ -241,6 +253,14 @@ public sealed partial class WorkspaceAgent : IDisposable
                 if (step.CleanupTarget is string game && (generation != CleanupGeneration || step.WaitMode != WaitModes.DirectProcess ||
                     _workspace.ApprovedPath(Path.GetFileName(game)) != game || string.Equals(file, game, StringComparison.OrdinalIgnoreCase)))
                     return new("failed", null, "退出清理授权、代理代次或目标已改变，未派发。");
+                if (step.StallObservation != Guid.Empty)
+                {
+                    if (step.PictureSeconds is < 60 or > 3600 || step.WaitMode == WaitModes.FireAndContinue ||
+                        step.CleanupTarget != null || children.Any(c => c.Kind == SubtaskConfig.GuiClickKind) ||
+                        generation != CleanupGeneration)
+                        return new("failed", null, "通道静止强停目标或权限变化，未派发。");
+                    (command.StallGuards ??= []).Add(new(command.Tasks.Count + 1, step.PictureSeconds));
+                }
                 command.Tasks.Add(new TaskConfig { WorkspaceCleanupPath = step.CleanupTarget, WorkspaceMonitorPath = step.MonitorPath, WorkspaceMonitorKeyword = step.MonitorKeyword, ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
                     UseArgs = step.Args.Length != 0, Args = step.Args,
                     ExternalLogEnabled = step.Log != null, ExternalLogPath = step.Log ?? "", ExternalLogFollowTail = step.Source?.FollowTail ?? true,
@@ -290,7 +310,12 @@ public sealed partial class WorkspaceAgent : IDisposable
     private async Task<Completion> DispatchAsync(CommandFrame command, string generation, Work work, CancellationToken stop, ExecutionLog log, Func<bool> scriptOnly)
     {
         var id = command.Id;
+        if (command.StallGuards != null && !await _server.ProbeTaskStallAsync(generation))
+            return new("failed", null, "代理未确认支持本次任务强停，未派发。");
         if (Readiness(generation) != "ready") return new("failed", null, "派发前代理状态已改变，未发送命令。");
+        if (work.Steps.Any(step => step.StallObservation != Guid.Empty && step.StallLive?.Invoke() != true))
+            return new("failed", null, "派发前后台画面监测已失效，请重新授权。");
+        var guards = new Dictionary<int, WorkspaceStall>();
         // SendCommand returns false only before session.Send. Once writing begins,
         // a transport exception cannot prove how much the peer received.
         stop.ThrowIfCancellationRequested();
@@ -333,8 +358,14 @@ public sealed partial class WorkspaceAgent : IDisposable
                     PictureTaskStatus.Matches(status, id, generation, command.Tasks.Count, status.Progress, observed.Name,
                         _target.Account, Environment.MachineName) && recorded.Contains((status.Progress, "task_started")) &&
                     !recorded.Contains((status.Progress, "task_done")))
+                {
+                    var observation = observed.StallObservation;
+                    if (observation != Guid.Empty && !guards.ContainsKey(status.Progress))
+                        guards.Add(status.Progress, new(id, status.Progress, command.Tasks.Count, observed.PictureSeconds, observation));
                     nextPicture = _pictureTask is { } current && current.Index == status.Progress ? current :
-                        new(work.Batch, id, status.Progress, observed.Name, observed.PictureSeconds, Guid.NewGuid(), generation, command.Tasks.Count);
+                        new(work.Batch, id, status.Progress, observed.Name, observed.PictureSeconds, Guid.NewGuid(), generation, command.Tasks.Count)
+                        { Guard = guards.GetValueOrDefault(status.Progress), Stop = stop, Observation = observation };
+                }
                 if ((status.Phase, status.TerminalOutcome) == ("done", "completed")) return new("completed", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("stopped", "cancelled")) return new("stopped", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("error", "failed")) return new("failed", null, "代理报告执行失败。");

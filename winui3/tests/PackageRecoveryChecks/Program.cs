@@ -77,7 +77,14 @@ if (visibleWindows is not [{ Exe: "Sample.exe", Width: 640, Height: 360, Foregro
     var watch = new BackgroundPictureMonitor();
     var channel = Guid.NewGuid();
     var firstTask = Guid.NewGuid();
-    var secondTask = Guid.NewGuid();
+    var guard = new WorkspaceStall("command", 2, 3, 80, channel);
+    var attempt = new string('a', 32);
+    McpReplyFrame Frame(string id, string key) => new() { Ok = true, Data = System.Text.Json.JsonSerializer.Serialize(new {
+        id, index = 2, total = 3, state = "ready", requestId = "", attemptId = key, ticket = new string('b', 32) }) };
+    if (guard.Bind(Frame("other", attempt), 174000) != null || guard.Bind(Frame("command", ""), 174000) != null)
+        throw new InvalidDataException("wrong stall target");
+    var binding = guard.Bind(Frame("command", attempt), 174000)!;
+    var secondTask = binding.Token;
     var pixels = Enumerable.Repeat((byte)65, 4096).ToArray();
     for (int n = 0; n <= 31; n++)
     {
@@ -88,6 +95,38 @@ if (visibleWindows is not [{ Exe: "Sample.exe", Width: 640, Height: 360, Foregro
         watch.Accept(watch.Ticket, now + 1, now + 2, 800, 600, pixels);
         if (watch.Quiet != (n >= 12) || watch.TaskQuiet != (n is 14 or 31)) throw new InvalidDataException($"task isolation {n}");
     }
+    var evidence = watch.Evidence ?? throw new InvalidDataException("missing detector evidence");
+    long clock = 255010;
+    int deliveries = 0;
+    bool live = true;
+    Task<string> Deliver(TaskStallFailFrame message, Func<bool> valid)
+    {
+        if (!valid() || message.Id != "command" || message.Index != 2 || message.AttemptId != attempt ||
+            message.Ticket != new string('b', 32) || message.ObservedMs != 80000 || message.StableTiles < 12)
+            throw new InvalidDataException("stall payload");
+        Interlocked.Increment(ref deliveries);
+        return Task.FromResult("unknown");
+    }
+    Task<string> Verify(WorkspaceStallEvidence sample, Func<Task<McpReplyFrame>> confirm) =>
+        guard.ConfirmAsync(binding, sample, () => clock, () => live, confirm, Deliver);
+    foreach (var invalid in new[] { evidence with { Observation = Guid.NewGuid() }, evidence with { Task = firstTask },
+        evidence with { Duration = 79999 }, evidence with { Stable = 11 }, evidence with { Source = clock + 1 },
+        evidence with { Duration = 90000 } })
+        if (await Verify(invalid, () => throw new InvalidDataException("invalid sample")) != "not_sent") throw new InvalidDataException();
+    if (await Verify(evidence, () => Task.FromResult(Frame("command", new string('c', 32)))) != "invalid_attempt" ||
+        await Verify(evidence, () => { live = false; return Task.FromResult(Frame("command", attempt)); }) != "not_sent")
+        throw new InvalidDataException("replaced attempt or revoked observation");
+    live = true;
+    if (await Verify(evidence, () => { clock += 3500; return Task.FromResult(Frame("command", attempt)); }) != "not_sent")
+        throw new InvalidDataException("late ticket");
+    clock = 255010;
+    var pending = new TaskCompletionSource<McpReplyFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var one = Verify(evidence, () => pending.Task);
+    if (await Verify(evidence, () => throw new InvalidDataException("parallel confirmation")) != "not_sent") throw new InvalidDataException();
+    pending.SetResult(Frame("command", attempt));
+    if (await one != "unknown" || await Verify(evidence, () => throw new InvalidDataException("duplicate")) != "not_sent" || deliveries != 1)
+        throw new InvalidDataException("duplicate delivery");
+    Console.WriteLine("PASS stall detector evidence, identity, revocation, delay, concurrent confirmation and single uncertain delivery");
     watch.Apply(channel, 256000, 256000);
     if (watch.TaskQuiet || !watch.Quiet || watch.TaskToken != Guid.Empty) throw new InvalidDataException("completed task still observed");
     Console.WriteLine("PASS independent connection and task timers, adjacent tasks and completion");

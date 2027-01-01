@@ -100,7 +100,7 @@ internal sealed class EmbeddedDesktop : IDisposable
             // With no viewer only pump the GPU during a sampling request. Never create a window.
             var status = lease == Guid.Empty && _monitor.Ticket == 0 ? new GraphicsStatus("connected") : Present();
             return status with { Observation = _monitor.Token, Sampled = _monitor.Sampled, Quiet = _monitor.Quiet,
-                QuietTask = _monitor.TaskQuiet ? _monitor.TaskToken : Guid.Empty };
+                QuietTask = _monitor.TaskQuiet ? _monitor.TaskToken : Guid.Empty, Evidence = _monitor.Evidence };
         }
         catch (Exception error)
         {

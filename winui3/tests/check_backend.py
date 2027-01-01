@@ -672,6 +672,8 @@ def legacy_cleanup_checks(task, slot):
     def saved_picture():
         return next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == task)
     assert saved_picture()["PictureForceStop"] and saved_picture()["PictureSeconds"] == 120
+    local_edit("task-stall", Target=task, Enabled=True, Name="confirm-task-stall", Seconds=120,
+               Channel="missing", Instance=str(uuid.uuid4()), Binding=str(uuid.uuid4()), error="rejected")
     local_edit("task-picture", Target=task, Enabled=False, error="rejected")
     change = uuid.uuid4().hex
     local_edit("task-picture", Target=task, Enabled=True, Name="replace-force-stop", Seconds=60, op=change)

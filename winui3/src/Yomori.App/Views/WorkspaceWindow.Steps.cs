@@ -24,7 +24,7 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("子任务参数", () => ArgumentsAsync(true))));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
-        panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync), ButtonFor("通道静止提醒", PictureTaskAsync)));
+        panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync), ButtonFor("通道静止提醒", PictureTaskAsync), ButtonFor("授权静止强停", StallTaskAsync)));
         panel.Children.Add(Row(ButtonFor("退出清理", GameCleanupAsync), ButtonFor("移除旧版看门狗", RemoveWatchdogAsync)));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
@@ -110,6 +110,34 @@ internal sealed partial class WorkspaceWindow
             PrimaryButtonText = "确认移除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
             await SendAsync(new("remove-watchdog", Guid.NewGuid(), revision, task.Id, "confirm-remove", Enabled: false));
+    }
+    private async Task StallTaskAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择脚本。");
+        var basis = View;
+        var channel = TargetChannel;
+        var agent = basis.Agents?.FirstOrDefault(item => item.Channel == channel);
+        var surface = basis.Surfaces?.FirstOrDefault(s => s.Channel == channel && s.Mode == "embedded" && s.PictureFresh);
+        if (channel == "" || agent?.CleanupGeneration == null || agent.CleanupTarget == null || agent.Readiness != "ready" ||
+            surface == null || surface.Observation == Guid.Empty || task.WaitMode != "direct_process")
+            throw new InvalidOperationException("请选择等待退出的脚本，连接独立会话工作区代理和 FreeRDP AVC444，打开后台监测并等待新样本。");
+        var paths = (await ReadAsync(new Command("read-task-paths", Target: task.Id, Channel: channel,
+            Revision: basis.Revision, Version: basis.Profile?.Version), basis.Position.Epoch)).Paths;
+        if (paths == null || paths.Changed) throw new InvalidOperationException("请先核对当前通道脚本路径。");
+        var seconds = new TextBox { Header = "连续静止秒数（60 至 3600）", Text = (task.PictureSeconds ?? 60).ToString() };
+        var panel = new StackPanel { Spacing = 8 };
+        panel.Children.Add(Text(14, $"{ChannelName(channel)} · {agent.CleanupTarget} · {paths.Program ?? task.Executable}"));
+        panel.Children.Add(seconds);
+        panel.Children.Add(Text(13, "正常菜单静止也可能误触发。达到阈值并核实任务后，代理将停止本项脚本进程树并记为失败，未保存的数据可能丢失。结果不明时不会自动重发。此设置影响使用该任务的所有通道，每个通道需单独授权。重连或关闭监测后需重新授权。可在通道静止提醒中移除强停。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = panel,
+            PrimaryButtonText = "保存并授权强停", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (!int.TryParse(seconds.Text, out var value) || value is < 60 or > 3600 || View.Position.Epoch != basis.Position.Epoch || TargetChannel != channel)
+            throw new InvalidOperationException("请重新核对通道及静止秒数。");
+        await SendAsync(new("task-stall", Guid.NewGuid(), basis.Revision, task.Id, "confirm-task-stall", Channel: channel,
+            Enabled: true, Seconds: value, Version: basis.Profile?.Version, CleanupGeneration: agent.CleanupGeneration,
+            Instance: surface.Instance, Binding: surface.Observation));
     }
     private async Task PictureTaskAsync()
     {

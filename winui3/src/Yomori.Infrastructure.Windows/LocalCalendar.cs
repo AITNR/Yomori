@@ -7,7 +7,7 @@ using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Backend.Windows;
 
-public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent, WorkspaceConfiguration config, Func<string, bool> pictureAvailable) : ICalendar
+public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent, WorkspaceConfiguration config, Func<string, bool> pictureAvailable, Func<string, GraphicsSession?> stallSession) : ICalendar
 {
     private readonly Workspace _workspace = workspace;
     private readonly WorkspaceAgents? _agents = agent;
@@ -15,6 +15,10 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     private readonly CalendarStore _store = new(Path.Combine(workspace.Root, "daily_orchestration.v2.json"));
     private readonly CalendarScheduler _scheduler = new();
     private bool _running;
+    private sealed record StallGrant(long Version, string Script, int Seconds, string Generation, string Profile, Guid Observation);
+    private readonly Dictionary<(string Task, string Channel), StallGrant> _stallGrants = [];
+    private static bool CanGuard(TaskConfig task) => task.WaitMode == WaitModes.DirectProcess && !task.UsesScriptExitCleanup &&
+        !task.Subtasks.Any(c => c.Enabled && c.Kind == SubtaskConfig.GuiClickKind);
     private sealed record GameGrant(long Version, string Script, string Game, string? Generation, string? Profile);
     private readonly Dictionary<(string Task, string Channel), GameGrant> _gameGrants = [];
     private void RevokeGames(Func<(string Task, string Channel), bool> match)
@@ -231,11 +235,21 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
             if (task.EnableWatchdog)
                 throw new InvalidOperationException("此任务保留了旧版看门狗设置。工作区不执行该监控，请核对后选择「移除旧版看门狗」或保留原配置。");
+            GraphicsSession? monitorSession = null;
+            Guid observation = Guid.Empty;
             int pictureSeconds = 0;
             if (channel.Length != 0 && task.PreviewStallEnabled && task.WaitMode != WaitModes.FireAndContinue)
             {
                 if (task.PreviewStallForceStop)
-                    throw new InvalidOperationException("工作区尚不支持画面强停，请使用原入口或明确改为只提醒。");
+                {
+                    monitorSession = stallSession(channel);
+                    observation = monitorSession?.Observation ?? Guid.Empty;
+                    if (observation == Guid.Empty || generation == null || !CanGuard(task) ||
+                        _agents?.Require(channel).CleanupGeneration != generation ||
+                        !_stallGrants.TryGetValue((item.Id, channel), out var stallGrant) ||
+                        stallGrant != new StallGrant(item.Version, task.ScriptPath, task.PreviewStallSeconds ?? 0, generation, config.Version, observation))
+                        throw new InvalidOperationException("请重新授权当前通道静止强停，或改为只提醒。");
+                }
                 if (!pictureAvailable(channel))
                     throw new InvalidOperationException("请连接同一通道的 FreeRDP AVC444 画面并开启后台画面静止提醒，再预检。");
                 pictureSeconds = task.PreviewStallSeconds is >= 60 and <= 3600 ? task.PreviewStallSeconds.Value : 60;
@@ -309,7 +323,8 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 throw new InvalidOperationException("已授权的启动命令不含指定关键词，请核对程序路径和参数。");
             steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, arguments,
                 log == null ? null : new LogSource(task.ExternalLogEncoding, task.ExternalLogView, task.ExternalLogKeywords.ToArray(),
-                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor, keyword, pictureSeconds, cleanup));
+                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor, keyword, pictureSeconds, cleanup, observation)
+            { StallLive = monitorSession == null ? null : () => monitorSession.LiveObservation(observation) });
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, channel.Length == 0 ? null : Guid.NewGuid().ToString("N"),
@@ -325,6 +340,8 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         config.CheckCurrent();
         config.CheckChannel(work.Channel);
         if (work.Steps.Any(step => step.PictureSeconds > 0) && !pictureAvailable(work.Channel)) return false;
+        if (work.Steps.Any(step => step.StallObservation != Guid.Empty && (step.StallObservation != stallSession(work.Channel)?.Observation ||
+            work.Generation != _agents?.Require(work.Channel).CleanupGeneration))) return false;
         return CalendarCoordinator.CanContinueClaim(Read(), guard.Revision, work.Claim, today, work.Slot, work.Channel, work.Batch)
             && (work.Channel.Length == 0 || work.Admission != null || _agents?.Require(work.Channel).Check(work.Channel) == work.Generation);
     }

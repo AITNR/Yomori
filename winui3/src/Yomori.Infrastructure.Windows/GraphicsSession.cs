@@ -12,7 +12,7 @@ internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
 internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0,
     Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null, Guid TaskToken = default, int Seconds = 0);
 internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default,
-    Guid Receipt = default, string? Delivery = null, Guid Observation = default, long Sampled = 0, bool Quiet = false, Guid QuietTask = default);
+    Guid Receipt = default, string? Delivery = null, Guid Observation = default, long Sampled = 0, bool Quiet = false, Guid QuietTask = default, WorkspaceStallEvidence? Evidence = null);
 
 // One process and one private pipe per connection. The ordered host is the only lease writer.
 // Neither a UI lease expiry nor a request timeout may initiate a second connection.
@@ -24,7 +24,10 @@ public sealed class GraphicsSession : IDisposable
     private readonly Task _pump;
     private volatile GraphicsStatus _status = new("starting");
     // The child owns a single presentation. Its lease outlives either UI subscription.
-    private Guid _lease;
+    // The host is the only writer. Network continuations read an immutable snapshot.
+    private sealed record MonitorState(Guid Display, Guid Observation, long Renewed);
+    private volatile MonitorState _monitorState = new(default, default, 0);
+    private Guid _lease { get => _monitorState.Display; set => _monitorState = _monitorState with { Display = value }; }
     private readonly record struct Viewer(bool Observer, long Renewed);
     private readonly Dictionary<Guid, Viewer> _windows = new();
     private sealed record Pending(Guid Id, TaskCompletionSource<string> Completion);
@@ -182,9 +185,25 @@ public sealed class GraphicsSession : IDisposable
         }
         _windows.Remove(lease);
     }
-    private Guid _observation;
-    private long _renewedObservation;
+    private Guid _observation => _monitorState.Observation;
+    private long _renewedObservation => _monitorState.Renewed;
     public bool Observing => _observation != Guid.Empty;
+    public Guid Observation => _observation;
+    public bool LiveObservation(Guid token) => LiveObservation(token, _status);
+    private bool LiveObservation(Guid token, GraphicsStatus status)
+    {
+        var state = _monitorState;
+        return token != Guid.Empty && state.Observation == token && !_pump.IsCompleted && status.Error == null &&
+            status.State is "connected" or "presenting" && status.DisplayLease == state.Display && status.Observation == token &&
+            Environment.TickCount64 - state.Renewed is >= 0 and < BackgroundPictureMonitor.LeaseMs &&
+            status.Sampled > 0 && Environment.TickCount64 - status.Sampled is >= 0 and <= 8000;
+    }
+    internal WorkspaceStallEvidence? CurrentEvidence()
+    {
+        var status = _status;
+        return LiveObservation(status.Observation, status) && status.Evidence is { } sample && sample.Source == status.Sampled && sample.Observation == status.Observation &&
+            sample.Task == status.QuietTask ? sample : null;
+    }
     public void Observe(bool enabled)
     {
         if (enabled == Observing) return;
@@ -193,13 +212,12 @@ public sealed class GraphicsSession : IDisposable
             var token = Guid.NewGuid();
             var now = Environment.TickCount64;
             Post(new("observe", token, now));
-            _observation = token;
-            _renewedObservation = now;
+            _monitorState = new(_lease, token, now);
         }
         else
         {
             _send.Writer.TryWrite(new("stop-observing", _observation));
-            _observation = Guid.Empty;
+            _monitorState = new(_lease, Guid.Empty, 0);
         }
     }
     public bool TaskQuiet(Guid token) => token != Guid.Empty && _status.QuietTask == token && WithObservation(View).PictureFresh;
@@ -210,7 +228,7 @@ public sealed class GraphicsSession : IDisposable
         if (!allowed || _closing || now - _renewedObservation >= BackgroundPictureMonitor.LeaseMs ||
             !_send.Writer.TryWrite(new("observe", _observation, now, TaskToken: task?.Token ?? Guid.Empty,
                 Seconds: task?.Seconds ?? 0))) Observe(false);
-        else _renewedObservation = now;
+        else _monitorState = _monitorState with { Renewed = now };
     }
     public SurfaceView WithObservation(SurfaceView view)
     {
@@ -218,7 +236,7 @@ public sealed class GraphicsSession : IDisposable
         bool fresh = Observing && status.DisplayLease == _lease && status.Observation == _observation && status.Sampled > 0 &&
             Environment.TickCount64 - _renewedObservation < BackgroundPictureMonitor.LeaseMs &&
             Environment.TickCount64 - status.Sampled is >= 0 and <= 8000 && status.Error == null;
-        return view with { BackgroundPicture = Observing, PictureFresh = fresh, PictureQuiet = fresh && status.Quiet };
+        return view with { BackgroundPicture = Observing, Observation = _observation, PictureFresh = fresh, PictureQuiet = fresh && status.Quiet };
     }
     public void Expire()
     {

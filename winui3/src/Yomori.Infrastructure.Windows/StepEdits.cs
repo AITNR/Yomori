@@ -105,6 +105,11 @@ public sealed partial class LocalCalendar
                 throw new InvalidOperationException("请确认移除当前脚本的旧版看门狗设置。");
             parent.EnableWatchdog = false;
         }
+        else if (method == "task-stall")
+        {
+            parent.PreviewStallEnabled = parent.PreviewStallForceStop = true;
+            parent.PreviewStallSeconds = seconds;
+        }
         else if (method == "task-picture")
         {
             if (enabled == null || enabled.Value && (seconds is not (>= 60 and <= 3600) || parent.WaitMode == WaitModes.FireAndContinue))

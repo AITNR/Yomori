@@ -166,6 +166,13 @@ internal sealed partial class HostState
         catch (InvalidOperationException ex)
         { return Failure(id, "stale", "graphics", ex.Message, "请核对显示窗口和通道后重新接入。"); }
     }
+    private GraphicsSession? StallSession(string channel)
+    {
+        if (_manualGrant != null || _inputOperation.HasValue || _maintenance || _blocked || ShuttingDown || McpMode == "write") return null;
+        var views = _surfaces.Values.Where(s => s.Target.Channel == channel && s.Target.Mode == "embedded" &&
+            s.Target.Version == _config.Version && s.Observing).ToArray();
+        return views is [var view] && view.LiveObservation(view.Observation) ? view : null;
+    }
     private bool PictureAvailable(string channel) => _surfaces.Values.Any(s => s.Target.Channel == channel &&
         s.Target.Mode == "embedded" && s.Target.Version == _config.Version && s.Observing &&
         s.View is { State: "connected" or "presenting", Error: null });
@@ -174,6 +181,9 @@ internal sealed partial class HostState
     private void TickSurfaces()
     {
         CollectGpu();
+        if (_agent != null)
+            foreach (var endpoint in _agent.All)
+                if (endpoint.TakeStallWarning()) Warn("静止强停回执不明，未自动重发。请核对通道任务和代理日志。");
         if (_pictureBatch != _owner.ActiveBatch)
         {
             _pictureNotices.Clear();
@@ -194,8 +204,11 @@ internal sealed partial class HostState
                     catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException)
                     { configurationCurrent = false; }
                 }
-                var task = _pictureBatch == null ? null : _agent?.All.FirstOrDefault(a => a.Channel == current.Channel)?.CurrentPictureTask(_pictureBatch);
+                var agent = _agent?.All.FirstOrDefault(a => a.Channel == current.Channel);
+                var task = _pictureBatch == null ? null : agent?.CurrentPictureTask(_pictureBatch);
+                if (task is { ForceRequested: true } && (_manualGrant != null || _inputOperation.HasValue || McpMode == "write")) allowed = false;
                 session.RenewObservation(allowed && configurationCurrent == true, task);
+                if (session.Observing && task is { ForceRequested: true }) agent!.CheckStall(task, session);
                 if (task != null && session.TaskQuiet(task.Token) && _pictureNotices.Add((current.Channel, task.Index)))
                 {
                     try

@@ -352,7 +352,8 @@ public sealed class Inbox : INoticeSink
     }
     public void PictureReminder(string channel, WorkspaceAgent.PictureTask task) =>
         Publish(task.Batch, $"picture/{channel}/{task.Index}", "通道画面长时间未变",
-            $"{channel} · {task.Name} 的画面已连续 {task.Seconds} 秒基本未变。请核对任务，未自动停止。");
+            $"{channel} · {task.Name} 的画面已连续 {task.Seconds} 秒基本未变。" +
+            (task.ForceRequested ? "已配置强停，须通过代理复核才会执行。请查看任务结果。" : "请核对任务，未自动停止。"));
     public void TaskCompleted(string batch, ActivityRow row)
     {
         var name = row.Channel.Length == 0 ? "本机" : row.Channel;

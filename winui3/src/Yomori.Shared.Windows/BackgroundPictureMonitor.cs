@@ -21,6 +21,8 @@ internal sealed class BackgroundPictureMonitor
     private long _taskAfter;
     internal Guid TaskToken { get; private set; }
     internal bool TaskQuiet => _task?.IsStalled == true;
+    internal WorkspaceStallEvidence? Evidence => _task is { IsStalled: true } detector && Sampled > 0
+        ? new(Token, TaskToken, Sampled, detector.ObservedMs, detector.StableTiles) : null;
     private long _renewed, _next, _counter;
     private int _revision;
     internal Guid Token { get; private set; }
