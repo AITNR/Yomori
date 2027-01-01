@@ -100,15 +100,16 @@ function Get-ElementPath($el) {
     $cur = $el
     for ($depth = 0; $null -ne $cur -and $depth -lt 30; $depth++) {
         $parent = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($cur)
+        if ($null -eq $parent) { break }
         $index = 0
-        if ($null -ne $parent) {
+        if (-not [System.Windows.Automation.Automation]::Compare($parent, [System.Windows.Automation.AutomationElement]::RootElement)) {
             $siblings = $parent.FindAll(
                 [System.Windows.Automation.TreeScope]::Children,
                 [System.Windows.Automation.Condition]::TrueCondition)
             $mine = Get-Identity $cur
             foreach ($s in $siblings) {
                 if ((Get-Identity $s) -eq $mine) {
-                    if ([object]::ReferenceEquals($s, $cur)) { break }
+                    if ([System.Windows.Automation.Automation]::Compare($s, $cur)) { break }
                     $index++
                 }
             }
@@ -122,14 +123,14 @@ function Get-ElementPath($el) {
         $cur = $parent
     }
     [array]::Reverse($chain)
-    return ,$chain
+    return $chain
 }
 
 function Get-TopWindow($el) {
     $top = $el
     for ($i = 0; $i -lt 20; $i++) {
         $parent = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($top)
-        if ($null -eq $parent) { break }
+        if ($null -eq $parent -or [System.Windows.Automation.Automation]::Compare($parent, [System.Windows.Automation.AutomationElement]::RootElement)) { break }
         $top = $parent
     }
     return $top
@@ -140,6 +141,7 @@ Write-RecLog ('开始录制。请把鼠标移到要录的控件上点击；按 C
 $script:RecordStage = '轮询键鼠录制'
 $actions = New-Object System.Collections.Generic.List[object]
 $start = [System.Diagnostics.Stopwatch]::StartNew()
+$recordedProcess = $null
 $prevLeft = $false
 $prevRight = $false
 $prevKeys = @{}
@@ -209,6 +211,7 @@ while ((Get-Date) -lt $deadline) {
                     $readStage = '读取控件路径'
                     $rec.path = @(Get-ElementPath $el)
                     $readStage = '读取控件标识'
+                    if ($procName -and $null -eq $recordedProcess) { $recordedProcess = $procName }
                     $rec.note = (Get-Identity $el)
                     if (-not $procName) { $rec.note = '[窗口进程名读不到] ' + $rec.note }
                 }
@@ -252,10 +255,9 @@ while ((Get-Date) -lt $deadline) {
 if (-not $stoppedByHotkey) { Write-RecLog ('达到录制时限（' + $MaxMinutes + ' 分钟），保存已录制步骤。') }
 $script:RecordStage = '生成录制配置'
 $windowName = ''
-$windowProcess = ''
+$windowProcess = [string]$recordedProcess
 if ($TitleContains) {
     $windowName = $TitleContains
-    $windowProcess = $TitleContains   # 回放时既按标题也按进程名找，写不齐也不影响
 }
 $doc = [ordered]@{
     version = 1

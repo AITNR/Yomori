@@ -27,7 +27,7 @@ public sealed partial class Workspace
         internal int Count { get; }
         internal ReplayFiles(Workspace workspace, string program, string file, string mode)
         {
-            if (!workspace.AllowReplay || mode is not ("annotated" or "template")) throw new InvalidOperationException("未授权本机图像回放。");
+            if (!workspace.AllowReplay || mode is not ("annotated" or "template" or "uia")) throw new InvalidOperationException("未授权本机回放。");
             Profile = Path.Combine(workspace.Scripts, ReplayLeaf(file, ".json"));
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             long total = 0;
@@ -64,20 +64,37 @@ public sealed partial class Workspace
                 var root = doc.RootElement;
                 Unique(root);
                 var process = root.GetProperty("window").GetProperty("process").GetString();
-                var steps = root.GetProperty("steps");
+                var controls = mode == "uia";
+                var steps = root.GetProperty(controls ? "actions" : "steps");
                 Count = steps.GetArrayLength();
-                if (root.GetProperty("version").GetInt32() != 2 || Count is < 1 or > 100 ||
+                if (root.GetProperty("version").GetInt32() != (controls ? 1 : 2) || Count is < 1 or > 100 ||
                     !(string.Equals(process, Path.GetFileName(program), StringComparison.OrdinalIgnoreCase) ||
                       string.Equals(process, Path.GetFileNameWithoutExtension(program), StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidOperationException("请选择与父程序同名的 v2 回放配置，最多 100 步。");
+                    throw new InvalidOperationException("请选择与父程序同名且版本匹配的回放配置，最多 100 步。");
                 int last = 0;
                 foreach (var step in steps.EnumerateArray())
                 {
                     int ms = step.TryGetProperty("ms", out var delay) ? delay.GetInt32() : 0;
-                    if (step.GetProperty("kind").GetString() != mode || ms < last || ms > 110000)
+                    if (step.GetProperty("kind").GetString() != (controls ? "click" : mode) || ms < last || ms > 110000)
                         throw new InvalidOperationException("请核对步骤类型和时间顺序，最长 110 秒。");
                     last = ms;
-                    if (mode == "template")
+                    if (controls)
+                    {
+                        var path = step.GetProperty("path");
+                        if (step.GetProperty("button").GetString() != "left" || path.GetArrayLength() is < 2 or > 30 ||
+                            path[0].GetProperty("c").GetString() != "Window")
+                            throw new InvalidOperationException("仅支持从窗口开始的 UIA 左键控件路径。");
+                        foreach (var node in path.EnumerateArray())
+                            if (string.IsNullOrWhiteSpace(node.GetProperty("c").GetString()) ||
+                                node.GetProperty("n").GetString() is null || node.GetProperty("a").GetString() is null ||
+                                node.GetProperty("i").GetInt32() is < 0 or > 10000)
+                                throw new InvalidOperationException("控件路径无效，请重新录制。");
+                        var target = path[path.GetArrayLength() - 1];
+                        if (string.IsNullOrWhiteSpace(target.GetProperty("n").GetString()) &&
+                            string.IsNullOrWhiteSpace(target.GetProperty("a").GetString()))
+                            throw new InvalidOperationException("目标控件缺少名称和自动化标识。");
+                    }
+                    else if (mode == "template")
                         Pin(Path.Combine(workspace.Scripts, ReplayLeaf(step.GetProperty("imageFile").GetString(), ".png")), 8 * 1024 * 1024);
                     else if (step.GetProperty("xRel").GetDouble() is not (>= 0 and < 1) ||
                              step.GetProperty("yRel").GetDouble() is not (>= 0 and < 1))

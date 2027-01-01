@@ -972,6 +972,27 @@ try:
     call("grant-replay", **selection, Instance=offer["Confirmation"], Enabled=True, error="invalid")
     call("grant-replay", **selection, Enabled=False)
     assert count() == prior_count
+    local_edit("undo", Target=change)
+    change = uuid.uuid4().hex
+    local_edit("save-replay", **dict(replay, Destination=2), op=change)
+    view = call("snapshot")["Snapshot"]
+    control, = next(t for t in view["Tasks"] if t["Id"] == timed_task)["Children"]
+    assert control["Locator"] == "uia"
+    selection.update(Revision=view["Revision"], Child=control["Id"])
+    window = dict(c="Window", n="fixture", a="", i=0)
+    button = dict(c="Button", n="", a="ok", i=0)
+    action = dict(kind="click", button="left", path=[window, button], ms=10)
+    def profile(step):
+        replay_path.write_text(json.dumps(dict(version=1, window=dict(process="HostWorker"), actions=[step])))
+    for bad in [dict(action, kind="key"), dict(action, button="right"), dict(action, path=[window]),
+                dict(action, path=[window, dict(button, a="")]), dict(action, path=[window, dict(button, i=-1)])]:
+        profile(bad)
+        call("preview-replay", **selection, error="invalid")
+    profile(action)
+    offer = call("preview-replay", **selection)["Arguments"]
+    assert not offer["Approved"] and offer["Confirmation"]
+    local_edit("start", Target=timeout_slot, error="rejected")
+    assert count() == prior_count
     close()
     command.remove("--allow-replay")
     boot()

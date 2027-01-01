@@ -191,12 +191,12 @@ internal sealed partial class WorkspaceWindow
         RequireClean();
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择本机父任务。");
         var basis = View;
-        if (child != null && child.Locator is not ("annotated" or "template"))
+        if (child != null && child.Locator is not ("annotated" or "template" or "uia"))
             throw new InvalidOperationException("此回放使用其他定位方式，请在原编辑器中调整。");
         var name = new TextBox { Header = "回放名称", MaxLength = 120, Text = child?.Name ?? "" };
         var profile = new TextBox { Header = "scripts 内的 JSON 文件名", MaxLength = 120, Text = child?.Executable ?? "" };
-        var mode = new ComboBox { Header = "定位方式", ItemsSource = new[] { "窗口内标注坐标", "PNG 模板匹配" },
-            SelectedIndex = child?.Locator == "template" ? 1 : 0 };
+        var mode = new ComboBox { Header = "定位方式", ItemsSource = new[] { "窗口内标注坐标", "PNG 模板匹配", "UIA 左键控件（v1）" },
+            SelectedIndex = child?.Locator switch { "template" => 1, "uia" => 2, _ => 0 } };
         var delay = new TextBox { Header = "父任务启动后的秒数", Text = (child?.DelaySeconds ?? 0).ToString() };
         var enabled = new ToggleSwitch { Header = "启用回放", IsOn = child?.Enabled ?? false };
         var form = new StackPanel { Spacing = 8 };
@@ -222,7 +222,7 @@ internal sealed partial class WorkspaceWindow
         var view = (await ReadAsync(request, basis.Position.Epoch)).Arguments ?? throw new InvalidOperationException("未取得回放预览。");
         if (view.Confirmation is not Guid token) throw new InvalidOperationException("回放确认已失效。");
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = parent.Name + " · " + child.Name,
-            Content = $"{view.Program} · {(child.Locator == "template" ? "模板" : "标注")} · 延时 {child.DelaySeconds} 秒\n{view.Text}\n\n回放会在本机切换前台窗口、移动鼠标并点击。授权期间定时任务也可执行，关闭界面后仍有效。请先核对配置文件和目标。修改任务或重启后台后需重新授权。",
+            Content = $"{view.Program} · {(child.Locator == "uia" ? "UIA 左键控件" : child.Locator == "template" ? "模板" : "标注")} · 延时 {child.DelaySeconds} 秒\n{view.Text}\n\n回放会切换前台窗口。UIA 直接操作控件，找不到时停止。标注和模板会移动鼠标并点击。授权期间定时任务也可执行，关闭界面后仍有效。请先核对配置文件和目标。修改任务或重启后台后需重新授权。",
             PrimaryButtonText = view.Approved ? "撤销授权" : "授权本次后台运行期间回放", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         await ReadAsync(request with { Method = "grant-replay", Instance = token, Enabled = !view.Approved }, basis.Position.Epoch);

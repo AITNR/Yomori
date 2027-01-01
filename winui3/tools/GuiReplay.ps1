@@ -35,7 +35,7 @@ if ($Mode -in @('annotated', 'template') -and -not $InputFile) { $InputFile = $P
 $ErrorActionPreference = 'Stop'
 function Assert-WorkspaceTarget {
     if (-not $WorkspaceProcess) { return }
-    if ($Mode -eq 'uia' -or $WorkspaceProcess -le 0 -or $WorkspaceHost -le 0) { throw '独立回放目标无效。' }
+    if ($WorkspaceProcess -le 0 -or $WorkspaceHost -le 0) { throw '独立回放目标无效。' }
     $owner = [Diagnostics.Process]::GetProcessById($WorkspaceHost)
     try {
         if ($owner.HasExited -or $owner.StartTime.ToUniversalTime().Ticks -ne $WorkspaceHostStarted) { throw '工作区后台已改变。' }
@@ -158,6 +158,11 @@ public static class GuiRplNative {
     [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
+    public static bool CursorAt(int x, int y) {
+        POINT point;
+        return GetCursorPos(out point) && point.X == x && point.Y == y;
+    }
     public static void MoveCursor(int x, int y) {
         if (!SetCursorPos(x, y))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "SetCursorPos failed");
@@ -271,7 +276,7 @@ function Find-Window($titleContains, $processName) {
         if ($WorkspaceProcess -and $w.Current.ProcessId -ne $WorkspaceProcess) { continue }
         $proc = ''
         try { $proc = (Get-Process -Id $w.Current.ProcessId -ErrorAction SilentlyContinue).ProcessName } catch {}
-        if ($Mode -eq 'uia') {
+        if ($Mode -eq 'uia' -and -not $WorkspaceProcess) {
             if ((-not $titleContains -or $w.Current.Name -like "*$titleContains*") -and
                 (-not $processName -or $proc -like "*$processName*")) { return $w }
             continue
@@ -292,6 +297,7 @@ function Same-Step($el, $step) {
 }
 
 function Resolve-ByPath($window, $path) {
+    if ($WorkspaceProcess -and -not (Same-Step $window $path[0])) { throw '录制窗口已改变。' }
     $cur = $window
     # path[0] 是录制时的顶层窗口本身；回放已经拿到窗口，从第二层开始往下走。
     for ($i = 1; $i -lt $path.Count; $i++) {
@@ -304,8 +310,10 @@ function Resolve-ByPath($window, $path) {
             if (Same-Step $child $step) { $matches += $child }
         }
         $index = [int]$step.i
+        if ($WorkspaceProcess -and ($matches.Count -ne 1 -or $index -ne 0)) { throw '无法唯一定位控件。' }
         if ($matches.Count -le $index) { return $null }
         $cur = $matches[$index]
+        if ($WorkspaceProcess -and $cur.Current.ProcessId -ne $WorkspaceProcess) { throw '控件进程已改变。' }
     }
     return $cur
 }
@@ -321,6 +329,15 @@ function Invoke-Element($el) {
         try {
             $pattern = $null
             if (-not $el.TryGetCurrentPattern($t.p, [ref]$pattern)) { continue }
+            if ($WorkspaceProcess) {
+                if ($el.Current.ProcessId -ne $WorkspaceProcess -or $el.Current.IsOffscreen -or -not $el.Current.IsEnabled -or
+                    $el.Current.IsPassword -or $window.Current.NativeWindowHandle -ne $targetHwnd.ToInt32()) { throw '控件状态已改变。' }
+                $again = Resolve-ByPath $window $path
+                if ($null -eq $again -or -not [System.Windows.Automation.Automation]::Compare($again, $el)) { throw '控件已改变。' }
+                Assert-WorkspaceTarget
+                if ([GuiRplNative]::PidOf($targetHwnd) -ne $WorkspaceProcess -or
+                    [GuiRplNative]::GetForegroundWindow() -ne $targetHwnd) { throw '前台窗口已改变。' }
+            }
             switch ($t.n) {
                 'Invoke'         { $pattern.Invoke() }
                 'SelectionItem'  { $pattern.Select() }
@@ -329,7 +346,7 @@ function Invoke-Element($el) {
             }
             return $t.n
         }
-        catch { Write-RplLog ('[uia] {0} 失败：{1}' -f $t.n, (Format-ReplayFailure $_)) }
+        catch { if ($WorkspaceProcess) { throw }; Write-RplLog ('[uia] {0} 失败：{1}' -f $t.n, (Format-ReplayFailure $_)) }
     }
     return ''
 }
@@ -463,6 +480,7 @@ function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
     Start-Sleep -Milliseconds 40
     # 光标移过去之后再确认一次：中途被别的窗口盖住就不要点。
     [void](Assert-ClickPoint $hwnd $x $y '移动光标后复查')
+    if ($WorkspaceProcess -and -not [GuiRplNative]::CursorAt($x, $y)) { throw '实际光标已偏离目标。' }
     [GuiRplNative]::mouse_event([GuiRplNative]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
     [GuiRplNative]::mouse_event([GuiRplNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
 }
@@ -610,6 +628,7 @@ foreach ($act in $doc.actions) {
     $lastMs = [int]$act.ms
     if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
 
+    if ($WorkspaceProcess -and ($act.kind -ne 'click' -or $act.button -ne 'left')) { throw '仅支持 UIA 左键控件操作。' }
     if ($act.kind -eq 'key') {
         Replay-Key $act
         Write-RplLog ('按键 vk=' + $act.vk + '（+' + $sw.ElapsedMilliseconds + 'ms）')
@@ -632,10 +651,12 @@ foreach ($act in $doc.actions) {
     }
 
     if ($patternUsed) {
+        if ($WorkspaceProcess) { Write-RplLog ('已执行控件操作 ' + $patternUsed); continue }
         Write-RplLog ('控件 ' + $el.Current.Name + ' → ' + $patternUsed + '（+' + $sw.ElapsedMilliseconds + 'ms）')
         continue
     }
 
+    if ($WorkspaceProcess) { throw '控件不可操作，已禁止坐标兜底。' }
     # 控件路径找不到 / 不支持任何 pattern：退回录制时的窗口内百分比坐标。
     $rect = $window.Current.BoundingRectangle
     $x = $rect.X + $rect.Width * [double]$act.xRel
