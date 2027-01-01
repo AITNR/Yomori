@@ -1,3 +1,4 @@
+using Yomori.Domain.Skydive;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Client;
@@ -130,7 +131,7 @@ internal sealed class WorkspaceTile
         // A lost frame must not suppress a stop request. The host still checks the
         // original viewer, instance, lease, binding, channel and review code.
         if ((approved && !CanInput) || _target.Mode != "direct_gpu") throw new InvalidOperationException("直传画面已变化。");
-        var command = Intent("sky-review") with { Enabled = approved, Name = approved && navigation != null ? "confirm-key-" + navigation : approved && frames ? "confirm-five-previews" : approved && preview ? "confirm-window-preview" : null, ViewerWindow = window, Target = code.ToString("N") };
+        var command = Intent("sky-review") with { Enabled = approved, Name = approved && navigation != null ? ReviewedClick.Confirmation(navigation) : approved && frames ? "confirm-five-previews" : approved && preview ? "confirm-window-preview" : null, ViewerWindow = window, Target = code.ToString("N") };
         var reply = await _client.SendAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message);
     }

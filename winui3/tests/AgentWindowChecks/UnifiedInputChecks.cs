@@ -58,13 +58,16 @@ internal static class UnifiedInputChecks
     private static async Task NavigationAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
     {
         const string binding = "0123456789abcdef0123456789abcdef";
-        foreach (string scenario in new[] { "revoked", "ok", "contradiction", "zero", "lost-release" })
+        foreach (string scenario in new[] { "revoked", "ok", "click", "contradiction", "zero", "lost-release" })
         {
             var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
             bool current = true;
             Task<string> Send(string key) => session.NavigateOnceAsync(key, binding, 640, 360, () => current);
             Require(await Send("alt") == "rejected");
-            var pending = Send("right");
+            foreach (var bad in new[] { "click:640:0:640:360", "click:0:360:640:360", "click:-1:0:640:360",
+                "click:0:1:800:600", "click:00:0:640:360", "click:1:1:640:360:right" })
+                Require(await Send(bad) == "rejected");
+            var pending = Send(scenario == "click" ? "click:639:359:640:360" : "right");
             var capability = agent.Expect("window_input_capabilities");
             agent.Reply(capability, true, capability.Text);
             var open = agent.Expect("input_open_v1");
@@ -76,7 +79,9 @@ internal static class UnifiedInputChecks
                 var batch = agent.Expect("input_batch_v1");
                 Require(batch.Key == open.Key && batch.Button == binding && batch.Delta == 1 && batch.Y == 1 &&
                     batch.Width == 640 && batch.Height == 360 && batch.EndX == 640 && batch.EndY == 360 &&
-                    batch.Text == """[{"type":"key","keys":["right"],"ms":40}]""");
+                    batch.Text == (scenario == "click"
+                        ? """[{"type":"click","x":639,"y":359,"button":"left","count":1,"modifiers":[],"ms":40}]"""
+                        : """[{"type":"key","keys":["right"],"ms":40}]"""));
                 agent.Reply(batch, true, scenario == "zero" ? "sky_zero_v1:1:2" : JsonSerializer.Serialize(new {
                     serial = 1, statuses = new[] { "succeeded" }, dispatched = 1, held = 0, ticks = 1,
                     first_us = 1, elapsed_us = 40000, reason = 0, attempted = scenario == "contradiction" }));

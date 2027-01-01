@@ -123,6 +123,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
         fields["scope"] = JsonSerializer.SerializeToElement(route switch
         {
             "yomori_window" => "foreground_metadata",
+            "yomori_input" when fields.ContainsKey("x") => "foreground_click",
             "yomori_input" => fields.ContainsKey("keys") ? "foreground_sequence" : "foreground_navigation",
             "yomori_screenshot" or "yomori_frames" => "foreground_preview",
             _ => throw new ArgumentException()

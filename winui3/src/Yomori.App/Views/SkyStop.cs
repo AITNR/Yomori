@@ -16,9 +16,9 @@ internal static class SkyStop
     {
         "ended" => "核对已结束。",
         "partial_released" => "已执行部分步骤，输入已释放，剩余步骤已取消。",
-        "delivered_released" => "方向键已投递，控制已释放。",
-        "rejected" => "本次方向键未投递。",
-        "release_unknown" => "释放未确认，请核对远端按键。",
+        "delivered_released" => "输入已投递，控制已释放。",
+        "rejected" => "本次输入未投递。",
+        "release_unknown" => "释放未确认，请核对远端按键和鼠标。",
         "unknown" => "投递结果不明，请勿重试。",
         _ => "停止结果未确认，请核对远端状态。"
     };

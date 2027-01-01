@@ -1,3 +1,4 @@
+using Yomori.Domain.Skydive;
 using System.Text.Json;
 
 namespace Yomori.Services;
@@ -204,14 +205,18 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     internal static bool NavigationKey(string? key) => key is "up" or "down" or "left" or "right";
     internal async Task<string> NavigateOnceAsync(string key, string binding, int width, int height, Func<bool> current)
     {
-        if (scope != "sky" || LocalConsole || Evidence || !NavigationKey(key) || binding.Length != 32 ||
+        bool click = ReviewedClick.TryRead(key, out var point) && point.Width == width && point.Height == height;
+        if (scope != "sky" || LocalConsole || Evidence || (!NavigationKey(key) && !click) || binding.Length != 32 ||
             !DirectFrameLayout.SupportsSize(width, height) || Interlocked.Exchange(ref _navigationUsed, 1) != 0)
             return "rejected";
         var progress = new AgentWriteProgress(() => { });
         try
         {
             if (!current() || !await OpenAsync().ConfigureAwait(false) || !current()) return "rejected";
-            var result = await ExecuteAsync(JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { key }, ms = 40 } }),
+            var payload = click
+                ? JsonSerializer.Serialize(new[] { new { type = "click", x = point.X, y = point.Y, button = "left", count = 1, modifiers = Array.Empty<string>(), ms = 40 } })
+                : JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { key }, ms = 40 } });
+            var result = await ExecuteAsync(payload,
                 1, binding, width, height, width, height, remaining: 1, progress: progress, voiceCurrent: current).ConfigureAwait(false);
             if (progress.Flushed && result.Report is { Held: 0 } report && report.MatchedPrefix([1]) == 1)
                 return "delivered";

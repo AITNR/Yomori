@@ -93,9 +93,11 @@ internal sealed partial class HostState
             Tool("yomori_frames", "open 申请最多五张前台窗口 PNG 缩略图，间隔至少一秒。用 progress 获取本次 step，acquire 传 review 和 step，每次成功后重新查询。close 结束，不提供显存句柄。" + approval,
                 new { action = new { @enum = new[] { "open", "progress", "acquire", "close", "result" } }, request = batch, review = batch, step = batch }, false, "action")];
         if (!write || !input) return tools;
-        return [.. tools, Tool("yomori_input", "start 用 key 申请一次方向键，或 keys 申请 2 至 5 步固定顺序。确认后按步 execute，连续操作须带 progress 返回的最新 step。每 10 秒查询 progress，失联 15 秒撤回。未知结果不要重发。" + approval,
+        var pixel = new { type = "integer", minimum = 0, maximum = 16383 };
+        var size = new { type = "integer", minimum = 1, maximum = 16384 };
+        return [.. tools, Tool("yomori_input", "start 可用 x、y、width、height 单独申请一次鼠标左键单击，使用原窗口客户区像素和实际宽高，左上角为 (0,0)，不能使用缩略图坐标或与按键混用。也可用 key 申请一次方向键，或 keys 申请 2 至 5 步固定顺序。确认后按步 execute，连续操作须带 progress 返回的最新 step。每 10 秒查询 progress，失联 15 秒撤回。未知结果不要重发。" + approval,
             new { action = new { @enum = new[] { "start", "progress", "execute", "pause", "resume", "stop", "handoff", "result" } },
-                request = batch, review = batch, step = batch, key = skyFields["key"], keys = skyFields["keys"] }, false, "action")];
+                request = batch, review = batch, step = batch, key = skyFields["key"], keys = skyFields["keys"], x = pixel, y = pixel, width = size, height = size }, false, "action")];
     }
 
     internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct, Guid caller = default)

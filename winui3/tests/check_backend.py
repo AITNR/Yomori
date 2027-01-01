@@ -744,6 +744,18 @@ def sky_checks(imported):
                 assert ask_sky(caller, **navigation)["result"]["isError"]
                 assert ask_sky(caller, **sequence)["result"]["isError"]
             else:
+                click = dict(action="start", request=uuid.uuid4().hex, x=0, y=359, width=640, height=360)
+                for bad in (dict(x=-1), dict(y=360), dict(x=640), dict(x=True), dict(width=0), dict(height=16385),
+                            dict(key="left"), dict(button="right"), dict(x=0.5), dict(keys=["up", "left"])):
+                    assert scoped("input", **dict(click, **bad))["error"]["code"] == -32602
+                held = value(scoped("input", **click))
+                assert held["scope"] == "foreground_click" and value(scoped("input", **click))["review"] == held["review"]
+                assert scoped("input", **dict(click, x=1))["result"]["isError"]
+                assert scoped("input", action="execute", review=held["review"])["result"]["isError"]
+                ended = value(scoped("input", action="stop", review=held["review"]))
+                assert ended["scope"] == "foreground_click" and ended["phase"] == "cancelled" and ended["delivered"] == 0
+                assert value(scoped("input", **click)) == ended
+                print("PASS click coordinates, immutable request, no unapproved input and no replay", flush=True)
                 for direction in (dict(key="left"), dict(keys=["up", "left"])):
                     delegated = value(scoped("input", action="start", request=uuid.uuid4().hex, **direction))
                     delegated_id = delegated["review"]

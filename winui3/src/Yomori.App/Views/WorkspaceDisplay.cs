@@ -1,3 +1,4 @@
+using Yomori.Domain.Skydive;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -61,7 +62,7 @@ internal sealed partial class WorkspaceDisplay : Window
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };
-            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张或最多五张缩略图、单次方向键或固定顺序的多步方向键均需单独确认。");
+            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张或最多五张缩略图、单次左键点击、单次方向键或固定顺序的多步方向键均需单独确认。");
             bar.Children.Add(inspect);
             var navigationStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
             bar.Children.Add(navigationStatus);
@@ -120,7 +121,7 @@ internal sealed partial class WorkspaceDisplay : Window
                         inspect.Content = state switch
                         {
                             _ when state.StartsWith("armed:", StringComparison.Ordinal) => $"已投递 {state[6..]}，点击交还",
-                            "armed" => "撤销方向键授权",
+                            "armed" => "撤销输入授权",
                             "executing" => "停止并释放输入",
                             "releasing" => "等待释放回执",
                             _ when state.StartsWith("frames:", StringComparison.Ordinal) => $"已共享 {state[7..]}，点击撤销",
@@ -189,7 +190,13 @@ internal sealed partial class WorkspaceDisplay : Window
                             prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对完整确认码。申请发起后 30 秒内，对方可分次查看当前窗口，最多五张 PNG，可能包含个人信息。每次间隔至少一秒。离开前台即撤销，无键盘或鼠标权限。";
                             prompt.PrimaryButtonText = "允许最多五张";
                         }
-                        if (navigation != null)
+                        if (ReviewedClick.TryRead(navigation, out var point))
+                        {
+                            prompt.Title = $"允许鼠标左键单击 ({point.X}, {point.Y})？";
+                            prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对程序和完整确认码。以客户区左上角为 (0,0)，向右 {point.X}、向下 {point.Y} 像素，移动鼠标并单击一次。界面内容可能变化，点击可能提交操作。申请发起后 30 秒内有效，尺寸变化或失焦即取消。不会共享图片。";
+                            prompt.PrimaryButtonText = "允许单击一次";
+                        }
+                        else if (navigation != null)
                         {
                             var keys = navigation.Split(',');
                             if (keys.Length is < 1 or > 5) throw new InvalidOperationException();
@@ -218,7 +225,7 @@ internal sealed partial class WorkspaceDisplay : Window
                             {
                                 observation = ticket;
                                 navigationStatus.Text = "";
-                                inspect.Content = navigation != null ? "撤销方向键授权" : preview ? "撤销图片共享" : "停止限时核对";
+                                inspect.Content = navigation != null ? "撤销输入授权" : preview ? "撤销图片共享" : "停止限时核对";
                             }
                             await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
                                 decision == ContentDialogResult.Primary, preview, navigation, frames);
