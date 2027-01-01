@@ -240,6 +240,8 @@ pub struct TaskSpec {
     #[serde(default)]
     pub wait_process_name: String,
     #[serde(default)]
+    pub workspace_monitor_keyword: Option<String>,
+    #[serde(default)]
     pub window_process_keyword: Option<String>,
     #[serde(default)]
     pub confirm_enter_delay_seconds: i32,

@@ -1590,6 +1590,22 @@ impl Runner {
             return RunOutcome::Continue;
         }
 
+        let scoped = task.workspace_monitor_keyword.as_deref();
+        let scoped_command = wait_mode::normalize(&task.wait_mode) == wait_mode::CMDLINE_KEYWORD;
+        if let Some(keyword) = scoped {
+            let needle = keyword.to_lowercase();
+            if !monitor_spec.is_direct() || keyword.trim().is_empty() || keyword.encode_utf16().count() > 100 ||
+                keyword.chars().any(char::is_control) || task.subtasks.iter().any(|s| s.enabled) ||
+                !script_path.to_ascii_lowercase().ends_with(".exe") ||
+                (if scoped_command { !script_path.to_lowercase().contains(&needle) &&
+                    !(task.use_args && task.args.to_lowercase().contains(&needle)) }
+                 else { wait_mode::normalize(&task.wait_mode) != wait_mode::WINDOW_TITLE }) {
+                let message = "无法核实工作区脚本监控条件，未启动";
+                self.mark_task_error(message);
+                self.raise_task_completed(&name, index, total, 0, message, true);
+                return RunOutcome::Continue;
+            }
+        }
         let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
             Ok(pair) => pair,
             Err(error) => {
@@ -1899,7 +1915,28 @@ impl Runner {
                     }
                 }
                 monitor::MonitorKind::Direct => {
-                    if let ProcessStatus::Exited(code) = status {
+                    let mut ready = true;
+                    if let Some(keyword) = scoped {
+                        let (present, complete) = if exited { (false, true) }
+                            else if !matches!(status, ProcessStatus::Running) { (false, false) }
+                            else if scoped_command { (true, true) }
+                            else {
+                                let sample = monitor::workspace_title(pid, keyword, &mut |f| window_diagnostics.report(f));
+                                window_diagnostics.end_observation();
+                                // A recycled PID after the read cannot establish a match.
+                                if matches!(self.poll_tracked(pid), Some(ProcessStatus::Running)) { sample }
+                                else { (false, false) }
+                            };
+                        if exited && !monitor_seen {
+                            let message = "脚本已退出，未观察到本次启动的监控目标";
+                            self.mark_task_error(message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                        }
+                        monitor_seen |= present;
+                        ready = monitor_seen && monitor::confirmed_absence(&mut monitor_absent_since,
+                            present, complete, now, MONITOR_ABSENT_GRACE_SECONDS);
+                    }
+                    if let (true, ProcessStatus::Exited(code)) = (ready, status) {
                         *script_exited = task.uses_script_exit_cleanup();
                         {
                             let mut state = self.state.lock().unwrap();
@@ -1917,6 +1954,11 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
+                        if scoped.is_some() && code != 0 {
+                            let message = format!("工作区脚本异常退出，退出码：{code}");
+                            self.mark_task_error(&message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                        }
                         if track_ok_ap && code != 0 {
                             let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
                             self.mark_task_error(&message);

@@ -1587,6 +1587,14 @@ try:
             assert probe_result["Channel"] == "test" and probe_result["Readiness"] == "ready"
             assert probe_result["Logon"] and probe_result["Payload"] and snap()["Revision"] == revision
             assert not (imported / "scripts" / "starts.txt").exists()
+            # This loopback advertises 3.2.29. Do not let it interpret a scoped
+            # keyword as an ordinary wait or a session-wide cleanup candidate.
+            old_monitor = uuid.uuid4().hex
+            edit("wait-mode", Target=task, Name="window_title", Executable="Workspace", Enabled=True, op=old_monitor)
+            edit("start", Target=remote, error="rejected")
+            assert not json.loads((imported / calendar).read_text(encoding="utf-8-sig"))["Runs"]
+            edit("undo", Target=old_monitor)
+            revision = snap()["Revision"]
             target_manifest = imported / "agent-target.json"
             with target_manifest.open("rb") as source:
                 assert json.load(source)["Session"] == 42
@@ -1914,6 +1922,31 @@ try:
             assert len(receipt.read_text().splitlines()) == 2 and agent.poll() is None
             call("stop-script", **request, error="stale")
             print("PASS Rust agent script-only stop and stale replay after settlement", flush=True)
+            caption = sandbox / "caption.flag"
+            for mode, keyword, expected in [("cmdline_keyword", "hostworker.EXE", "completed"),
+                                             ("window_title", "窗口 sample", "completed"),
+                                             ("window_title", "missing-caption-84", "failed")]:
+                change = uuid.uuid4().hex
+                edit("wait-mode", Target=task, Name=mode, Executable=keyword, Enabled=True, op=change)
+                if mode == "window_title":
+                    caption.touch()
+                prior = len(receipt.read_text().splitlines())
+                watched = edit("start", Target=remote)["Run"]
+                until(lambda: len(receipt.read_text().splitlines()), lambda n: n == prior + 1, 25)
+                time.sleep(4)
+                ended = time.monotonic()
+                (sandbox / "finish.flag").touch()
+                result = until(lambda: call("history")["History"][0],
+                               lambda row: row["Batch"] == watched["Batch"] and row["State"] != "running", 40)
+                assert result["State"] == expected, result
+                if expected == "completed":
+                    assert time.monotonic() - ended >= 14, "agent did not confirm continuous absence"
+                assert len(receipt.read_text().splitlines()) == prior + 1 and agent.poll() is None
+                (sandbox / "finish.flag").unlink()
+                caption.unlink(missing_ok=True)
+                edit("undo", Target=change)
+                print("PASS Rust scoped monitor", mode, expected, flush=True)
+            revision = snap()["Revision"]
         finally:
             (sandbox / "finish.flag").touch()
             if agent.poll() is None:
@@ -1933,14 +1966,14 @@ try:
         agent = subprocess.Popen(local, cwd=isolated, env=child_env)
         try:
             until(lambda: snap()["AgentOnline"], bool, 30)
-            assert len(receipt.read_text().splitlines()) == 2
+            assert len(receipt.read_text().splitlines()) == 5
             print("PASS isolated workspace key, no product fallback, loopback only", flush=True)
             # Only the isolated fixture agent is interrupted. Use the worker receipt to prove
             # delivery, then reconnect a fresh agent without acknowledging the old command.
             (sandbox / "finish.flag").unlink()
             lost_op = uuid.uuid4().hex
             dispatched = write("start", revision, Target=remote, op=lost_op)["Run"]
-            until(lambda: len(receipt.read_text().splitlines()), lambda n: n == 3, 25)
+            until(lambda: len(receipt.read_text().splitlines()), lambda n: n == 6, 25)
             old_worker = int(receipt.read_text().splitlines()[-1])
             agent.kill()
             agent.wait(10)
@@ -1959,7 +1992,7 @@ try:
             write("start", revision, Target=remote, error="busy")
             original = call("operation", Operation=lost_op, error="uncertain")["Run"]
             assert original["CommandId"] == lost["CommandId"] and original["Generation"] == lost["Generation"]
-            assert len(receipt.read_text().splitlines()) == 3
+            assert len(receipt.read_text().splitlines()) == 6
             assert sum(row["Batch"] == lost["Batch"] for row in call("history")["History"]) == 1
             print("PASS Rust agent loss after confirmed launch, fresh agent cannot settle or replay original command", flush=True)
         finally:

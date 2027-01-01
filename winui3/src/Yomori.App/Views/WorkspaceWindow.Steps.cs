@@ -131,7 +131,7 @@ internal sealed partial class WorkspaceWindow
         content.Children.Add(monitor);
         content.Children.Add(keyword);
         content.Children.Add(Text(13, "关键词只检查本次启动的脚本。命令匹配程序路径或授权参数，标题匹配可见窗口。关键词会保存在工作区，请勿填写密码。"));
-        content.Children.Add(Text(13, "选择后只支持无子任务的本机任务。目标须先出现再连续消失 15 秒，启动程序也须退出。不会按名称关闭目标。"));
+        content.Children.Add(Text(13, "关键词支持本机和 Rust 3.2.32 以上的通道代理，目标进程选项仅限本机。请先停用子任务。目标须先出现再连续消失 15 秒，启动程序也须退出。"));
         content.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
             Text = "开启后只确认启动，不等待执行结果。脚本可能与后续任务同时运行，之后停止队列不会结束该脚本。请先停用子任务。关闭后等待脚本退出。" });
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = new ScrollViewer { Content = content, MaxHeight = 420 },

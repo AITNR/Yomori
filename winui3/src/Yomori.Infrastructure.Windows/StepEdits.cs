@@ -79,7 +79,7 @@ public sealed partial class LocalCalendar
             }
             else if (name is WaitModes.WindowTitle or WaitModes.CmdlineKeyword)
             {
-                if (enabled != true || parent.HasEnabledSubtasks) throw new InvalidOperationException("请先停用子任务，并确认本机监控范围。");
+                if (enabled != true || parent.HasEnabledSubtasks) throw new InvalidOperationException("请先停用子任务，并确认脚本监控范围。");
                 parent.WaitProcessName = MonitorKeyword(executable);
             }
             else parent.WaitProcessName = "";

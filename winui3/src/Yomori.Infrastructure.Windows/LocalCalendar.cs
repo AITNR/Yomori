@@ -228,8 +228,10 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             string? keyword = null;
             if (task.WaitMode is WaitModes.WindowTitle or WaitModes.CmdlineKeyword)
             {
-                if (channel.Length != 0 || task.HasEnabledSubtasks)
-                    throw new InvalidOperationException("关键词监控仅支持无子任务的本机脚本。");
+                if (task.HasEnabledSubtasks)
+                    throw new InvalidOperationException("关键词监控仅支持无子任务的脚本。");
+                if (channel.Length != 0 && generation != null && _agents?.Require(channel).SupportsScopedMonitor(generation) != true)
+                    throw new InvalidOperationException("关键词监控需要 Rust 代理 3.2.32 或更高版本，请更新目标代理并重新连接。");
                 keyword = MonitorKeyword(task.WaitProcessName);
             }
             var children = new List<Child>();
