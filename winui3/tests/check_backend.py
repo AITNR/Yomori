@@ -1490,6 +1490,19 @@ def isolated_catalog():
             assert pointer(action="execute", review=pending["review"])["result"]["isError"]
             cancelled = pointer(action="stop", review=pending["review"])["result"]
             assert json.loads(cancelled["content"][0]["text"])["phase"] == "cancelled"
+            drag = dict(point, gesture="drag", request=uuid.uuid4().hex, end_x=800, end_y=600)
+            for invalid in (dict(end_x=1920), dict(end_y=-1), dict(end_x=960, end_y=540), dict(gesture="move"), dict(ms=100)):
+                assert pointer(**dict(drag, **invalid))["error"]["code"] == -32602
+            for args in [drag, *(dict(point, gesture=g, request=uuid.uuid4().hex) for g in
+                                 ("move", "right_click", "middle_click", "scroll_up", "scroll_down")),
+                         dict(action="start", key="enter", request=uuid.uuid4().hex)]:
+                offer = json.loads(pointer(**args)["result"]["content"][0]["text"])
+                assert offer["phase"] == "pending_local_preview"
+                changed = dict(args, end_x=801) if args == drag else dict(point, request=args["request"])
+                assert pointer(**changed)["result"]["isError"]
+                assert pointer(action="execute", review=offer["review"])["result"]["isError"]
+                assert not pointer(action="stop", review=offer["review"])["result"]["isError"]
+            print("PASS immutable gestures, drag endpoint and single keys require separate review", flush=True)
             print("PASS 1080p click admission, unrepresentable 4K edge and no unapproved execution", flush=True)
             snap = call("snapshot")["Snapshot"]
             invite = dict(action="request", request=uuid.uuid4().hex, channel="test", mode="mstscax_capture", disconnect=False)

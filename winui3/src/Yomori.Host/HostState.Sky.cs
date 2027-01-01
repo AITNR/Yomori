@@ -58,12 +58,12 @@ internal sealed partial class HostState
     } : new
     {
         phase = active.Paused ? "paused" : !active.Approved ? "pending_local_preview" : active.Navigation != null ? "ready" : "observing",
-        review = active.Code.ToString("N"), scope = ReviewedClick.TryRead(active.Navigation, out _) ? "foreground_click" : active.Navigation != null ? "foreground_navigation" : active.Preview ? "foreground_preview" : "foreground_metadata", delivered = 5 - active.Remaining,
+        review = active.Code.ToString("N"), scope = ReviewedPointer.TryRead(active.Navigation, out _) ? "foreground_click" : active.Navigation != null ? "foreground_navigation" : active.Preview ? "foreground_preview" : "foreground_metadata", delivered = 5 - active.Remaining,
         expires_in_ms = Math.Max(0, 30000 - (Environment.TickCount64 - active.Started))
     };
     private static object SkyStatus(SkyReceipt receipt) => new
     {
-        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Tool == "yomori_frames" ? "foreground_frames" : receipt.Navigation?.Contains(',') == true ? "foreground_sequence" : ReviewedClick.TryRead(receipt.Navigation, out _) ? "foreground_click" : receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
+        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Tool == "yomori_frames" ? "foreground_frames" : receipt.Navigation?.Contains(',') == true ? "foreground_sequence" : ReviewedPointer.TryRead(receipt.Navigation, out _) ? "foreground_click" : receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
         delivered = receipt.Delivered, expires_in_ms = 0
     };
     private SkyReview? _skyReview;
@@ -119,8 +119,12 @@ internal sealed partial class HostState
             {
                 int Pixel(string name) => args.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number &&
                     v.TryGetInt32(out int n) ? n : throw new ArgumentException();
-                var point = new ReviewedClick(Pixel("x"), Pixel("y"), Pixel("width"), Pixel("height"));
-                if (count != 7 || !point.Valid) throw new ArgumentException();
+                bool explicitGesture = args.TryGetProperty("gesture", out var gesture);
+                string kind = !explicitGesture ? "click" : gesture.ValueKind == JsonValueKind.String
+                    ? gesture.GetString()! : throw new ArgumentException();
+                var point = new ReviewedPointer(Pixel("x"), Pixel("y"), Pixel("width"), Pixel("height"), kind,
+                    kind == "drag" ? Pixel("end_x") : -1, kind == "drag" ? Pixel("end_y") : -1);
+                if (count != (kind == "drag" ? 10 : explicitGesture ? 8 : 7) || !point.Valid) throw new ArgumentException();
                 navigation = point.Token;
             }
             else if (scope.ValueEquals("foreground_sequence"))
@@ -130,8 +134,11 @@ internal sealed partial class HostState
             }
             else if (scope.ValueEquals("foreground_navigation"))
             {
-                if (count != 4 || !args.TryGetProperty("key", out var key) || key.ValueKind != JsonValueKind.String ||
-                    !WorkspaceAgent.NavigationKey(navigation = key.GetString())) throw new ArgumentException();
+                if (count != 4 || !args.TryGetProperty("key", out var key) || key.ValueKind != JsonValueKind.String)
+                    throw new ArgumentException();
+                navigation = key.GetString();
+                if (route == "yomori_input" ? !ReviewedKey.Allowed(navigation) : !WorkspaceAgent.NavigationKey(navigation))
+                    throw new ArgumentException();
             }
             else if (count != 3 || (!scope.ValueEquals("foreground_metadata") && !scope.ValueEquals("foreground_preview"))) throw new ArgumentException();
             preview = scope.ValueEquals("foreground_preview");
@@ -336,11 +343,11 @@ internal sealed partial class HostState
         }
         else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
         {
-            if (ReviewedClick.TryRead(pending.Navigation, out var point) &&
+            if (ReviewedPointer.TryRead(pending.Navigation, out var point) &&
                 (point.Width != result.Width || point.Height != result.Height))
             {
                 EndSkyReview("rejected");
-                return Failure(id, "stale", "sky", "点击申请的客户区尺寸与当前窗口不一致。", "请重新核对尺寸和坐标后申请。");
+                return Failure(id, "stale", "sky", "鼠标申请的客户区尺寸与当前窗口不一致。", "请重新核对尺寸和坐标后申请。");
             }
             _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
             result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview, Navigation = pending.Navigation, Frames = pending.Frames };

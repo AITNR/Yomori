@@ -14,8 +14,8 @@ public sealed partial class WorkspaceAgent
     public async Task<KeyOutcome> NavigateAsync(string generation, long adapter, SkyInspection target,
         string reference, string key, Func<bool> authorized, CancellationToken stop)
     {
-        bool click = ReviewedClick.TryRead(key, out var point) && point.Width == target.Width && point.Height == target.Height;
-        if ((!NavigationKey(key) && !click) || adapter == 0 || !SeparateSession || !GpuCurrent(generation) ||
+        bool click = ReviewedPointer.TryRead(key, out var point) && point.Width == target.Width && point.Height == target.Height;
+        if ((!ReviewedKey.Allowed(key) && !click) || adapter == 0 || !SeparateSession || !GpuCurrent(generation) ||
             _server.CaptureEpoch(generation) is not int epoch) return new("rejected", true);
         bool Live() => !stop.IsCancellationRequested && authorized() && GpuCurrent(generation) &&
             _server.CaptureEpoch(generation) == epoch;

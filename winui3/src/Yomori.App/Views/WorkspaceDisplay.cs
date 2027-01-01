@@ -62,7 +62,7 @@ internal sealed partial class WorkspaceDisplay : Window
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };
-            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张或最多五张缩略图、单次左键点击、单次方向键或固定顺序的多步方向键均需单独确认。");
+            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张或最多五张缩略图、单次鼠标操作、单次按键或固定顺序的多步方向键均需单独确认。");
             bar.Children.Add(inspect);
             var navigationStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
             bar.Children.Add(navigationStatus);
@@ -190,11 +190,18 @@ internal sealed partial class WorkspaceDisplay : Window
                             prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对完整确认码。申请发起后 30 秒内，对方可分次查看当前窗口，最多五张 PNG，可能包含个人信息。每次间隔至少一秒。离开前台即撤销，无键盘或鼠标权限。";
                             prompt.PrimaryButtonText = "允许最多五张";
                         }
-                        if (ReviewedClick.TryRead(navigation, out var point))
+                        if (ReviewedPointer.TryRead(navigation, out var point))
                         {
-                            prompt.Title = $"允许鼠标左键单击 ({point.X}, {point.Y})？";
-                            prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对程序和完整确认码。以客户区左上角为 (0,0)，向右 {point.X}、向下 {point.Y} 像素，移动鼠标并单击一次。界面内容可能变化，点击可能提交操作。申请发起后 30 秒内有效，尺寸变化或失焦即取消。不会共享图片。";
-                            prompt.PrimaryButtonText = "允许单击一次";
+                            string action = point.Gesture switch
+                            {
+                                "click" => "左键单击", "right_click" => "右键单击", "middle_click" => "中键单击",
+                                "move" => "不按任何按钮", "scroll_up" => "向上滚动一格", "scroll_down" => "向下滚动一格",
+                                "drag" => $"按住左键直线拖动到 ({point.EndX}, {point.EndY})，用时 300 毫秒",
+                                _ => throw new InvalidOperationException()
+                            };
+                            prompt.Title = "允许这一次鼠标操作？";
+                            prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对程序和完整确认码。以客户区左上角为 (0,0)，移动到 ({point.X}, {point.Y})，{action}。界面内容可能变化，操作可能提交或更改内容。申请发起后 30 秒内有效，尺寸变化或失焦即取消。不会共享图片。";
+                            prompt.PrimaryButtonText = "允许执行一次";
                         }
                         else if (navigation != null)
                         {
@@ -202,10 +209,12 @@ internal sealed partial class WorkspaceDisplay : Window
                             if (keys.Length is < 1 or > 5) throw new InvalidOperationException();
                             string direction = string.Join(" → ", keys.Select(key => key switch
                             {
-                                "up" => "上", "down" => "下", "left" => "左", "right" => "右", _ => throw new InvalidOperationException()
+                                "up" => "上", "down" => "下", "left" => "左", "right" => "右",
+                                _ when keys.Length == 1 && ReviewedKey.Allowed(key) => key.ToUpperInvariant(),
+                                _ => throw new InvalidOperationException()
                             }));
-                            prompt.Title = $"允许按一次方向键「{direction}」？";
-                            prompt.Content = $"{text}\n\n确认码 {code:N}\n核对完整确认码和当前程序。发起后 30 秒内允许调用方按一次方向键「{direction}」，可能改变当前选择。后台会核对画面，不向调用方发送图片。投递后立即释放，回执不明时请人工检查。";
+                            prompt.Title = $"允许按一次「{direction}」？";
+                            prompt.Content = $"{text}\n\n确认码 {code:N}\n核对完整确认码和当前程序。发起后 30 秒内允许调用方按一次「{direction}」，可能输入文字、提交或删除内容。后台会核对画面，不向调用方发送图片。投递后立即释放，回执不明时请人工检查。";
                             prompt.PrimaryButtonText = $"允许一次「{direction}」";
                             if (keys.Length > 1)
                             {

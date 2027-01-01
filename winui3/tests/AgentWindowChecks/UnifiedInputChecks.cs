@@ -62,16 +62,16 @@ internal static class UnifiedInputChecks
         {
             for (int px = 0; px < width; px++)
             {
-                var point = new Yomori.Domain.Skydive.ReviewedClick(px, 1079, width, 1080);
+                var point = new Yomori.Domain.Skydive.ReviewedPointer(px, 1079, width, 1080);
                 if (!point.TryGrid(out var grid)) { Require(width > 1280); continue; }
                 Require(grid.Width is >= 64 and <= 1280 && grid.X >= 0 && grid.X < grid.Width &&
                     Math.Floor((grid.X + 0.5) * ((double)width / grid.Width)) == px && grid.Y == 1079);
             }
         }
-        Require(!new Yomori.Domain.Skydive.ReviewedClick(0, 0, 3840, 2160).Valid);
-        Require(new Yomori.Domain.Skydive.ReviewedClick(960, 540, 1920, 1080).Valid);
+        Require(!new Yomori.Domain.Skydive.ReviewedPointer(0, 0, 3840, 2160).Valid);
+        Require(new Yomori.Domain.Skydive.ReviewedPointer(960, 540, 1920, 1080).Valid);
         Console.WriteLine("PASS exact client pixel projection and unrepresentable edges");
-        foreach (string scenario in new[] { "revoked", "ok", "click", "contradiction", "zero", "lost-release" })
+        foreach (string scenario in new[] { "revoked", "ok", "click", "right_click", "middle_click", "move", "scroll_up", "scroll_down", "drag", "enter", "a", "contradiction", "zero", "lost-release" })
         {
             var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
             bool current = true;
@@ -80,7 +80,14 @@ internal static class UnifiedInputChecks
             foreach (var bad in new[] { "click:640:0:640:360", "click:0:360:640:360", "click:-1:0:640:360",
                 "click:0:1:800:600", "click:00:0:640:360", "click:1:1:640:360:right" })
                 Require(await Send(bad) == "rejected");
-            var pending = Send(scenario == "click" ? "click:639:359:640:360" : "right");
+            Require(await Send("drag:10:20:640:360:640:3") == "rejected" && await Send("drag:1:1:640:360:1:1") == "rejected");
+            var pending = Send(scenario switch
+            {
+                "drag" => "drag:639:359:640:360:10:20",
+                "click" or "right_click" or "middle_click" or "move" or "scroll_up" or "scroll_down" => scenario + ":639:359:640:360",
+                "a" or "enter" => scenario,
+                _ => "right"
+            });
             var capability = agent.Expect("window_input_capabilities");
             agent.Reply(capability, true, capability.Text);
             var open = agent.Expect("input_open_v1");
@@ -92,9 +99,19 @@ internal static class UnifiedInputChecks
                 var batch = agent.Expect("input_batch_v1");
                 Require(batch.Key == open.Key && batch.Button == binding && batch.Delta == 1 && batch.Y == 1 &&
                     batch.Width == 640 && batch.Height == 360 && batch.EndX == 640 && batch.EndY == 360 &&
-                    batch.Text == (scenario == "click"
-                        ? """[{"type":"click","x":639,"y":359,"button":"left","count":1,"modifiers":[],"ms":40}]"""
-                        : """[{"type":"key","keys":["right"],"ms":40}]"""));
+                    batch.Text == (scenario switch
+                    {
+                        "click" => """[{"type":"click","x":639,"y":359,"button":"left","count":1,"modifiers":[],"ms":40}]""",
+                        "right_click" => """[{"type":"click","x":639,"y":359,"button":"right","count":1,"modifiers":[],"ms":40}]""",
+                        "middle_click" => """[{"type":"click","x":639,"y":359,"button":"middle","count":1,"modifiers":[],"ms":40}]""",
+                        "move" => """[{"type":"move","x":639,"y":359}]""",
+                        "scroll_up" => """[{"type":"scroll","x":639,"y":359,"dx":0,"dy":120}]""",
+                        "scroll_down" => """[{"type":"scroll","x":639,"y":359,"dx":0,"dy":-120}]""",
+                        "drag" => """[{"type":"drag","button":"left","ms":300,"points":[{"x":639,"y":359},{"x":10,"y":20}]}]""",
+                        "enter" => """[{"type":"key","keys":["enter"],"ms":40}]""",
+                        "a" => """[{"type":"key","keys":["a"],"ms":40}]""",
+                        _ => """[{"type":"key","keys":["right"],"ms":40}]"""
+                    }));
                 agent.Reply(batch, true, scenario == "zero" ? "sky_zero_v1:1:2" : JsonSerializer.Serialize(new {
                     serial = 1, statuses = new[] { "succeeded" }, dispatched = 1, held = 0, ticks = 1,
                     first_us = 1, elapsed_us = 40000, reason = 0, attempted = scenario == "contradiction" }));
