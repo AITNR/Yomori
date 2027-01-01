@@ -104,6 +104,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern dynamic
 Compression=lzma2/max
 SolidCompression=yes
+; Keep the shared runtime and both standalone workspace executables in one dictionary.
+; The 64-bit compressor uses about 4 GiB. Framework-dependent packages keep the default.
+#if FileExists(AddBackslash(SrcDir) + "System.Private.CoreLib.dll") && FileExists(AddBackslash(SrcDir) + "server\Yomori.Host.exe")
+LZMADictionarySize=393216
+#endif
 LZMAUseSeparateProcess=yes
 OutputBaseFilename=Yomori-{#MyAppVersion}-setup
 OutputDir={#OutDir}

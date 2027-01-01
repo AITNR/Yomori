@@ -30,6 +30,7 @@ try {
   }
   if ($names -icontains 'WindowInputProbe.exe') { throw 'WindowInputProbe.exe must not be included in the application' }
   foreach ($name in 'Yomori.Core.dll', 'Yomori.deps.json', 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt',
+      'Yomori.Watchdog.exe', 'Yomori.Watchdog.dll', 'Yomori.Watchdog.deps.json', 'Yomori.Watchdog.runtimeconfig.json',
       'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'Yomori.Shared.Windows.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe') {
     $leaf = [System.IO.Path]::GetFileName($name)
     if (@($names | Where-Object { $_ -ieq $leaf }).Count -ne 1) { throw "交付文件缺失或重复：$name" }

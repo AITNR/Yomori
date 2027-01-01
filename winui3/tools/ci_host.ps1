@@ -17,7 +17,7 @@ if ($LASTEXITCODE -ne 0) { throw '主控构建失败' }
 
 # The watchdog must remain a separate executable without an administrator manifest.
 dotnet build winui3/src/Yomori.Watchdog/Yomori.Watchdog.csproj `
-    -c Release -p:Platform=x64 -p:Version=$env:YOMORI_BUILD_VERSION -p:OutDir=$outDir
+    -c Release -p:Platform=x64 -p:Version=$env:YOMORI_BUILD_VERSION -p:OutDir=$outDir -p:PublishSingleFile=false -p:EnableCompressionInSingleFile=false
 if ($LASTEXITCODE -ne 0) { throw '外置看门狗构建失败' }
 & (Join-Path $outDir 'Yomori.Watchdog.exe') --dump-self-test
 if ($LASTEXITCODE -ne 0) { throw '小型转储现场自测失败' }
