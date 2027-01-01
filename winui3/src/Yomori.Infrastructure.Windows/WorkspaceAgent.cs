@@ -175,6 +175,8 @@ public sealed partial class WorkspaceAgent : IDisposable
     }
     public bool MoveRelative(GraphicsTarget target, string generation, int dx, int dy) =>
         MotionGeneration(target) == generation && _server.SendRelativeMouse(dx, dy, expectedGeneration: generation);
+    public string? CleanupGeneration => SeparateSession && _server.CurrentGeneration is string generation &&
+        _server.SupportsWorkspaceCleanup(generation) && Readiness(generation) == "ready" ? generation : null;
     internal bool CanReplay(string generation) => _workspace.AllowAgentReplay && SeparateSession &&
         _server.SupportsWorkspaceReplay(generation);
     public bool SupportsProcessMonitor(string generation) => _server.Implementation == "rust" &&
@@ -236,7 +238,10 @@ public sealed partial class WorkspaceAgent : IDisposable
                     (!SupportsProcessMonitor(generation) || children.Count != 0 || step.MonitorPath is not string path ||
                      _workspace.ApprovedPath(Path.GetFileName(path)) != path))
                     return new("failed", null, "目标程序或代理版本已改变，未派发。请核对程序并使用 Rust 代理 3.2.33 或更高版本。");
-                command.Tasks.Add(new TaskConfig { WorkspaceMonitorPath = step.MonitorPath, WorkspaceMonitorKeyword = step.MonitorKeyword, ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
+                if (step.CleanupTarget is string game && (generation != CleanupGeneration || step.WaitMode != WaitModes.DirectProcess ||
+                    _workspace.ApprovedPath(Path.GetFileName(game)) != game || string.Equals(file, game, StringComparison.OrdinalIgnoreCase)))
+                    return new("failed", null, "退出清理授权、代理代次或目标已改变，未派发。");
+                command.Tasks.Add(new TaskConfig { WorkspaceCleanupPath = step.CleanupTarget, WorkspaceMonitorPath = step.MonitorPath, WorkspaceMonitorKeyword = step.MonitorKeyword, ScriptPath = file, Name = step.Name, ChannelId = Channel, Subtasks = children,
                     UseArgs = step.Args.Length != 0, Args = step.Args,
                     ExternalLogEnabled = step.Log != null, ExternalLogPath = step.Log ?? "", ExternalLogFollowTail = step.Source?.FollowTail ?? true,
                     ExternalLogView = step.Source?.View ?? ExternalLogViews.Panel, ExternalLogEncoding = step.Source?.Encoding ?? ExternalLogEncodings.Auto,

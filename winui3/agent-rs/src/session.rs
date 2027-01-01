@@ -373,6 +373,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         conditional_queue_terminal: true,
         raw_log_v1: true,
         workspace_replay_v1: std::env::args_os().any(|arg| arg == "--workspace-agent"),
+        workspace_cleanup_v1: std::env::args_os().any(|arg| arg == "--workspace-agent"),
     }).map_err(|_| "写线程已退出".to_string())?;
 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;

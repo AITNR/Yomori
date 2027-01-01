@@ -25,7 +25,7 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
         panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync), ButtonFor("通道静止提醒", PictureTaskAsync)));
-        panel.Children.Add(Row(ButtonFor("本机退出清理", GameCleanupAsync), ButtonFor("移除旧版看门狗", RemoveWatchdogAsync)));
+        panel.Children.Add(Row(ButtonFor("退出清理", GameCleanupAsync), ButtonFor("移除旧版看门狗", RemoveWatchdogAsync)));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("添加回放", () => ReplayDialogAsync(null)), ButtonFor("核对回放授权", ReplayGrantAsync)));
@@ -140,27 +140,32 @@ internal sealed partial class WorkspaceWindow
         RequireClean();
         var task = SelectedTask ?? throw new InvalidOperationException("请先选择脚本。");
         var basis = View;
-        if (!basis.CanRunLocal || TargetChannel != "" || task.WaitMode != "direct_process")
-            throw new InvalidOperationException("请先授权本机执行，选择本机通道并设置为等待脚本退出。");
-        var request = new Command("read-task-paths", Target: task.Id, Channel: "", Revision: basis.Revision, Version: basis.Profile?.Version);
+        var channel = TargetChannel;
+        var agent = basis.Agents?.FirstOrDefault(item => item.Channel == channel);
+        if (task.WaitMode != "direct_process" || (channel == "" && !basis.CanRunLocal))
+            throw new InvalidOperationException("请选择已授权的执行环境，并设置为等待脚本退出。");
+        if (channel != "" && (agent?.CleanupGeneration == null || agent.CleanupTarget == null || agent.Readiness != "ready"))
+            throw new InvalidOperationException("请连接独立会话的 Rust 3.2.36 或更高版本工作区代理，再核对清理目标。");
+        var request = new Command("read-task-paths", Target: task.Id, Channel: channel, Revision: basis.Revision, Version: basis.Profile?.Version);
         var paths = (await ReadAsync(request, basis.Position.Epoch)).Paths;
-        if (paths == null || paths.Changed) throw new InvalidOperationException("请先核对本机脚本路径。");
+        if (paths == null || paths.Changed) throw new InvalidOperationException("请先核对当前通道脚本路径。");
         var script = paths.Program ?? task.Executable;
         var choices = (_scripts.ItemsSource as IEnumerable<string> ?? Array.Empty<string>())
             .Where(s => System.IO.Path.GetFileName(s) == s && !string.Equals(s, script, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (choices.Length == 0) throw new InvalidOperationException("未找到其他工作区程序。请核对 scripts 目录并重启后台。");
         var game = new ComboBox { Header = "脚本退出后要结束的程序", ItemsSource = choices, SelectedIndex = -1 };
         var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(Text(14, $"本机脚本 · {script}"));
+        panel.Children.Add(Text(14, $"{ChannelName(channel)} · {agent?.CleanupTarget ?? "本机"} · {script}"));
         panel.Children.Add(game);
-        panel.Children.Add(Text(13, "确认会替换任务的游戏进程设置。脚本退出后，后台强制结束本次脚本进程树中路径匹配的程序，未保存的数据会丢失。其他通道会阻止此任务启动。编辑任务或重启后台后需重新授权。保存后请重新核对参数和回放授权。"));
+        panel.Children.Add(Text(13, "确认会替换任务的游戏进程设置。脚本退出后，后台强制结束本次脚本进程树中路径匹配的程序，未保存的数据会丢失。每个通道需单独授权。编辑任务、重启后台或重连代理后需重新授权。保存后请重新核对参数和回放授权。"));
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = panel,
             PrimaryButtonText = "保存并授权", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close, IsPrimaryButtonEnabled = false };
         game.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = game.SelectedItem is string;
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        if (View.Position.Epoch != basis.Position.Epoch || TargetChannel != "" || game.SelectedItem is not string executable)
+        if (View.Position.Epoch != basis.Position.Epoch || TargetChannel != channel || game.SelectedItem is not string executable)
             throw new InvalidOperationException("后台或通道已改变，请重新核对。");
-        await SendAsync(new("task-game", Guid.NewGuid(), basis.Revision, task.Id, "confirm-owned-game", Channel: "", Executable: executable, Enabled: true));
+        await SendAsync(new("task-game", Guid.NewGuid(), basis.Revision, task.Id, "confirm-owned-game", Channel: channel,
+            Executable: executable, Enabled: true, Version: basis.Profile?.Version, CleanupGeneration: agent?.CleanupGeneration));
     }
     private async Task WaitModeAsync()
     {
@@ -210,7 +215,7 @@ internal sealed partial class WorkspaceWindow
         if (mode == "direct_process" && task.CloseGameOnScriptExit)
         {
             var keep = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "脚本退出后保留游戏？",
-                Content = "该任务原本要求脚本退出后关闭游戏。若需关闭游戏，请取消并在「本机退出清理」核对目标。确认后，该任务在工作区的所有通道都会等待脚本退出并保留游戏。可撤销。取消将保留原设置。",
+                Content = "该任务原本要求脚本退出后关闭游戏。若需关闭游戏，请取消并在「退出清理」核对目标。确认后，该任务在工作区的所有通道都会等待脚本退出并保留游戏。可撤销。取消将保留原设置。",
                 PrimaryButtonText = "保留游戏并保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
             if (await keep.ShowAsync() == ContentDialogResult.Primary)
                 await SendAsync(new("wait-keep-game", Guid.NewGuid(), revision, task.Id, mode, Enabled: true));

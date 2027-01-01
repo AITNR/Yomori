@@ -810,7 +810,7 @@ def owned_cleanup_check():
     def blocked():
         view = call("snapshot")["Snapshot"]
         row, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"], Version=view["Profile"]["Version"])["Checks"]
-        assert "本机退出清理" in row["Problem"], row
+        assert "退出清理" in row["Problem"], row
     blocked()
     local_edit("task-game", **grant)
     change = uuid.uuid4().hex
@@ -964,12 +964,13 @@ def local_dispatch_checks(task):
     local_config.setdefault("rdp", {})["channels"] = [dict(id="test", enabled=True, host="127.0.0.1", user="fixture",
         name="synthetic", desktop_width=1280, desktop_height=720, agent_port=port)]
     manifest.write_text(json.dumps(local_config))
+    shutil.copyfile(scripts / "HostWorker.exe", scripts / "WireGame.exe")
     command.extend(["--allow-agent", "--allow-agent-replay"])
     boot(False)
     remote = local_edit("save-slot", Name=task, Channel="test")["ObjectId"]
     local_edit("wait-mode", Target=task, Name="process_name", Executable="HostWorker.exe", Enabled=True)
     prior = count()
-    for cycle, version in enumerate(("3.2.32", "3.2.33", "3.2.35", "3.2.35", "3.2.35", "3.2.34")):
+    for cycle, version in enumerate(("3.2.32", "3.2.33", "3.2.35", "3.2.35", "3.2.35", "3.2.34", "3.2.35", "3.2.36", "3.2.36", "3.2.36")):
         with socket.create_connection(("127.0.0.1", port), 10) as peer, peer.makefile("rb") as reader:
             def send(kind, ident="", **data):
                 peer.sendall((json.dumps(dict(type=kind, id=ident, **data)) + "\n").encode())
@@ -978,7 +979,7 @@ def local_dispatch_checks(task):
             mac = hmac.digest(key, base64.b64decode(challenge["nonce"]) + nonce, "sha256")
             send("auth", mac=encode(mac), agentNonce=encode(nonce))
             send("hello", impl="rust", agentVersion=version, user="fixture", sessionId=42, integrity="high",
-                 pid=os.getpid(), conditionalQueueTerminal=True, **({} if cycle == 4 else dict(workspaceReplayV1=True)))
+                 pid=os.getpid(), conditionalQueueTerminal=True, workspaceCleanupV1=cycle in (6, 8, 9), **({} if cycle == 4 else dict(workspaceReplayV1=True)))
             assert json.loads(reader.readline())["type"] == "hello_ok"
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
             if cycle == 1:
@@ -1024,7 +1025,42 @@ def local_dispatch_checks(task):
                 plan.write_bytes(content + b" ")
                 local_edit("start", Target=remote, error="rejected")
                 plan.write_bytes(content)
-            if cycle in (4, 5):
+            if cycle >= 6:
+                if cycle == 6:
+                    cleanup_task = local_edit("save-task", Name="channel-owned", Executable="HostWorker.exe")["ObjectId"]
+                    cleanup_slot = local_edit("save-slot", Name=cleanup_task, Channel="test")["ObjectId"]
+                view = call("snapshot")["Snapshot"]
+                agent, = view["Agents"]
+                params = dict(Target=cleanup_task, Channel="test", Name="confirm-owned-game", Enabled=True,
+                              Executable="WireGame.exe", Version=view["Profile"]["Version"])
+                generation = agent["CleanupGeneration"]
+                local_edit("task-game", **params, CleanupGeneration="stale", error="rejected")
+                if cycle in (6, 7):
+                    assert generation is None
+                    local_edit("task-game", **params, error="rejected")
+                else:
+                    assert generation and "fixture" in agent["CleanupTarget"]
+                    if cycle == 9:
+                        assert generation != approved_generation
+                        local_edit("start", Target=cleanup_slot, error="rejected")
+                        local_edit("task-game", **params, CleanupGeneration=approved_generation, error="rejected")
+                    local_edit("task-game", **dict(params, Version="stale"), CleanupGeneration=generation, error="rejected")
+                    local_edit("task-game", **params, CleanupGeneration=generation)
+                    approved_generation = generation
+                    saved = call("snapshot")["Snapshot"]
+                    local_edit("task-game", **params, CleanupGeneration=generation)
+                    assert call("snapshot")["Snapshot"]["Revision"] == saved["Revision"]
+                    run = local_edit("start", Target=cleanup_slot)["Run"]
+                    packet = json.loads(reader.readline())
+                    assert packet["type"] == "command" and packet["id"] == run["CommandId"]
+                    step, = packet["tasks"]
+                    assert Path(step["workspace_cleanup_path"]) == scripts / "WireGame.exe"
+                    assert not step["close_game_on_script_exit"] and not step.get("game_process")
+                    send("ack", packet["id"], ok=False)
+                    terminal = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running")
+                    assert terminal["State"] == "failed" and count() == prior
+                    print("PASS channel cleanup explicit generation, no broad flags, revoke on reconnect", flush=True)
+            elif cycle in (4, 5):
                 refusal = call("preview-replay", **select, error="invalid")
                 assert "工作区代理" in refusal["Error"]["Message"]
                 local_edit("start", Target=remote, error="rejected")

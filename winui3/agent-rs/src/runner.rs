@@ -218,6 +218,7 @@ pub enum RunOutcome {
     StallClaimed,
     CleanupUnconfirmed,
     ReplayFailed,
+    WorkspaceCleanupFailed,
     Handoff,
 }
 
@@ -1240,6 +1241,10 @@ impl Runner {
             let token = self.start_log_tail(task);
             let outcome = self.run_one_task(task, index as i32 + 1, total, token);
             self.stop_log_tail(token);
+            if outcome == RunOutcome::WorkspaceCleanupFailed {
+                self.state.lock().unwrap().session_finish = finish_mode::KEEP;
+                return self.finish(false, "工作区退出清理未确认，未启动后续任务，已保留会话。");
+            }
             if matches!(outcome, RunOutcome::CleanupUnconfirmed | RunOutcome::ReplayFailed) {
                 let message = if outcome == RunOutcome::ReplayFailed {
                     "工作区回放未完成，未启动后续任务，请核实父程序状态。"
@@ -1361,7 +1366,33 @@ impl Runner {
             }
             files
         } else { None };
-        let job=if seconds.is_some() || replay.is_some() {
+        // The workspace never opts into the legacy session-wide name search.
+        if workspace && task.uses_script_exit_cleanup() {
+            self.mark_task_error("工作区不接受按进程名称清理");
+            return RunOutcome::WorkspaceCleanupFailed;
+        }
+        let cleanup = task.workspace_cleanup_path.as_deref();
+        let _cleanup_pin = if let Some(target) = cleanup {
+            use std::os::windows::fs::OpenOptionsExt;
+            let valid = |path: &str| std::path::Path::new(path).is_absolute() && !path.contains('%') &&
+                path.trim() == path && path.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(path).is_file();
+            let pin = (workspace && task.is_script() && seconds.is_none() && task.wait_mode == wait_mode::DIRECT_PROCESS &&
+                task.workspace_monitor_keyword.is_none() && task.workspace_monitor_path.is_none() && monitor::build(task).is_direct() &&
+                valid(target) && valid(&task.script_path) && !target.eq_ignore_ascii_case(&task.script_path))
+                .then(|| std::fs::OpenOptions::new().read(true).share_mode(1).open(target).ok()).flatten();
+            if pin.is_none() {
+                self.mark_task_error("工作区清理目标或等待模式无效，未启动");
+                return RunOutcome::WorkspaceCleanupFailed;
+            }
+            pin
+        } else { None };
+        let job=if cleanup.is_some() {
+            let Ok(job) = proc::StallJob::workspace() else {
+                self.mark_task_error("无法建立清理进程记录，未启动");
+                return RunOutcome::WorkspaceCleanupFailed;
+            };
+            Some(Arc::new(job))
+        } else if seconds.is_some() || replay.is_some() {
             proc::StallJob::strict().map(Arc::new)
                 .map_err(|e|self.log(&format!("无法建立本项自动强停 Job，未启用卡死强停：{e}"))).ok()
         } else if may_remain && !self.config.stall_guards.is_empty() {
@@ -1385,7 +1416,10 @@ impl Runner {
         let outcome=self.run_one_task_core(task,index,total,log_token,&mut |identity| {
             if task.subtasks.iter().any(|step|step.enabled) {
                 let start=self.stop.active_time();
-                let (runner,item,flag,owner)=(self.clone(),task.clone(),cancel.clone(),job.clone());
+                // Separately scheduled script steps are not descendants of the launcher.
+                // Replay retains its job for its own failure recovery.
+                let owner = if cleanup.is_some() && replay.is_none() { None } else { job.clone() };
+                let (runner,item,flag)=(self.clone(),task.clone(),cancel.clone());
                 let failed = replay_failed.clone();
                 worker=Some(std::thread::spawn(move ||runner.run_subtasks(&item,index,start,&flag,owner.as_deref(),identity,&failed)));
             }
@@ -1745,6 +1779,7 @@ impl Runner {
                 self.log(&message);
                 self.mark_task_error(&message);
                 self.raise_task_completed(&name, index, total, 0, "启动失败，已跳过", true);
+                if task.workspace_cleanup_path.is_some() { return RunOutcome::WorkspaceCleanupFailed; }
                 return RunOutcome::Continue;
             }
         };
@@ -1805,6 +1840,10 @@ impl Runner {
                 self.mark_task_error(&message);
             }
             if found { LaunchConfirmation::Confirmed } else { LaunchConfirmation::Failed }
+        } else if task.workspace_cleanup_path.is_some() {
+            // A suspended job launch already established ownership. Even an immediate exit
+            // must reach the direct-exit branch to verify the exit code and owned children.
+            LaunchConfirmation::Confirmed
         } else if monitor_ok_window {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
             LaunchConfirmation::Confirmed
@@ -2018,6 +2057,16 @@ impl Runner {
                                 return RunOutcome::Handoff;
                             }
                         }
+                        if let Some(target) = task.workspace_cleanup_path.as_deref() {
+                            if self.stop.is_stopped() { return RunOutcome::StopRequested; }
+                            if !job.is_some_and(|j| j.close_workspace_target(target, || self.stop.is_stopped())) {
+                                let message = "无法确认本次脚本启动的游戏进程已退出";
+                                self.mark_task_error(message);
+                                self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                                return RunOutcome::WorkspaceCleanupFailed;
+                            }
+                            self.log("工作区已核对本次脚本进程树中的清理目标。");
+                        }
                         let Some(code) = code else {
                             let message = "进程已退出，无法读取退出码";
                             self.log.trace("script_exit_unreadable", &self.config.command_id, index, i64::from(pid), elapsed.as_millis() as u64);
@@ -2025,7 +2074,7 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
-                        if (image.is_some() || scoped.is_some() || task.subtasks.iter().any(|s| s.workspace_replay_digest.is_some())) && code != 0 {
+                        if (image.is_some() || scoped.is_some() || task.workspace_cleanup_path.is_some() || task.subtasks.iter().any(|s| s.workspace_replay_digest.is_some())) && code != 0 {
                             let message = format!("工作区脚本异常退出，退出码：{code}");
                             self.mark_task_error(&message);
                             return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);

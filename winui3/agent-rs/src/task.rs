@@ -246,6 +246,8 @@ pub struct TaskSpec {
     #[serde(default)]
     pub workspace_monitor_path: Option<String>,
     #[serde(default)]
+    pub workspace_cleanup_path: Option<String>,
+    #[serde(default)]
     pub window_process_keyword: Option<String>,
     #[serde(default)]
     pub confirm_enter_delay_seconds: i32,

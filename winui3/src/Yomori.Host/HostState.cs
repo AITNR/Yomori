@@ -65,7 +65,8 @@ internal sealed partial class HostState : IDisposable
         ? new(t.Host, t.Port, t.User, t.Width, t.Height, _window?.Pid, _window?.Created) : null;
     private readonly Dictionary<string, AgentInfo> _online = new();
     private AgentInfo InspectAgent(WorkspaceAgent agent) => new(agent.Channel, agent.Online, _config.AgentReadiness(agent),
-        _agent?.AllowFinish == true ? agent.FinishGeneration : null, _agent?.AllowFinish == true ? agent.FinishTarget : null);
+        _agent?.AllowFinish == true ? agent.FinishGeneration : null, _agent?.AllowFinish == true ? agent.FinishTarget : null,
+        agent.CleanupGeneration, agent.SeparateSession ? agent.FinishTarget : null);
     private string? _today;
     private string DayKey => _clock.GetLocalNow().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
     private readonly string _settingsPath, _holdPath;
@@ -284,7 +285,7 @@ internal sealed partial class HostState : IDisposable
             if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
-                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.CleanupGeneration != null && (c.Method != "task-game" || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
             if (_repairOperation.HasValue && c.Method is not ("health" or "snapshot" or "operation" or "changes" or "repair-agent" or "history" or "revoke-mcp"))
                 return Busy(id);
@@ -727,11 +728,12 @@ internal sealed partial class HostState : IDisposable
                 case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
-                    if (c.Method == "task-game" && (!_allowLocal || _config.WizardPending || c.Channel != "" ||
+                    if (c.Method == "task-game" && (_config.WizardPending || c.Channel == null ||
+                        (c.Channel == "" ? !_allowLocal || c.CleanupGeneration != null : _agent == null) ||
                         McpMode == "write" || c.Child != null || _packages.Busy))
-                        throw new InvalidOperationException("请完成引导、授权本机运行并关闭外部写入，选择本机脚本后重试。");
+                        throw new InvalidOperationException("请完成引导、开启对应执行权限并关闭外部写入，核对脚本和会话后重试。");
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
-                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration);
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration, c.CleanupGeneration);
                     break;
                 case "complete-wizard":
                     if (c.Enabled != true || c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual"))

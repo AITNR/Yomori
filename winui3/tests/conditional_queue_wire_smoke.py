@@ -95,6 +95,7 @@ def run(exe, stall=False, worker=None, replay=False):
                         assert hmac.compare_digest(base64.b64decode(auth["mac"]), expected)
                         hello = until(lambda m: m["type"] == "hello")
                         assert hello.get("workspaceReplayV1", False) is replay
+                        assert hello.get("workspaceCleanupV1", False) is replay
                         assert hello["impl"] == "rust" and hello["conditionalQueueTerminal"] is True
                         send(type="hello_ok", id="", serverVersion="isolated-wire-review", heartbeatSeconds=1)
                         return hello
@@ -153,6 +154,7 @@ def run(exe, stall=False, worker=None, replay=False):
                         program = str(work / image.name)
                         receipt = work / "starts.txt"
                         if replay:
+                            cleanup_fixture(work, program, send, ack, terminal, require_idle, evidence)
                             replay_fixture(root, work, program, receipt, send, ack, terminal, require_idle, evidence)
                             return evidence
                         def watch(ticket):
@@ -261,6 +263,54 @@ def run(exe, stall=False, worker=None, replay=False):
                 if proc.poll() is None:
                     proc.terminate()
     return evidence
+
+
+def cleanup_fixture(work, program, send, ack, terminal, require_idle, evidence):
+    launcher, game = work / "CleanupLauncher.exe", work / "CleanupGame.exe"
+    for image in (launcher, game):
+        shutil.copyfile(program, image)
+    marker = work / "cleanup.fixture"
+    marker.touch()
+    def submit(cmd, expected, **overrides):
+        task = dict(enabled=True, task_kind="script", name="job launcher", script_path=str(launcher),
+                    wait_mode="direct_process", workspace_cleanup_path=str(game), close_game_on_script_exit=False,
+                    timeout_minutes=1)
+        task.update(overrides)
+        tasks = [task]
+        if expected == "error":
+            tasks.append(dict(task_kind="script", enabled=True, script_path=program, name="must not start", wait_mode="direct_process"))
+        send(type="command", id=cmd, tasks=tasks, shutdownAfterDone=False, enableTimeoutScreenshot=False,
+             enableLogErrorScreenshot=False, notifyOnTaskDone=False, notifyOnAllDone=False)
+        assert ack(cmd) is True
+        terminal(cmd, "failed" if expected == "error" else "completed", expected, timeout=18)
+        require_idle(cmd, expected)
+    with subprocess.Popen([str(game)], cwd=work) as other:
+        try:
+            deadline = time.monotonic() + 8
+            while not (work / f"ready-{other.pid}").exists():
+                assert time.monotonic() < deadline and other.poll() is None
+                time.sleep(.05)
+            for n, bad in enumerate([dict(workspace_cleanup_path="CleanupGame.exe"),
+                                     dict(close_game_on_script_exit=True, game_process=game.name),
+                                     dict(workspace_cleanup_path=str(launcher)), dict(wait_mode="fire_and_continue")]):
+                submit(f"0c000000000{n}", "error", **bad)
+                assert other.poll() is None and not (work / "cleanup-child.pid").exists() and not (work / "starts.txt").exists()
+            submit("0c0000000005", "done")
+            pid = int((work / "cleanup-child.pid").read_text())
+            assert pid != other.pid and (work / f"ready-{pid}").exists() and not (work / f"natural-{pid}").exists()
+            assert subprocess.run(["pwsh", "-NoProfile", "-Command",
+                f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}"], timeout=10).returncode == 0
+            assert other.poll() is None
+        finally:
+            (work / "cleanup-finish.flag").touch()
+            other.wait(10)
+            if (work / "cleanup-child.pid").exists():
+                child = int((work / "cleanup-child.pid").read_text())
+                subprocess.run(["pwsh", "-NoProfile", "-Command",
+                    f"Wait-Process -Id {child} -Timeout 5 -ErrorAction SilentlyContinue"], timeout=10)
+            marker.unlink(missing_ok=True)
+    assert other.returncode == 0 and (work / f"natural-{other.pid}").exists()
+    evidence["cases"].append(dict(case="workspace_cleanup", rejected=4, owned_exited=True, outside_survived=True))
 
 
 def replay_fixture(root, work, program, receipt, send, ack, terminal, require_idle, evidence):

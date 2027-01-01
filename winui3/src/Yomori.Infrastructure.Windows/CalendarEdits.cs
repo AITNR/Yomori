@@ -43,18 +43,38 @@ public sealed partial class LocalCalendar
         return head.Revision == revision ? head.Operation : null;
     }
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null, string? cleanupGeneration = null)
     {
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
         if (method == "task-game")
         {
-            var selected = ResolvePaths(before, ScriptDefinition(before, target), "");
+            if (enabled != true || name != "confirm-owned-game" || child != null ||
+                string.IsNullOrWhiteSpace(executable) || Path.GetFileName(executable) != executable)
+                throw new InvalidOperationException("请确认目标程序及清理范围。");
+            if (channel.Length != 0)
+            {
+                config.CheckCurrent();
+                config.CheckChannel(channel);
+                var agent = _agents?.Require(channel);
+                if (agent == null || configVersion != config.Version || cleanupGeneration == null ||
+                    agent.CleanupGeneration != cleanupGeneration || config.AgentReadiness(agent) != "ready")
+                    throw new InvalidOperationException("请核对通道并连接独立会话中的 Rust 3.2.36 或更高版本工作区代理。");
+            }
+            var selected = ResolvePaths(before, ScriptDefinition(before, target), channel);
             var script = _workspace.ApprovedPath(_workspace.ProgramKey(selected.Task.ScriptPath));
             if (!string.Equals(script, selected.Task.ScriptPath, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(script, _workspace.ApprovedPath(executable), StringComparison.OrdinalIgnoreCase) ||
-                string.IsNullOrEmpty(executable) || executable.Trim() != executable || executable.IndexOfAny([',', ';', '，', '；', '|']) >= 0)
-                throw new InvalidOperationException("请重新核对本机脚本和游戏程序，仅可选择另一个独立程序。");
+                executable.Trim() != executable || executable.IndexOfAny([',', ';', '，', '；', '|']) >= 0)
+                throw new InvalidOperationException("请重新核对当前脚本和游戏程序，仅可选择另一个独立程序。");
+            // Granting the same saved target to a second channel is not a task edit.
+            // Keep the revision and other channels' independent grants intact.
+            if (selected.Task.UsesScriptExitCleanup && selected.Task.GameProcess == executable)
+            {
+                _gameGrants[(selected.Id, channel)] = new(selected.Version, selected.Task.ScriptPath, executable,
+                    cleanupGeneration, channel == "" ? null : configVersion);
+                return selected.Id;
+            }
         }
         var undo = UndoAt(revision);
         before.Runs.Clear();
@@ -165,14 +185,15 @@ public sealed partial class LocalCalendar
         // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));
         if (method is "undo" or "import-calendar") _gameGrants.Clear();
-        else if (target != null && method == "task-paths") _gameGrants.Remove(target);
+        else if (target != null && method is ("task-paths" or "task-game")) RevokeGames(key => key.Task == target);
         if (method == "task-game")
         {
             var saved = Read();
-            var item = ResolvePaths(saved, saved.Library.Single(t => t.Id == target), "");
+            var item = ResolvePaths(saved, saved.Library.Single(t => t.Id == target), channel);
             if (saved.Revision != revision + 1 || item.Task.GameProcess != executable || !item.Task.UsesScriptExitCleanup)
                 throw new InvalidDataException("目标配置已变化，请重新核对。");
-            _gameGrants[item.Id] = (item.Version, item.Task.ScriptPath, executable!);
+            _gameGrants[(item.Id, channel)] = new(item.Version, item.Task.ScriptPath, executable!,
+                cleanupGeneration, channel == "" ? null : configVersion);
         }
         return result;
     }

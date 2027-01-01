@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 61, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 62, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress", "agent-replay", "task-archive", "wait-keep-game", "background-picture", "task-picture", "remove-watchdog", "sky-progress", "task-game"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress", "agent-replay", "task-archive", "wait-keep-game", "background-picture", "task-picture", "remove-watchdog", "sky-progress", "task-game", "agent-game"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -30,7 +30,7 @@ public sealed record SlotInfo(string Id, string? Time, string[] Tasks, string[] 
 public sealed record CalendarView(string Scope, bool Defined, long Revision, SlotInfo[] Slots);
 public sealed record SkyInspection(string Program, int Width, int Height, Guid? Review = null, bool Observe = false);
 public sealed record AgentInspection(string Channel, string Payload, string Logon, string Readiness, Guid? Confirmation = null, string? RepairTarget = null);
-public sealed record AgentInfo(string Channel, bool Online, string Readiness = "unknown", string? FinishGeneration = null, string? FinishTarget = null);
+public sealed record AgentInfo(string Channel, bool Online, string Readiness = "unknown", string? FinishGeneration = null, string? FinishTarget = null, string? CleanupGeneration = null, string? CleanupTarget = null);
 public sealed record ChannelRun(string Channel, string? Claim, string? CommandId, string? Generation, string State,
     int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null);
 public sealed record ProfileChannel(string Id, string Name, bool Enabled, string Credential, string? Host = null,
@@ -74,6 +74,7 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ManualGesture? Gesture = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelEndpoint? Endpoint = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ExpectedDay = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? CleanupGeneration = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? FinishGeneration = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] LogSettings? LogOptions = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? ViewerWindow = null,

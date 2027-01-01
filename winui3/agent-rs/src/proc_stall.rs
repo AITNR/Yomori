@@ -104,10 +104,52 @@ pub(crate) struct StallJob {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StallJobMode {
+    Workspace,
     Strict,
     BestEffort,
 }
 impl StallJob {
+    pub(crate) fn workspace() -> std::io::Result<Self> {
+        Self::new(StallJobMode::Workspace)
+    }
+
+    // Use one handle for both identity checks and exit confirmation. Other job members
+    // and unrelated processes, including those using the same image, are never targets.
+    pub(crate) fn close_workspace_target(&self, expected: &str, stopped: impl Fn() -> bool) -> bool {
+        if self.mode != StallJobMode::Workspace || !self.complete() { return false; }
+        self.seal();
+        let _launch = self.launching.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for _ in 0..4 {
+            let Ok(ids) = self.list() else { return false; };
+            let mut changed = false;
+            for pid in ids {
+                if stopped() || Instant::now() >= deadline { return false; }
+                let process = match handle(unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TERMINATE, 0, pid)
+                }) {
+                    Ok(value) => value,
+                    Err(error) if error.raw_os_error() == Some(87) => continue,
+                    Err(_) => return false,
+                };
+                let h = raw(&process);
+                let mut member = 0;
+                if unsafe { IsProcessInJob(h, raw(&self.handle), &mut member) } == 0 { return false; }
+                if member == 0 || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 { continue; }
+                let Some(image) = process_image(h) else { return false; };
+                if !image.eq_ignore_ascii_case(expected) { continue; }
+                if stopped() || Instant::now() >= deadline { return false; }
+                if unsafe { TerminateProcess(h, 1) } == 0 && unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0 {
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+                if unsafe { WaitForSingleObject(h, remaining) } != WAIT_OBJECT_0 { return false; }
+                changed = true;
+            }
+            if !changed { return true; }
+        }
+        false
+    }
     pub(crate) fn strict() -> std::io::Result<Self> {
         Self::new(StallJobMode::Strict)
     }
@@ -135,6 +177,7 @@ impl StallJob {
         !self.incomplete.load(Ordering::SeqCst)
     }
     pub(crate) fn prepare_broker(&self) -> bool {
+        if self.mode == StallJobMode::Workspace { return false; }
         let _launch = self.launching.lock().unwrap();
         if self.sealed.load(Ordering::SeqCst) {
             return false;
@@ -147,7 +190,7 @@ impl StallJob {
     }
     fn assignment_failed(&self, error: std::io::Error) -> std::io::Result<()> {
         match self.mode {
-            StallJobMode::Strict => Err(error),
+            StallJobMode::Strict | StallJobMode::Workspace => Err(error),
             StallJobMode::BestEffort => {
                 self.invalidate();
                 Ok(())

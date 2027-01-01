@@ -15,7 +15,12 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     private readonly CalendarStore _store = new(Path.Combine(workspace.Root, "daily_orchestration.v2.json"));
     private readonly CalendarScheduler _scheduler = new();
     private bool _running;
-    private readonly Dictionary<string, (long Version, string Script, string Game)> _gameGrants = [];
+    private sealed record GameGrant(long Version, string Script, string Game, string? Generation, string? Profile);
+    private readonly Dictionary<(string Task, string Channel), GameGrant> _gameGrants = [];
+    private void RevokeGames(Func<(string Task, string Channel), bool> match)
+    {
+        foreach (var key in _gameGrants.Keys.Where(match).ToArray()) _gameGrants.Remove(key);
+    }
     public CalendarDocument Read() => _store.Read();
     public long Revision => Read().Revision;
     public string SaveTask(long revision, string? id, string? name, string? executable)
@@ -238,9 +243,10 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             string? cleanup = null;
             if (task.UsesScriptExitCleanup)
             {
-                if (channel.Length != 0 || !_gameGrants.TryGetValue(item.Id, out var gameGrant) ||
-                    gameGrant != (item.Version, task.ScriptPath, task.GameProcess))
-                    throw new InvalidOperationException("请在「本机退出清理」核对本次运行的游戏程序。通道任务请使用原入口，或在「设置脚本等待方式」中确认保留游戏。");
+                if (!_gameGrants.TryGetValue((item.Id, channel), out var gameGrant) ||
+                    gameGrant != new GameGrant(item.Version, task.ScriptPath, task.GameProcess, generation, channel == "" ? null : config.Version) ||
+                    channel != "" && (generation == null || _agents?.Require(channel).CleanupGeneration != generation))
+                    throw new InvalidOperationException("请在「退出清理」重新核对当前通道、代理和游戏程序，或在「设置脚本等待方式」中确认保留游戏。");
                 cleanup = _workspace.ApprovedPath(gameGrant.Game);
                 if (string.Equals(cleanup, task.ScriptPath, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("清理目标不能是脚本本身。");
