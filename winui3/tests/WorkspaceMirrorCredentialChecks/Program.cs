@@ -8,17 +8,20 @@ namespace Yomori.Services
     internal static class RdpCredentialStore
     {
         internal static readonly List<(string Target, string? Value)> Calls = [];
+        internal static readonly Dictionary<string, string> Values = new(StringComparer.OrdinalIgnoreCase);
         internal static bool Fail, Throw;
         internal static bool WriteSecret(string target, string user, string value)
         {
             if (Throw) throw new InvalidOperationException(value);
             if (Fail || user != "mirrorchyan-cdk") return false;
             Calls.Add((target, value));
+            Values[target] = value;
             return true;
         }
         internal static bool DeleteSecret(string target)
         {
             Calls.Add((target, null));
+            Values.Remove(target);
             return true;
         }
     }
@@ -67,7 +70,106 @@ namespace Yomori.Host
         private Reply Failure(Guid id, string code, string stage, string message, string action, bool uncertain = false) =>
             new(id, Position, new(code, stage, message, action, uncertain));
 
-        public static async Task Main() => await new HostState().ExerciseAsync();
+        public static async Task Main()
+        {
+            await new HostState().ExerciseAsync();
+            await TwoWorkspacesAsync();
+        }
+
+        private static async Task TwoWorkspacesAsync()
+        {
+            var a = new HostState();
+            var b = new HostState();
+            int assertions = 0, refused = 0, writes = 0, deletes = 0;
+            void Check(bool ok, string label)
+            {
+                if (!ok) throw new InvalidOperationException(label);
+                assertions++;
+            }
+            static string Target(HostState host) => $"Yomori/HostWorkspaces/{Path.GetFileName(host._workspace.Root)}/MirrorChyan/CDK";
+            string keyA = Target(a), keyB = Target(b);
+            Check(a.Epoch != b.Epoch && keyA != keyB, "distinct identities");
+            Check(a._config.Version == b._config.Version && a._calendar.Revision == b._calendar.Revision, "matched versions");
+            string first = Guid.NewGuid().ToString("N"), second = Guid.NewGuid().ToString("N"),
+                replacement = Guid.NewGuid().ToString("N"), restored = Guid.NewGuid().ToString("N");
+            string[] markers = [first, second, replacement, restored];
+            bool Redacted(string text) => !markers.Any(text.Contains);
+            RdpCredentialStore.Calls.Clear();
+            void State(string? expectedA, string? expectedB)
+            {
+                var values = RdpCredentialStore.Values;
+                Check(values.GetValueOrDefault(keyA) == expectedA, "workspace A state");
+                Check(values.GetValueOrDefault(keyB) == expectedB, "workspace B state");
+                Check(values.Count == (expectedA == null ? 0 : 1) + (expectedB == null ? 0 : 1), "unexpected target");
+            }
+            async Task<Reply> Send(HostState host, Command cmd, string? code = null, Guid? epoch = null)
+            {
+                var request = new Request(Guid.NewGuid(), epoch ?? host.Epoch, cmd);
+                Check(IsMirrorRequest(cmd) && Redacted(request.ToString()), "dispatch and formatted request");
+                var wire = JsonSerializer.Deserialize<Request>(JsonSerializer.SerializeToUtf8Bytes(request))!;
+                var before = RdpCredentialStore.Calls.Count;
+                // Same peer, creation time, revision and version on both sides. Only workspace state differs.
+                var reply = await host.MirrorCredentialAsync(wire, 8, default);
+                Check(reply.Id == request.Id && reply.Position.Epoch == host.Epoch && reply.Error?.Code == code, "unexpected reply");
+                Check(reply.Snapshot == null && reply.Changes == null && Redacted(JsonSerializer.Serialize(reply)), "reply redaction");
+                bool applied = code == null && cmd.Method == "mirror-credential";
+                Check(RdpCredentialStore.Calls.Count == before + (applied ? 1 : 0), "unexpected store access");
+                if (applied)
+                {
+                    Check(RdpCredentialStore.Calls[^1] == (Target(host), cmd.MirrorCredential), "wrong target or value");
+                    if (cmd.Enabled == true) writes++; else deletes++;
+                }
+                if (code != null) refused++;
+                return reply;
+            }
+            async Task<Command> Ticket(HostState host, string? value)
+            {
+                var prompt = new Command("mirror-credential-prompt", Revision: host._calendar.Revision, Version: host._config.Version);
+                var response = await Send(host, prompt);
+                Check(Guid.TryParseExact(response.ObjectId, "N", out var ticket) && ticket != Guid.Empty, "invalid ticket");
+                return prompt with { Method = "mirror-credential", Instance = ticket, Enabled = value != null, MirrorCredential = value };
+            }
+            State(null, null);
+            var saveA = await Ticket(a, first);
+            var saveB = await Ticket(b, second);
+            Check(saveA.Instance != saveB.Instance, "shared prompt");
+            await Send(b, saveA, "resync", a.Epoch);
+            await Send(a, saveB, "resync", b.Epoch);
+            await Send(b, saveA, "stale");
+            await Send(a, saveB, "stale");
+            State(null, null);
+            await Send(a, saveA);
+            State(first, null);
+            await Send(b, saveB);
+            State(first, second);
+            await Send(a, saveA, "stale");
+            await Send(b, saveB, "stale");
+            State(first, second);
+            var clearA = await Ticket(a, null);
+            var changeB = await Ticket(b, replacement);
+            await Send(b, clearA, "stale");
+            await Send(a, changeB, "stale");
+            State(first, second);
+            await Send(b, changeB);
+            State(first, replacement);
+            await Send(a, clearA);
+            State(null, replacement);
+            var clearB = await Ticket(b, null);
+            var rewriteA = await Ticket(a, restored);
+            await Send(a, rewriteA);
+            await Send(a, clearB, "stale");
+            State(restored, replacement);
+            await Send(b, clearB);
+            State(restored, null);
+            await Send(b, clearB, "stale");
+            await Send(a, clearA, "stale");
+            State(restored, null);
+            await Send(a, await Ticket(a, null));
+            State(null, null);
+            Check(writes == 4 && deletes == 3 && refused == 11, "scenario counts");
+            Console.WriteLine($"A15 two-workspace isolation passed: {assertions} assertions, {writes} saves, {deletes} clears, {refused} rejections");
+            Console.WriteLine("Rejected 2 foreign epochs, 5 foreign tickets at the receiving epoch, 4 consumed tickets. Shared in-memory store is empty.");
+        }
 
         private async Task ExerciseAsync()
         {
