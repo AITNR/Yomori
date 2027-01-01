@@ -183,7 +183,7 @@ internal sealed partial class HostState
                 if (_skyReview is not { } original || original.Caller != caller || original.Code != code) return Denied();
                 if (verb == "acquire")
                 {
-                    if (!original.Frames || !original.Approved || original.FrameTicket != step || step == Guid.Empty) return Denied();
+                    if (!original.Frames || !PreviewTicket.Accept(original.Approved, original.Remaining, original.FrameTicket, step)) return Denied();
                     verb = "poll";
                 }
                 if (verb == "execute")
@@ -242,9 +242,9 @@ internal sealed partial class HostState
                 if (review.Preview)
                 {
                     if (png == null || ct.IsCancellationRequested) return Denied();
-                    _skyReview = review with { Remaining = review.Remaining - 1, Last = Environment.TickCount64,
-                        FrameTicket = review.Frames && review.Remaining > 1 ? Guid.NewGuid() : Guid.Empty };
-                    if (!review.Frames || review.Remaining == 1) EndSkyReview("completed");
+                    var frame = PreviewTicket.Consume(review.Frames, review.Remaining);
+                    _skyReview = review with { Remaining = frame.Remaining, Last = Environment.TickCount64, FrameTicket = frame.Next };
+                    if (frame.Next == Guid.Empty) EndSkyReview("completed");
                     return (new SkyImage(png, review.Code.ToString("N")), false);
                 }
                 if (review.Observe)

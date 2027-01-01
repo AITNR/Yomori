@@ -11,10 +11,11 @@ internal sealed partial class HostState
     private readonly List<LocalNavigation> _localNavigation = [];
     private void RememberNavigation(SkyReview review, string phase)
     {
-        if (review is not { Approved: true, Navigation: not null, Viewer: { } viewer }) return;
+        if (review is not { Approved: true, Viewer: { } viewer } || review.Navigation == null && !review.Preview) return;
         long now = Environment.TickCount64;
         _localNavigation.RemoveAll(r => now - r.At >= 30000);
         if (phase is "revoked" or "expired" or "cancelled" or "handed_off") phase = "ended";
+        if (review.Preview) phase = $"images-ended:{5 - review.Remaining}/{(review.Frames ? 5 : 1)}";
         if (review.Sequence is { } plan) phase += $":{5 - review.Remaining}/{plan.Count}";
         _localNavigation.Add(new(review.Code, viewer.Instance, viewer.Lease, viewer.Binding, review.Peer,
             viewer.ViewerWindow, viewer.Channel, phase, now));

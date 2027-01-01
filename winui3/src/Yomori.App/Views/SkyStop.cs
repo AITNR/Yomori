@@ -4,10 +4,11 @@ namespace Yomori;
 internal static class SkyStop
 {
     private static string Phase(string state) => state.Split(':', 2)[0];
-    internal static bool Terminal(string state) => Phase(state) is "ended" or "partial_released" or "delivered_released" or "rejected" or "release_unknown" or "unknown";
+    internal static bool Terminal(string state) => Phase(state) is "images-ended" or "ended" or "partial_released" or "delivered_released" or "rejected" or "release_unknown" or "unknown";
     internal static string Message(string state)
     {
         var parts = state.Split(':', 2);
+        if (parts is ["images-ended", var images]) return $"图片共享已结束，已生成 {images} 张。";
         var prefix = parts.Length == 2 && Terminal(state) ? $"已确认投递 {parts[1]} 步。" : "";
         return prefix + Detail(parts[0]);
     }

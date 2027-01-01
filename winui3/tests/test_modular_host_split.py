@@ -400,7 +400,7 @@ class HostSplitChecks(unittest.TestCase):
             self.assertIn('return StopBatch(Id("batch_id").ToString("N"),', branch)
         sky = (src / "HostState.Sky.cs").read_text("utf8").split('await _gate.WaitAsync(ct);', 1)[1]
         self.assertLess(sky.index('writeOnly && (!write || McpMode != "write")'), sky.index('_navigationStop.Cancel()'))
-        self.assertIn('writeOnly: name.ValueEquals("yomori_stop")', (src / "WorkspaceMcp.cs").read_text("utf8"))
+        self.assertIn('writeOnly: route is "yomori_stop" or "yomori_input"', (src / "WorkspaceMcp.cs").read_text("utf8"))
         self.assertNotIn('"revoke-mcp"', api)
         host = (src / "HostState.cs").read_text("utf8")
         revocation = host.split('case "revoke-mcp":', 1)[1].split('case "cancel-auto-exit":', 1)[0]

@@ -13,6 +13,24 @@ internal static class UnifiedInputChecks
             return ValueTask.FromException(new IOException("partial fixture"));
         }
     }
+    private static void PreviewTicketChecks()
+    {
+        var ticket = Guid.NewGuid();
+        var seen = new HashSet<Guid>();
+        Require(!PreviewTicket.Accept(false, 5, ticket, ticket));
+        Require(!PreviewTicket.Accept(true, 5, Guid.Empty, Guid.Empty));
+        Require(PreviewTicket.Consume(false, 5) == (4, Guid.Empty));
+        for (int left = 5; left > 0; left--)
+        {
+            Require(seen.Add(ticket) && PreviewTicket.Accept(true, left, ticket, ticket));
+            var next = PreviewTicket.Consume(true, left);
+            Require(next.Remaining == left - 1 && !PreviewTicket.Accept(true, next.Remaining, next.Next, ticket));
+            ticket = next.Next;
+        }
+        Require(ticket == Guid.Empty && !PreviewTicket.Accept(true, 0, ticket, ticket));
+        Require(Yomori.SkyStop.Terminal("images-ended:3/5") && Yomori.SkyStop.Message("images-ended:3/5").Contains("3/5"));
+        Console.WriteLine("PASS one and five frame limits, no ticket reuse or sixth image, partial local receipt");
+    }
     private static void SequenceChecks()
     {
         var keys = new[] { "up", "down", "left", "left", "right" };
@@ -420,6 +438,7 @@ internal static class UnifiedInputChecks
         Task<string> Pending() { reads++; return Task.FromResult("releasing"); }
         Require(await Yomori.SkyStop.WaitAsync(Pending, () => true, () => Task.CompletedTask) == "timeout" && reads == 48);
         Require(await Yomori.SkyStop.WaitAsync(Pending, () => false, () => Task.CompletedTask) == "timeout" && reads == 48);
+        PreviewTicketChecks();
         SequenceChecks();
         await NavigationAsync(server, agent, generation, epoch, ct);
         await DispatchOrderAsync(server, agent, generation, epoch, ct);
