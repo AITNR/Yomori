@@ -221,7 +221,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             if (!current() || !await OpenAsync().ConfigureAwait(false) || !current()) return "rejected";
             var payload = click
                 ? point.Payload()
-                : JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { key }, ms = 40 } });
+                : JsonSerializer.Serialize(new[] { new { type = "key", keys = key.Split('+'), ms = 40 } });
             var result = await ExecuteAsync(payload,
                 1, binding, columns, rows, width, height, remaining: 1, progress: progress, voiceCurrent: current).ConfigureAwait(false);
             if (progress.Flushed && result.Report is { Held: 0 } report && report.MatchedPrefix([1]) == 1)

@@ -96,7 +96,7 @@ internal sealed partial class HostState
         if (!write || !input) return tools;
         var pixel = new { type = "integer", minimum = 0, maximum = 8191 };
         var size = new { type = "integer", minimum = 1, maximum = 8192 };
-        return [.. tools, Tool("yomori_input", "start 可用 x、y、width、height 申请一次鼠标操作。gesture 默认 click，另支持 right_click、middle_click、move、scroll_up、scroll_down 和 drag。滚轮固定一格，左键直线拖动须提供 end_x、end_y。使用原窗口客户区像素和实际宽高，左上角为 (0,0)，不能使用缩略图坐标或与按键混用。也可用 key 单独申请一次按键，或 keys 申请 2 至 5 步固定方向键顺序。确认后按步 execute，连续操作须带 progress 返回的最新 step。每 10 秒查询 progress，失联 15 秒撤回。未知结果不要重发。" + approval,
+        return [.. tools, Tool("yomori_input", "start 可用 x、y、width、height 申请一次鼠标操作。gesture 默认 click，另支持 right_click、middle_click、move、scroll_up、scroll_down 和 drag。滚轮固定一格，左键直线拖动须提供 end_x、end_y。使用原窗口客户区像素和实际宽高，左上角为 (0,0)，不能使用缩略图坐标或与按键混用。也可用 key 单独申请一次按键或组合键（使用枚举中的完整小写值，如 ctrl+shift+left，所有按键同时按下并逆序释放），或 keys 申请 2 至 5 步固定方向键顺序。确认后按步 execute，连续操作须带 progress 返回的最新 step。每 10 秒查询 progress，失联 15 秒撤回。未知结果不要重发。" + approval,
             new { action = new { @enum = new[] { "start", "progress", "execute", "pause", "resume", "stop", "handoff", "result" } },
                 request = batch, review = batch, step = batch, key = new { @enum = ReviewedKey.Names }, keys = skyFields["keys"],
                 gesture = new { @enum = ReviewedPointer.Gestures }, x = pixel, y = pixel, width = size, height = size, end_x = pixel, end_y = pixel }, false, "action")];

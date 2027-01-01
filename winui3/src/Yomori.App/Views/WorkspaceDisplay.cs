@@ -213,8 +213,10 @@ internal sealed partial class WorkspaceDisplay : Window
                                 _ when keys.Length == 1 && ReviewedKey.Allowed(key) => key.ToUpperInvariant(),
                                 _ => throw new InvalidOperationException()
                             }));
-                            prompt.Title = $"允许按一次「{direction}」？";
+                            bool chord = navigation.Contains('+');
+                            prompt.Title = chord ? $"允许同时按下「{direction}」？" : $"允许按一次「{direction}」？";
                             prompt.Content = $"{text}\n\n确认码 {code:N}\n核对完整确认码和当前程序。发起后 30 秒内允许调用方按一次「{direction}」，可能输入文字、提交或删除内容。后台会核对画面，不向调用方发送图片。投递后立即释放，回执不明时请人工检查。";
+                            if (chord) prompt.Content += "\n这是一次组合键，可能触发当前程序的快捷操作。按下后逆序释放。";
                             prompt.PrimaryButtonText = $"允许一次「{direction}」";
                             if (keys.Length > 1)
                             {

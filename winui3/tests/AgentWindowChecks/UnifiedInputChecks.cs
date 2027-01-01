@@ -71,12 +71,13 @@ internal static class UnifiedInputChecks
         Require(!new Yomori.Domain.Skydive.ReviewedPointer(0, 0, 3840, 2160).Valid);
         Require(new Yomori.Domain.Skydive.ReviewedPointer(960, 540, 1920, 1080).Valid);
         Console.WriteLine("PASS exact client pixel projection and unrepresentable edges");
-        foreach (string scenario in new[] { "revoked", "ok", "click", "right_click", "middle_click", "move", "scroll_up", "scroll_down", "drag", "enter", "a", "contradiction", "zero", "lost-release" })
+        foreach (string scenario in new[] { "revoked", "ok", "click", "right_click", "middle_click", "move", "scroll_up", "scroll_down", "drag", "enter", "a", "ctrl+a", "ctrl+shift+left", "alt+right", "shift+tab", "contradiction", "zero", "lost-release" })
         {
             var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
             bool current = true;
             Task<string> Send(string key) => session.NavigateOnceAsync(key, binding, 640, 360, () => current);
-            Require(await Send("alt") == "rejected");
+            foreach (string key in new[] { "alt", "ctrl", "ctrl+v", "alt+tab", "ctrl+alt+left", "shift+shift+a", "win+r", "ctrl+a,b", "ctrl++a" })
+                Require(await Send(key) == "rejected");
             foreach (var bad in new[] { "click:640:0:640:360", "click:0:360:640:360", "click:-1:0:640:360",
                 "click:0:1:800:600", "click:00:0:640:360", "click:1:1:640:360:right" })
                 Require(await Send(bad) == "rejected");
@@ -85,7 +86,7 @@ internal static class UnifiedInputChecks
             {
                 "drag" => "drag:639:359:640:360:10:20",
                 "click" or "right_click" or "middle_click" or "move" or "scroll_up" or "scroll_down" => scenario + ":639:359:640:360",
-                "a" or "enter" => scenario,
+                "a" or "enter" or "ctrl+a" or "ctrl+shift+left" or "alt+right" or "shift+tab" => scenario,
                 _ => "right"
             });
             var capability = agent.Expect("window_input_capabilities");
@@ -108,6 +109,10 @@ internal static class UnifiedInputChecks
                         "scroll_up" => """[{"type":"scroll","x":639,"y":359,"dx":0,"dy":120}]""",
                         "scroll_down" => """[{"type":"scroll","x":639,"y":359,"dx":0,"dy":-120}]""",
                         "drag" => """[{"type":"drag","button":"left","ms":300,"points":[{"x":639,"y":359},{"x":10,"y":20}]}]""",
+                        "ctrl+a" => """[{"type":"key","keys":["ctrl","a"],"ms":40}]""",
+                        "ctrl+shift+left" => """[{"type":"key","keys":["ctrl","shift","left"],"ms":40}]""",
+                        "alt+right" => """[{"type":"key","keys":["alt","right"],"ms":40}]""",
+                        "shift+tab" => """[{"type":"key","keys":["shift","tab"],"ms":40}]""",
                         "enter" => """[{"type":"key","keys":["enter"],"ms":40}]""",
                         "a" => """[{"type":"key","keys":["a"],"ms":40}]""",
                         _ => """[{"type":"key","keys":["right"],"ms":40}]"""

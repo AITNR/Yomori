@@ -1502,6 +1502,23 @@ def isolated_catalog():
                 assert pointer(**changed)["result"]["isError"]
                 assert pointer(action="execute", review=offer["review"])["result"]["isError"]
                 assert not pointer(action="stop", review=offer["review"])["result"]["isError"]
+            listing = rpc("tools/list", **header)["result"]["tools"]
+            tool, = (item for item in listing if item["name"] == "yomori_input")
+            allowed = tool["inputSchema"]["properties"]["key"]["enum"]
+            assert len(allowed) == len(set(allowed))
+            for invalid in ("alt+tab", "ctrl+v", "win+r", "ctrl+alt+left", "ctrl+ctrl+a", "shift+ctrl+a", "ctrl++a"):
+                assert invalid not in allowed
+                assert pointer(action="start", key=invalid, request=uuid.uuid4().hex)["error"]["code"] == -32602
+            for chord in ("ctrl+a", "ctrl+shift+left", "alt+right", "shift+tab"):
+                assert chord in allowed
+                request = dict(action="start", key=chord, request=uuid.uuid4().hex)
+                held = json.loads(pointer(**request)["result"]["content"][0]["text"])
+                assert held["phase"] == "pending_local_preview"
+                assert pointer(**dict(request, key="ctrl+z"))["result"]["isError"]
+                assert pointer(action="execute", review=held["review"])["result"]["isError"]
+                assert not pointer(action="stop", review=held["review"])["result"]["isError"]
+                assert json.loads(pointer(**request)["result"]["content"][0]["text"])["phase"] == "cancelled"
+            print("PASS chord list, no modifier substitution, unapproved execution or cancelled replay", flush=True)
             print("PASS immutable gestures, drag endpoint and single keys require separate review", flush=True)
             print("PASS 1080p click admission, unrepresentable 4K edge and no unapproved execution", flush=True)
             snap = call("snapshot")["Snapshot"]

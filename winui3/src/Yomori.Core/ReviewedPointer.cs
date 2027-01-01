@@ -72,10 +72,20 @@ public readonly record struct ReviewedPointer(int X, int Y, int Width, int Heigh
 
 public static class ReviewedKey
 {
-    public static readonly System.Collections.Generic.IReadOnlyList<string> Names = Array.AsReadOnly(new[]
+    // Keep modifiers in canonical order. The Rust sky owner accepts one ordinary key
+    // with Ctrl for editing, Alt for arrows, or Shift for selection and typing.
+    private static readonly string[] Arrows = ["up", "down", "left", "right"];
+    private static readonly string[] Editing = [.. Arrows, "home", "end", "backspace", "delete", "a", "f", "z", "y", "b", "i", "u"];
+    private static readonly string[] Singles = new[]
     {
         "up", "down", "left", "right", "enter", "escape", "space", "backspace", "tab", "home", "end",
         "pageup", "pagedown", "insert", "delete", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f10", "f11", "f12"
-    }.Concat("abcdefghijklmnopqrstuvwxyz0123456789".Select(c => c.ToString())).ToArray());
+    }.Concat("abcdefghijklmnopqrstuvwxyz0123456789".Select(c => c.ToString())).ToArray();
+    public static readonly System.Collections.Generic.IReadOnlyList<string> Names = Array.AsReadOnly(Singles
+        .Concat(Singles.Select(key => "shift+" + key))
+        .Concat(Editing.Select(key => "ctrl+" + key))
+        .Concat(Editing.Select(key => "ctrl+shift+" + key))
+        .Concat(Arrows.Select(key => "alt+" + key))
+        .Concat(Arrows.Select(key => "alt+shift+" + key)).ToArray());
     public static bool Allowed(string? key) => key != null && Names.Contains(key);
 }
