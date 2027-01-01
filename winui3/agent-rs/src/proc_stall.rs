@@ -135,11 +135,24 @@ impl StallJob {
                 let h = raw(&process);
                 let mut member = 0;
                 if unsafe { IsProcessInJob(h, raw(&self.handle), &mut member) } == 0 { return false; }
-                if member == 0 || unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0 { continue; }
-                let Some(image) = process_image(h) else { return false; };
+                if member == 0 { continue; }
+                match unsafe { WaitForSingleObject(h, 0) } {
+                    WAIT_OBJECT_0 => continue,
+                    WAIT_TIMEOUT => {},
+                    _ => return false,
+                }
+                let exiting = || {
+                    let grace = deadline.saturating_duration_since(Instant::now()).as_millis().min(250) as u32;
+                    unsafe { WaitForSingleObject(h, grace) == WAIT_OBJECT_0 }
+                };
+                let Some(image) = process_image(h) else {
+                    // Only a confirmed exit on this handle can resolve a failed lookup.
+                    if exiting() { continue; }
+                    return false;
+                };
                 if !image.eq_ignore_ascii_case(expected) { continue; }
                 if stopped() || Instant::now() >= deadline { return false; }
-                if unsafe { TerminateProcess(h, 1) } == 0 && unsafe { WaitForSingleObject(h, 0) } != WAIT_OBJECT_0 {
+                if unsafe { TerminateProcess(h, 1) } == 0 && !exiting() {
                     return false;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;

@@ -909,12 +909,14 @@ def owned_cleanup_check():
     with subprocess.Popen([str(scripts / game)], cwd=scripts) as other:
         try:
             until(lambda: (scripts / f"ready-{other.pid}").exists(), bool)
-            run = local_edit("start", Target=slot)["Run"]
-            result = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running")
-            assert result["State"] == "completed", result
-            pid = int((scripts / "cleanup-child.pid").read_text())
-            assert pid != other.pid and exited(pid) and not (scripts / f"natural-{pid}").exists()
-            assert other.poll() is None
+            # A short-lived job helper can disappear during the post-termination scan.
+            for _ in range(6):
+                run = local_edit("start", Target=slot)["Run"]
+                result = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] != "running")
+                assert result["State"] == "completed", result
+                pid = int((scripts / "cleanup-child.pid").read_text())
+                assert pid != other.pid and exited(pid) and not (scripts / f"natural-{pid}").exists()
+                assert other.poll() is None
         finally:
             (scripts / "cleanup-finish.flag").touch()
             other.wait(10)

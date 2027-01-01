@@ -47,6 +47,8 @@ internal sealed class ScriptProcessJob : IDisposable
     internal bool CloseTarget(string approved, CancellationToken stop)
     {
         var ids = new nint[1026];
+        long deadline = Environment.TickCount64 + 5000;
+        int Remaining() => (int)Math.Max(0, deadline - Environment.TickCount64);
         for (var pass = 0; pass < 4; pass++)
         {
             if (!QueryInformationJobObject(_job, JobProcessIdList, ids, ids.Length * IntPtr.Size, out int used) || used < 8) return false;
@@ -64,14 +66,23 @@ internal sealed class ScriptProcessJob : IDisposable
                     return false;
                 }
                 if (!IsProcessInJob(child, _job, out bool member)) return false;
-                if (!member || WaitForSingleObject(child, 0) == 0) continue;
+                if (!member) continue;
+                uint state = WaitForSingleObject(child, 0);
+                if (state == 0) continue;
+                if (state != 258 || Remaining() == 0) return false; // Only WAIT_TIMEOUT proves it is still running.
                 var path = new StringBuilder(32768);
                 int size = path.Capacity;
-                if (!QueryFullProcessImageNameW(child, 0, path, ref size)) return false;
+                if (!QueryFullProcessImageNameW(child, 0, path, ref size))
+                {
+                    // A helper can exit between the zero-time wait and image lookup. Never
+                    // terminate an unidentified process. Only its own signalled handle is proof.
+                    if (WaitForSingleObject(child, Math.Min(250, Remaining())) == 0) continue;
+                    return false;
+                }
                 if (!string.Equals(path.ToString(), approved, StringComparison.OrdinalIgnoreCase)) continue;
-                if (stop.IsCancellationRequested) return false;
-                if (!TerminateProcess(child, 1) && WaitForSingleObject(child, 0) != 0) return false;
-                if (WaitForSingleObject(child, 5000) != 0) return false;
+                if (stop.IsCancellationRequested || Remaining() == 0) return false;
+                if (!TerminateProcess(child, 1) && WaitForSingleObject(child, Math.Min(250, Remaining())) != 0) return false;
+                if (WaitForSingleObject(child, Remaining()) != 0) return false;
                 changed = true;
             }
             if (!changed) return true;
