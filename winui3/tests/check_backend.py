@@ -631,6 +631,45 @@ def sky_checks(imported):
         assert ask_sky(caller, action="resume", review=code)["result"]["isError"]
         print("PASS Sky paused deadline and expired request replay", flush=True)
     close()
+    navigation = dict(action="start", scope="foreground_navigation", request=uuid.uuid4().hex, key="left")
+    replay_enabled = "--allow-agent-replay" in command
+    if replay_enabled:
+        command.remove("--allow-agent-replay")
+    try:
+        for access, allow in (("read", True), ("write", False), ("write", True)):
+            if allow:
+                command.append("--allow-input")
+            boot(False, mcp=access)
+            enabled = access == "write" and allow
+            assert metadata(action="status")["control"] == enabled
+            if not enabled:
+                assert ask_sky(caller, **navigation)["result"]["isError"]
+            else:
+                for invalid in ("ctrl", "LEFT", "left+right", 1, None):
+                    assert ask_sky(caller, **dict(navigation, key=invalid))["error"]["code"] == -32602
+                assert ask_sky(caller, **dict(navigation, scope="foreground_preview"))["error"]["code"] == -32602
+                pending = metadata(**navigation)
+                code = pending["review"]
+                assert pending["phase"] == "pending_local_preview" and pending["scope"] == navigation["scope"]
+                assert metadata(**navigation)["review"] == code
+                assert ask_sky(caller, **dict(navigation, key="right"))["result"]["isError"]
+                call("sky-review", Target=code, Enabled=True, Name="confirm-key-left", error="denied")
+                assert sky_reply("poll", code)["delivered"] == 0
+                assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
+                assert sky_reply("pause", code)["phase"] == "paused"
+                assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
+                final = sky_reply("handoff", code)
+                assert final["phase"] == "handed_off" and final["delivered"] == 0
+                assert sky_reply("result", code) == final
+                assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
+                assert ask_sky(uuid.uuid4().hex, action="result", review=code)["result"]["isError"]
+            close()
+            if allow:
+                command.remove("--allow-input")
+        print("PASS navigation write/input gates, immutable direction, no focus, pause, handoff and no retry", flush=True)
+    finally:
+        if replay_enabled:
+            command.append("--allow-agent-replay")
     command.remove("--allow-graphics")
     sky_config.write_bytes(before_review)
     print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)

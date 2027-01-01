@@ -308,7 +308,7 @@ internal sealed partial class HostState : IDisposable
                     if (c.Enabled == false && c.Operation == Guid.Empty && Guid.TryParseExact(c.Target, "N", out var stopCode) &&
                         stopCode != Guid.Empty && _skyReview?.Code != stopCode) return new(id, Position);
                     if (_skyReview is not { Viewer: { } viewer } review || review.Peer != peer || (review.Approved && c.Enabled != false) ||
-                        (c.Enabled == true && (review.Paused || (review.Preview ? c.Name != "confirm-window-preview" : c.Name != null))) ||
+                        (c.Enabled == true && (review.Paused || (review.Navigation != null ? c.Name != "confirm-key-" + review.Navigation : review.Preview ? c.Name != "confirm-window-preview" : c.Name != null))) ||
                         c.Operation != Guid.Empty || c.Enabled == null || c.Target != review.Code.ToString("N") ||
                         viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
                         viewer.Binding != c.Binding || viewer.ViewerWindow != c.ViewerWindow)
@@ -409,7 +409,7 @@ internal sealed partial class HostState : IDisposable
                     if (!_entries.TryGetValue(c.Operation, out var prior) || c.Enabled != true ||
                         c.Target != prior.Run?.Batch || _active.HasValue || _owner.ActiveBatch != null)
                         return Failure(id, "invalid", "recovery", "记录或批次不匹配。", "请先核实原操作和进程。");
-                    if (prior.Intent.Method == "manual-input" && _surfaces.ContainsKey(prior.Intent.Instance))
+                    if (prior.Intent.Method is "manual-input" or "sky-navigation" && _surfaces.ContainsKey(prior.Intent.Instance))
                         return Failure(id, "busy", "input", "原输入的释放结果未知。", "请先断开该工作区画面并核实远端按键状态。");
                     if (prior.State == "acknowledged") return new(id, Position, Run: prior.Run);
                     if (!Unresolved(prior)) return Failure(id, "stale", "recovery", "记录无需处置。", "请刷新。");

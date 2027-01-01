@@ -24,6 +24,7 @@
     <Compile Include="../Yomori.App/Services/RawLogArchive.cs" Link="Production/Services/RawLogArchive.cs" />
     <Compile Include="../Yomori.App/Services/FrameTimings.cs" Link="Production/Services/FrameTimings.cs" />
     <Compile Include="../Yomori.App/Services/DirectFrameLayout.cs" Link="Production/Services/DirectFrameLayout.cs" />
+    <Compile Include="../Yomori.App/Services/UnifiedInputSession.cs" Link="Production/Services/UnifiedInputSession.cs" />
     <Compile Include="../Yomori.App/Services/FrameReplyValidation.cs" Link="Production/Services/FrameReplyValidation.cs" />
     <Compile Include="../Yomori.App/Services/DirectFrameSlot.cs" Link="Production/Services/DirectFrameSlot.cs" />
     <Compile Include="../Yomori.App/Services/WindowActivation.cs" Link="Production/Services/WindowActivation.cs" />

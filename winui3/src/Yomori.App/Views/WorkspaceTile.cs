@@ -125,10 +125,10 @@ internal sealed class WorkspaceTile
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message);
         return reply.ObjectId ?? throw new InvalidOperationException("核对状态未知。");
     }
-    internal async Task ReviewSkyAsync(long window, Guid code, bool approved, bool preview = false)
+    internal async Task ReviewSkyAsync(long window, Guid code, bool approved, bool preview = false, string? navigation = null)
     {
         if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("直传画面已变化。");
-        var command = Intent("sky-review") with { Enabled = approved, Name = approved && preview ? "confirm-window-preview" : null, ViewerWindow = window, Target = code.ToString("N") };
+        var command = Intent("sky-review") with { Enabled = approved, Name = approved && navigation != null ? "confirm-key-" + navigation : approved && preview ? "confirm-window-preview" : null, ViewerWindow = window, Target = code.ToString("N") };
         var reply = await _client.SendAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message);
     }

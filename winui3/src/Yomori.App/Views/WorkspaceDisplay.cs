@@ -113,6 +113,7 @@ internal sealed partial class WorkspaceDisplay : Window
                 {
                     if (observation is Guid current) { await RevokeAsync(current); return; }
                     bool observe = false, preview = false;
+                    string? navigation = null;
                     string text;
                     Guid? review = null;
                     try
@@ -121,6 +122,7 @@ internal sealed partial class WorkspaceDisplay : Window
                         review = view.Review;
                         observe = view.Observe;
                         preview = view.Preview;
+                        navigation = view.Navigation;
                         text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
                     }
                     catch (Exception error)
@@ -141,6 +143,13 @@ internal sealed partial class WorkspaceDisplay : Window
                             prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对完整确认码。允许后 30 秒时限内的下一次查询会读取此窗口当时的画面，可能包含个人信息。仅发送一张 PNG，不授予键盘或鼠标权限。离开前台即撤销。";
                             prompt.PrimaryButtonText = "允许共享一张";
                         }
+                        if (navigation != null)
+                        {
+                            string direction = navigation switch { "up" => "上", "down" => "下", "left" => "左", "right" => "右", _ => throw new InvalidOperationException() };
+                            prompt.Title = $"允许按一次方向键「{direction}」？";
+                            prompt.Content = $"{text}\n\n确认码 {code:N}\n核对完整确认码和当前程序。发起后 30 秒内允许调用方按一次方向键「{direction}」，可能改变当前选择。后台会核对画面，不向调用方发送图片。投递后立即释放，回执不明时请人工检查。";
+                            prompt.PrimaryButtonText = $"允许一次「{direction}」";
+                        }
                         prompt.CloseButtonText = "拒绝";
                     }
                     var decision = await prompt.ShowAsync();
@@ -154,7 +163,7 @@ internal sealed partial class WorkspaceDisplay : Window
                                 inspect.Content = "停止限时核对";
                             }
                             await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
-                                decision == ContentDialogResult.Primary, preview);
+                                decision == ContentDialogResult.Primary, preview, navigation);
                             if (!_closed && observation == ticket) _ = ResetAsync(ticket);
                         }
                         catch (InvalidOperationException error)
