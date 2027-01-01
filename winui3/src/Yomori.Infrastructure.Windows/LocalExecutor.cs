@@ -70,7 +70,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
         return timedOut ?? new Completion("completed", 0, null);
     }
-    private async Task ChildrenAsync(Work work, int index, Launch step, Process parent, CancellationToken stop)
+    private async Task<Completion?> ChildrenAsync(Work work, int index, Launch step, Process parent, CancellationToken stop)
     {
         var origin = Stopwatch.StartNew();
         // Offsets are relative to the parent. OrderBy preserves the editor order for equal delays.
@@ -80,9 +80,9 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             if (remaining > TimeSpan.Zero)
             {
                 try { await Task.Delay(remaining, stop); }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return null; }
             }
-            if (stop.IsCancellationRequested || parent.HasExited) return;
+            if (stop.IsCancellationRequested || parent.HasExited) return null;
             var timer = Stopwatch.StartNew();
             log.Record(work, index, "started", child: child);
             Completion result;
@@ -96,8 +96,9 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             log.Record(work, index, result.State, timer.ElapsedMilliseconds, result.ExitCode, child);
             if (result.State == "uncertain") throw new InvalidOperationException("无法确认子任务清理结果。");
             if (child.Locator != null && result.State != "completed" && !stop.IsCancellationRequested)
-                throw new InvalidOperationException("本机回放未完成，请检查原进程和回放记录。");
+                return new("failed", result.ExitCode, "本机回放未完成，请检查原进程和回放记录。");
         }
+        return null;
     }
     private async Task<Completion> ReplayAsync(string batch, Launch step, Child child, Process parent, CancellationToken stop)
     {
@@ -196,7 +197,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
     }
 
     private async Task<Completion> RunProcessAsync(string batch, string file, string arguments, int timeout, CancellationToken stop,
-        Func<Process, CancellationToken, Task>? children = null, string timeoutAction = TimeoutActions.StopAll,
+        Func<Process, CancellationToken, Task<Completion?>>? children = null, string timeoutAction = TimeoutActions.StopAll,
         string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
@@ -233,7 +234,16 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
         if (timeout > 0) limit.CancelAfter(TimeSpan.FromMinutes(timeout));
-        var worker = children?.Invoke(process, limit.Token) ?? Task.CompletedTask;
+        var worker = children?.Invoke(process, limit.Token) ?? Task.FromResult<Completion?>(null);
+        async Task StopLauncherAsync()
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (process.HasExited) { }
+            }
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        }
         try
         {
             if (monitorPath != null) return await MonitorAsync(process, () => ObserveTarget(monitorPath), limit.Token);
@@ -260,19 +270,26 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                 if (process.HasExited) return new("failed", process.ExitCode, "脚本在启动确认期间提前退出。");
                 return new("completed", null, "已确认启动，不等待脚本退出。");
             }
-            await process.WaitForExitAsync(limit.Token);
+            var parentExit = process.WaitForExitAsync(limit.Token);
+            await Task.WhenAny(parentExit, worker);
+            if (parentExit.IsCompletedSuccessfully) limit.Cancel();
+            if (parentExit.IsCanceled) await parentExit;
+            Completion? failure;
+            try { failure = await worker; }
+            catch { await StopLauncherAsync(); throw; }
+            if (failure != null)
+            {
+                await StopLauncherAsync();
+                return failure;
+            }
+            await parentExit;
             return process.ExitCode == 0 ? new("completed", 0, null) : new("failed", process.ExitCode, "本机程序返回非零退出码。");
         }
         catch (OperationCanceledException) when (limit.IsCancellationRequested)
         {
             if (!stop.IsCancellationRequested && timeoutAction == TimeoutActions.SkipAndContinue)
                 return new("timeout", null, "任务超时，已按设置跳过，原脚本可能仍在运行。");
-            if (!process.HasExited)
-            {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) when (process.HasExited) { }
-            }
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            await StopLauncherAsync();
             return new(stop.IsCancellationRequested ? "stopped" : "timeout", process.ExitCode, null);
         }
         finally

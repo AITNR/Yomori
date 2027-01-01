@@ -7,7 +7,7 @@ Console.OutputEncoding = new System.Text.UTF8Encoding(false);
 Console.InputEncoding = new System.Text.UTF8Encoding(false);
 if (args.Length is not (2 or 3) || !Guid.TryParse(args[0], out var workspace) || workspace == Guid.Empty)
 {
-    Console.Error.WriteLine("Yomori.Control <GUID> <snapshot|calendar-snapshot|history|notices|scripts|watch|view-requests|request> [epoch]");
+    Console.Error.WriteLine("Yomori.Control <GUID> <snapshot|calendar-snapshot|history|notices|scripts|watch|view-requests|replay-requests|request> [epoch]");
     return 2;
 }
 var client = new HostClient(workspace, Path.Combine(AppContext.BaseDirectory, "..", "server"));
@@ -26,13 +26,15 @@ try
     }
     // A display lease belongs to its creating PID. Keep the client alive across
     // newline-delimited viewer calls, pinning the first host epoch until EOF.
-    if (args[1] == "view-requests")
+    if (args[1] is "view-requests" or "replay-requests")
     {
         var epoch = args.Length == 3 ? Guid.Parse(args[2]) : Guid.Empty;
         while (Console.ReadLine() is { } line)
         {
             var intent = JsonSerializer.Deserialize<Command>(line, json);
-            if (intent == null || intent.Method is not ("surface-mount" or "surface-renew" or "surface-unmount" or "snapshot")) return 2;
+            if (intent == null || (args[1] == "replay-requests"
+                ? intent.Method is not ("preview-replay" or "grant-replay")
+                : intent.Method is not ("surface-mount" or "surface-renew" or "surface-unmount" or "snapshot"))) return 2;
             var result = await client.SendAsync(intent, epoch);
             if (epoch == Guid.Empty) epoch = result.Position.Epoch;
             Console.WriteLine(JsonSerializer.Serialize(result));

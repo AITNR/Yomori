@@ -993,6 +993,51 @@ try:
     assert not offer["Approved"] and offer["Confirmation"]
     local_edit("start", Target=timeout_slot, error="rejected")
     assert count() == prior_count
+    # Deliberately inert component. No desktop API or real input even if the file-change check regresses.
+    fixture = media / "GuiReplay.ps1"
+    original_script = fixture.read_bytes()
+    fixture.write_text("exit 7\n")
+    import threading
+    confirmer = subprocess.Popen([str(client), workspace, "replay-requests"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, encoding="utf8")
+    watchdog = threading.Timer(30, confirmer.kill)
+    watchdog.start()
+    def confirmation(method, **extra):
+        confirmer.stdin.write(json.dumps(dict(Method=method, **selection, **extra)) + "\n")
+        confirmer.stdin.flush()
+        return json.loads(confirmer.stdout.readline())
+    try:
+        token = confirmation("preview-replay")["Arguments"]["Confirmation"]
+        profile(dict(action, ms=20))
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
+        profile(action)
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
+        token = confirmation("preview-replay")["Arguments"]["Confirmation"]
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Arguments"]["Approved"]
+        assert confirmation("grant-replay", Enabled=True, Instance=token)["Error"]["Code"] == "invalid"
+        finish.unlink(missing_ok=True)
+        marker.touch()
+        failed = local_edit("start", Target=timeout_slot)["Run"]
+        until(count, lambda n: n == prior_count + 1)
+        terminal = until(lambda: call("operation", Operation=failed["Operation"])["Run"],
+                         lambda r: r["State"] != "running", 25)
+        assert terminal["State"] == "failed", terminal
+        events = call("activity", Target=failed["Batch"])["Activity"]
+        assert [e["State"] for e in reversed(events)] == ["started", "started", "failed", "failed"], events
+        assert all(e["Index"] == 1 for e in events), events
+        pid = int(starts.read_text().splitlines()[-1])
+        subprocess.run(["pwsh", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{exit 1}};exit 0"],
+                       check=True, timeout=10)
+        assert not confirmation("grant-replay", Enabled=False)["Arguments"]["Approved"]
+        print("PASS same-client approval, file replacement, single use, replay failure stops owned parent", flush=True)
+    finally:
+        finish.touch()
+        marker.unlink(missing_ok=True)
+        confirmer.stdin.close()
+        confirmer.wait(10)
+        watchdog.cancel()
+        confirmer.stdout.close()
+        fixture.write_bytes(original_script)
     close()
     command.remove("--allow-replay")
     boot()

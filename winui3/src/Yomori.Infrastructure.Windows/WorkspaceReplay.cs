@@ -144,6 +144,8 @@ public sealed partial class LocalCalendar
             _replays.RemoveWhere(g => g.Task == item.Id && g.Child == child.Id);
             return new("", "", false);
         }
+        var pending = _offer;
+        if (pending?.Peer == peer) _offer = null;
         var grant = DescribeReplay(item, child);
         Guid? token = null;
         if (c.Method == "preview-replay")
@@ -153,7 +155,7 @@ public sealed partial class LocalCalendar
         }
         else
         {
-            if (c.Enabled != true || _offer is not { } offer || offer.Peer != peer || offer.Token != c.Instance ||
+            if (c.Enabled != true || pending is not { } offer || offer.Peer != peer || offer.Token != c.Instance ||
                 offer.Revision != doc.Revision || Environment.TickCount64 - offer.At >= 60000 || offer.Grant != grant)
                 throw new InvalidOperationException("回放文件、任务或授权已改变，请重新确认。");
             _offer = null;
