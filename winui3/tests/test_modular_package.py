@@ -253,6 +253,19 @@ def test_rejects_damaged_deps_manifest() -> None:
             raise AssertionError("damaged deps manifest was accepted")
 
 
+def test_workspace_rejects_mixed_product_versions() -> None:
+    current = "2.0.0-dev.local+aaaa"
+    versions = {"Yomori.dll": current, "Yomori.Core.dll": current, "server/Yomori.Host.exe": current}
+    package_release._check_workspace_versions(versions)
+    for name in versions:
+        for wrong in ("", "1.0.0", "2.0.0-dev.local+bbbb"):
+            try:
+                package_release._check_workspace_versions({**versions, name: wrong})
+            except SystemExit:
+                continue
+            raise AssertionError(f"mixed version accepted for {name}")
+
+
 def main() -> int:
     tests = (
         test_accepts_framework_and_win_x64_targets,
@@ -262,6 +275,7 @@ def main() -> int:
         test_rejects_arm64_target_and_resource_or_native_impostors,
         test_pruning_keeps_original_broad_guard_and_uses_current_target_for_core,
         test_rejects_damaged_deps_manifest,
+        test_workspace_rejects_mixed_product_versions,
     )
     for test in tests:
         test()

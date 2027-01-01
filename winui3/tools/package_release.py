@@ -36,6 +36,7 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -689,6 +690,31 @@ def _write_archive(app_dir: Path, zip_path: Path, root_name: str) -> None:
 
 # ---------------------------------------------------------------- 主流程
 
+def _check_workspace_versions(versions: dict[str, str]) -> None:
+    expected = versions.get("Yomori.dll")
+    if not expected:
+        raise SystemExit("无法读取工作区前端产品版本")
+    for name, value in versions.items():
+        if value != expected:
+            raise SystemExit(f"工作区组件版本不一致：{name} 为 {value!r}，前端为 {expected!r}，请在独立目录重新构建。")
+
+
+def _verify_workspace_versions(app: Path) -> None:
+    # A concurrent build can replace a DLL without changing its deps.json entry.
+    # Read version resources from staged files without loading any assemblies.
+    names = ("Yomori.dll", "Yomori.Core.dll", "Yomori.Client.dll", "Yomori.Contracts.dll",
+             "Yomori.Transport.dll", "Yomori.Shared.Windows.dll", "server/Yomori.Host.exe", "client/Yomori.Control.exe")
+    script = ("$ErrorActionPreference='Stop'; $versions=@{}; foreach($name in @('" + "','".join(names) +
+              "')) { $versions[$name]=(Get-Item -LiteralPath $name).VersionInfo.ProductVersion }; "
+              "$versions | ConvertTo-Json -Compress")
+    result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], cwd=app,
+                            stdout=subprocess.PIPE, check=True, timeout=30)
+    versions = json.loads(result.stdout)
+    if set(versions) != set(names):
+        raise SystemExit("工作区组件版本记录不完整")
+    _check_workspace_versions(versions)
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
 
@@ -859,6 +885,7 @@ def main(argv: list[str] | None = None) -> int:
         for assembly in ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll", "Yomori.Shared.Windows.dll"):
             if not (app_dir / assembly).is_file():
                 raise SystemExit(f"前端缺少配套客户端依赖：{assembly}")
+        _verify_workspace_versions(app_dir)
     # 两份输出合并完再铺 CRT，防止构建环境中的旧版 DLL 覆盖锁定版本。
     import vc_runtime
     crt_version = vc_runtime.stage(app_dir, args.vc_redist)
