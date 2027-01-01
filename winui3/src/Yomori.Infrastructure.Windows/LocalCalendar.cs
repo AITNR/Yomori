@@ -7,7 +7,7 @@ using Yomori.UseCases.Scheduling;
 
 namespace Yomori.Backend.Windows;
 
-public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent, WorkspaceConfiguration config) : ICalendar
+public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, WorkspaceAgents? agent, WorkspaceConfiguration config, Func<string, bool> pictureAvailable) : ICalendar
 {
     private readonly Workspace _workspace = workspace;
     private readonly WorkspaceAgents? _agents = agent;
@@ -221,8 +221,17 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) || task.EnableWatchdog ||
                 task.ProcessKeywords.Count != 0 || task.WindowKeywords.Count != 0 || task.WindowProcessKeyword != null ||
                 (task.WaitMode == WaitModes.FireAndContinue && task.HasEnabledSubtasks) ||
-                task.PreviewStallEnabled || task.TimeoutMinutes is < 0 or > 10080)
+                task.TimeoutMinutes is < 0 or > 10080)
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
+            int pictureSeconds = 0;
+            if (channel.Length != 0 && task.PreviewStallEnabled && task.WaitMode != WaitModes.FireAndContinue)
+            {
+                if (task.PreviewStallForceStop)
+                    throw new InvalidOperationException("工作区尚不支持画面强停，请使用原入口或明确改为只提醒。");
+                if (!pictureAvailable(channel))
+                    throw new InvalidOperationException("请连接同一通道的 FreeRDP AVC444 画面并开启后台画面静止提醒，再预检。");
+                pictureSeconds = task.PreviewStallSeconds is >= 60 and <= 3600 ? task.PreviewStallSeconds.Value : 60;
+            }
             if (task.UsesScriptExitCleanup)
                 throw new InvalidOperationException("此任务要求脚本退出后关闭游戏。请在原入口运行，或在「设置脚本等待方式」中确认保留游戏。");
             var path = _workspace.ApprovedPath(_workspace.ProgramKey(task.ScriptPath));
@@ -283,7 +292,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 throw new InvalidOperationException("已授权的启动命令不含指定关键词，请核对程序路径和参数。");
             steps.Add(new(path, task.TimeoutMinutes, 0, task.Name, children, log, arguments,
                 log == null ? null : new LogSource(task.ExternalLogEncoding, task.ExternalLogView, task.ExternalLogKeywords.ToArray(),
-                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor, keyword));
+                    task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor, keyword, pictureSeconds));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
         return new(batch, slot, "", steps, channel, generation, channel.Length == 0 ? null : Guid.NewGuid().ToString("N"),
@@ -298,6 +307,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if ((work.Admission ?? work.Before) is not { } guard || guard.Day != today || config.Version != guard.ConfigVersion) return false;
         config.CheckCurrent();
         config.CheckChannel(work.Channel);
+        if (work.Steps.Any(step => step.PictureSeconds > 0) && !pictureAvailable(work.Channel)) return false;
         return CalendarCoordinator.CanContinueClaim(Read(), guard.Revision, work.Claim, today, work.Slot, work.Channel, work.Batch)
             && (work.Channel.Length == 0 || work.Admission != null || _agents?.Require(work.Channel).Check(work.Channel) == work.Generation);
     }

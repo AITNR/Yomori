@@ -20,6 +20,16 @@ public sealed partial class WorkspaceAgent : IDisposable
     private readonly object _logGate = new();
     private WorkspaceLogs.Remote? _remote;
     private Work? _shotOwner;
+    public sealed record PictureTask(string Batch, string Command, int Index, string Name, int Seconds, Guid Token, string Generation, int Total);
+    private volatile PictureTask? _pictureTask;
+    public PictureTask? CurrentPictureTask(string? batch)
+    {
+        var task = _pictureTask;
+        if (task == null || task.Batch != batch || !_server.IsCurrentGeneration(task.Generation)) return null;
+        var (ack, status) = _server.ReadConditionalResult(task.Generation, task.Command);
+        return ack?.Ok == true && PictureTaskStatus.Matches(status, task.Command, task.Generation, task.Total,
+            task.Index, task.Name, _target.Account, Environment.MachineName) ? task : null;
+    }
     public string Channel => _target.Channel;
     public string DiagnosticId { get; } = Guid.NewGuid().ToString("N");
     internal int Port => _target.Port;
@@ -257,6 +267,7 @@ public sealed partial class WorkspaceAgent : IDisposable
         {
             try
             {
+                _pictureTask = null;
                 _server.EndRawLogArchive(id);
                 lock (_logGate)
                 {
@@ -297,6 +308,7 @@ public sealed partial class WorkspaceAgent : IDisposable
             if (!_server.IsCurrentGeneration(generation)) return Unknown("派发后代理连接已改变。");
             var (ack, status) = _server.ReadConditionalResult(generation, id);
             if (ack is { Ok: false }) return new("failed", null, "代理拒绝命令。");
+            PictureTask? nextPicture = null;
             if (status?.SourceGeneration == generation && status.Id == id && _server.IsCurrentGeneration(generation) &&
                 string.Equals(status.AgentUser, _target.Account, StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
@@ -310,10 +322,19 @@ public sealed partial class WorkspaceAgent : IDisposable
                     if (e.Kind == "task_started") log.Record(work, index, "started");
                     else log.Record(work, index, e.IsAbnormal ? "failed" : "completed", Math.Max(0, e.ElapsedSeconds) * 1000L, e.ExitCode);
                 }
+                var stepIndex = status.Progress - 1 + (work.Before == null ? 0 : 1);
+                if (!stop.IsCancellationRequested && ack?.Ok == true && status.Progress > 0 && stepIndex < work.Steps.Count &&
+                    work.Steps[stepIndex] is { PictureSeconds: > 0 } observed &&
+                    PictureTaskStatus.Matches(status, id, generation, command.Tasks.Count, status.Progress, observed.Name,
+                        _target.Account, Environment.MachineName) && recorded.Contains((status.Progress, "task_started")) &&
+                    !recorded.Contains((status.Progress, "task_done")))
+                    nextPicture = _pictureTask is { } current && current.Index == status.Progress ? current :
+                        new(work.Batch, id, status.Progress, observed.Name, observed.PictureSeconds, Guid.NewGuid(), generation, command.Tasks.Count);
                 if ((status.Phase, status.TerminalOutcome) == ("done", "completed")) return new("completed", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("stopped", "cancelled")) return new("stopped", null, null);
                 if ((status.Phase, status.TerminalOutcome) == ("error", "failed")) return new("failed", null, "代理报告执行失败。");
             }
+            _pictureTask = nextPicture;
             if (stop.IsCancellationRequested && (stopped == null || (sentScriptOnly && !scriptOnly())))
             {
                 sentScriptOnly = scriptOnly();

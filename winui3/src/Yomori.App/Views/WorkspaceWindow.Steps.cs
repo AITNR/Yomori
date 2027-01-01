@@ -24,7 +24,7 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("子任务参数", () => ArgumentsAsync(true))));
         panel.Children.Add(Row(ButtonFor("向目标通道追加等待", () => DurationAsync(true)),
             ButtonFor("修改已有等待", () => DurationAsync(true, true)), ButtonFor("设置所选任务超时", () => DurationAsync(false))));
-        panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync)));
+        panel.Children.Add(Row(ButtonFor("设置脚本等待方式", WaitModeAsync), ButtonFor("设置通道路径", TaskPathsAsync), ButtonFor("通道静止提醒", PictureTaskAsync)));
         panel.Children.Add(Text(13, "脚本子任务从父任务启动时计时。同一秒到期时按列表顺序执行，父任务结束后取消尚未完成的子任务。"));
         panel.Children.Add(Row(_children, ButtonFor("添加", () => ChildDialogAsync(false)), ButtonFor("编辑", () => ChildDialogAsync(true))));
         panel.Children.Add(Row(ButtonFor("添加回放", () => ReplayDialogAsync(null)), ButtonFor("核对回放授权", ReplayGrantAsync)));
@@ -97,6 +97,30 @@ internal sealed partial class WorkspaceWindow
             throw new InvalidOperationException("通道或后台已改变，请重新核对。");
         await SendAsync(request with { Method = "task-paths", Operation = Guid.NewGuid(), Enabled = true,
             Executable = program.SelectedIndex == 0 ? null : programs[program.SelectedIndex], Name = log.Text.Trim() });
+    }
+    private async Task PictureTaskAsync()
+    {
+        RequireClean();
+        var task = SelectedTask ?? throw new InvalidOperationException("请先选择任务。");
+        var revision = View.Revision;
+        var enabled = new ToggleSwitch { Header = "该任务在通道运行时提醒", IsOn = task.PictureEnabled };
+        var value = new TextBox { Header = "连续静止秒数（60 至 3600）", Text = (task.PictureSeconds ?? 60).ToString(), IsEnabled = enabled.IsOn };
+        enabled.Toggled += (_, _) => value.IsEnabled = enabled.IsOn;
+        var content = new StackPanel { Spacing = 8 };
+        content.Children.Add(enabled);
+        content.Children.Add(Text(13, "仅提醒一次，不停止脚本。通道启动前须先连接 FreeRDP AVC444 并打开后台画面静止提醒。本机队列和启动后立即继续的任务不计时。"));
+        content.Children.Add(value);
+        if (task.PictureForceStop)
+            content.Children.Add(Text(13, "此任务保存了自动强停选项。确认保存将移除强停设置，取消会保留原设置。"));
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = content,
+            PrimaryButtonText = task.PictureForceStop ? "移除强停并保存" : "保存", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        int seconds = 0;
+        if (enabled.IsOn && (!int.TryParse(value.Text, out seconds) || seconds is < 60 or > 3600))
+            throw new InvalidOperationException("请输入 60 至 3600 的整数秒数。");
+        if (!task.PictureForceStop && enabled.IsOn == task.PictureEnabled && (!enabled.IsOn || seconds == (task.PictureSeconds ?? 60))) return;
+        await SendAsync(new("task-picture", Guid.NewGuid(), revision, task.Id, task.PictureForceStop ? "replace-force-stop" : null,
+            Enabled: enabled.IsOn, Seconds: enabled.IsOn ? seconds : null));
     }
     private async Task WaitModeAsync()
     {

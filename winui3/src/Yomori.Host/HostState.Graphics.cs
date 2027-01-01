@@ -166,9 +166,19 @@ internal sealed partial class HostState
         catch (InvalidOperationException ex)
         { return Failure(id, "stale", "graphics", ex.Message, "请核对显示窗口和通道后重新接入。"); }
     }
+    private bool PictureAvailable(string channel) => _surfaces.Values.Any(s => s.Target.Channel == channel &&
+        s.Target.Mode == "embedded" && s.Target.Version == _config.Version && s.Observing &&
+        s.View is { State: "connected" or "presenting", Error: null });
+    private readonly HashSet<(string Channel, int Index)> _pictureNotices = [];
+    private string? _pictureBatch;
     private void TickSurfaces()
     {
         CollectGpu();
+        if (_pictureBatch != _owner.ActiveBatch)
+        {
+            _pictureNotices.Clear();
+            _pictureBatch = _owner.ActiveBatch;
+        }
         bool? configurationCurrent = null;
         foreach (var (id, session) in _surfaces.ToArray())
         {
@@ -184,7 +194,21 @@ internal sealed partial class HostState
                     catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException)
                     { configurationCurrent = false; }
                 }
-                session.RenewObservation(allowed && configurationCurrent == true);
+                var task = _pictureBatch == null ? null : _agent?.All.FirstOrDefault(a => a.Channel == current.Channel)?.CurrentPictureTask(_pictureBatch);
+                session.RenewObservation(allowed && configurationCurrent == true, task);
+                if (task != null && session.TaskQuiet(task.Token) && _pictureNotices.Add((current.Channel, task.Index)))
+                {
+                    try
+                    {
+                        _inbox.PictureReminder(current.Channel, task);
+                        Changed("picture-reminder", task.Batch);
+                    }
+                    catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException)
+                    {
+                        Yomori.Services.FailureLog.Write("workspace.picture-notice", error, task.Batch, localOnly: true);
+                        Warn("未能保存画面静止提醒，请核对通道画面和通知记录。");
+                    }
+                }
             }
             if (!current.Mounted) _viewers.Remove(id);
             if (!current.Mounted || current.State != "connected" || _maintenance || _blocked) RetireGpu(session);

@@ -151,7 +151,7 @@ internal sealed partial class HostState : IDisposable
         if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
         _config = new(workspace, agent);
         _packages = new(workspace, _config);
-        _calendar = new(workspace, allowLocal, agent, _config);
+        _calendar = new(workspace, allowLocal, agent, _config, PictureAvailable);
         _activity = new(workspace, clock);
         _findings = new(workspace);
         _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity, ResumeAsync, AdmitAgentAsync), clock);
@@ -577,7 +577,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "undo": case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -612,7 +612,8 @@ internal sealed partial class HostState : IDisposable
                     t.Task.ExternalLogFollowTail), t.Task.TimeoutAction, t.Task.WaitMode,
                 t.Task.WaitMode == Yomori.Models.WaitModes.ProcessName ? Path.GetFileName(t.Task.WaitProcessName) : null,
                 t.Task.WaitMode is Yomori.Models.WaitModes.WindowTitle or Yomori.Models.WaitModes.CmdlineKeyword ? t.Task.WaitProcessName : null,
-                t.Task.CloseGameOnScriptExit)).ToArray(),
+                t.Task.CloseGameOnScriptExit, t.Task.PreviewStallEnabled, t.Task.PreviewStallForceStop,
+                t.Task.PreviewStallSeconds)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, RecoveryWarning ?? _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
@@ -713,7 +714,7 @@ internal sealed partial class HostState : IDisposable
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,

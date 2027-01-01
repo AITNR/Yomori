@@ -91,6 +91,16 @@ public sealed partial class LocalCalendar
             else parent.WaitProcessName = "";
             parent.WaitMode = name;
         }
+        else if (method == "task-picture")
+        {
+            if (enabled == null || enabled.Value && (seconds is not (>= 60 and <= 3600) || parent.WaitMode == WaitModes.FireAndContinue))
+                throw new InvalidOperationException("请设置 60 至 3600 秒的阈值，并选择等待脚本退出的方式。");
+            if (parent.PreviewStallForceStop && name != "replace-force-stop")
+                throw new InvalidOperationException("请先确认移除原有自动强停设置。");
+            parent.PreviewStallEnabled = enabled.Value;
+            parent.PreviewStallForceStop = false;
+            if (enabled.Value) parent.PreviewStallSeconds = seconds;
+        }
         else if (method == "timeout")
         {
             if (seconds is not (>= 0 and <= 604800) || seconds % 60 != 0)

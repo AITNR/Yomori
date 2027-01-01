@@ -58,6 +58,40 @@ if (visibleWindows is not [{ Exe: "Sample.exe", Width: 640, Height: 360, Foregro
     if (monitor.Advance(83001)) throw new InvalidDataException("explicit stop");
     Console.WriteLine("PASS background AVC444 sample demand, duration, black, viewer reset, stale result, expiry and stop");
 }
+{
+    var status = new StatusFrame { Id = "command", SourceGeneration = "session", Phase = "running", AgentUser = "fixture",
+        Machine = "local", CurrentTask = "same name", Progress = 2, Total = 3 };
+    bool Match() => PictureTaskStatus.Matches(status, "command", "session", 3, 2, "same name", "FIXTURE", "LOCAL");
+    if (!Match()) throw new InvalidDataException("missing picture task");
+    foreach (var mutate in new Action<StatusFrame>[] { s => s.SourceGeneration = "old", s => s.Id = "other",
+        s => s.Total = 4, s => s.Progress = 1, s => s.CurrentTask = "other", s => s.AgentUser = "other",
+        s => s.Machine = "other", s => s.Phase = "paused", s => s.TerminalOutcome = "failed",
+        s => s.Events.Add(new() { Index = 2, Kind = "task_done" }) })
+    {
+        var candidate = new StatusFrame { Id = status.Id, SourceGeneration = status.SourceGeneration, Phase = status.Phase,
+            AgentUser = status.AgentUser, Machine = status.Machine, CurrentTask = status.CurrentTask, Progress = 2, Total = 3 };
+        mutate(candidate);
+        if (PictureTaskStatus.Matches(candidate, "command", "session", 3, 2, "same name", "fixture", "local"))
+            throw new InvalidDataException("stale picture task");
+    }
+    var watch = new BackgroundPictureMonitor();
+    var channel = Guid.NewGuid();
+    var firstTask = Guid.NewGuid();
+    var secondTask = Guid.NewGuid();
+    var pixels = Enumerable.Repeat((byte)65, 4096).ToArray();
+    for (int n = 0; n <= 31; n++)
+    {
+        long now = 100000 + n * 5000;
+        var task = n < 2 ? Guid.Empty : n < 15 ? firstTask : secondTask;
+        watch.Apply(channel, now, now, task, n < 15 ? 60 : 80);
+        watch.Advance(now);
+        watch.Accept(watch.Ticket, now + 1, now + 2, 800, 600, pixels);
+        if (watch.Quiet != (n >= 12) || watch.TaskQuiet != (n is 14 or 31)) throw new InvalidDataException($"task isolation {n}");
+    }
+    watch.Apply(channel, 256000, 256000);
+    if (watch.TaskQuiet || !watch.Quiet || watch.TaskToken != Guid.Empty) throw new InvalidDataException("completed task still observed");
+    Console.WriteLine("PASS independent connection and task timers, adjacent tasks and completion");
+}
 var picture = new WorkspacePictureProgress();
 for (int n = 0; n <= 12; n++)
 {

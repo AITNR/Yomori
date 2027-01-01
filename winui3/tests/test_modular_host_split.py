@@ -444,6 +444,20 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('return new("failed"', refusal)
         self.assertIn('return Unknown(', exception.split("var sent =", 1)[0])
 
+    def test_picture_reminders_require_admission_and_matching_active_task(self):
+        src = WINUI / "src"
+        calendar = (src / "Yomori.Infrastructure.Windows/LocalCalendar.cs").read_text("utf8")
+        self.assertIn("!pictureAvailable(channel)", calendar)
+        self.assertIn("!pictureAvailable(work.Channel)", calendar.split("public bool CanResume", 1)[1])
+        host = (src / "Yomori.Host/HostState.Graphics.cs").read_text("utf8")
+        self.assertIn("session.TaskQuiet(task.Token) && _pictureNotices.Add((current.Channel, task.Index))", host)
+        self.assertIn("_pictureBatch != _owner.ActiveBatch", host)
+        self.assertNotIn("RequestTaskStallAsync", host)
+        adapter = (src / "Yomori.Infrastructure.Windows/WorkspaceAgent.cs").read_text("utf8")
+        self.assertIn('recorded.Contains((status.Progress, "task_started"))', adapter)
+        self.assertIn('!recorded.Contains((status.Progress, "task_done"))', adapter)
+        self.assertIn('status.Progress - 1 + (work.Before == null ? 0 : 1)', adapter)
+
     def test_background_picture_observation_never_grants_input_or_uses_the_direct_base(self):
         src = WINUI / "src"
         read = lambda path: (src / path).read_text("utf8")

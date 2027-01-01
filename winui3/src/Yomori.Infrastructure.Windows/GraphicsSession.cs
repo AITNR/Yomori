@@ -10,9 +10,9 @@ public sealed record GraphicsTarget(Guid Workspace, string Channel, string Mode,
     int Port, string User, int Width, int Height, string Version, bool InputLocked);
 internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
 internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0,
-    Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null);
+    Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null, Guid TaskToken = default, int Seconds = 0);
 internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default,
-    Guid Receipt = default, string? Delivery = null, Guid Observation = default, long Sampled = 0, bool Quiet = false);
+    Guid Receipt = default, string? Delivery = null, Guid Observation = default, long Sampled = 0, bool Quiet = false, Guid QuietTask = default);
 
 // One process and one private pipe per connection. The ordered host is the only lease writer.
 // Neither a UI lease expiry nor a request timeout may initiate a second connection.
@@ -202,12 +202,14 @@ public sealed class GraphicsSession : IDisposable
             _observation = Guid.Empty;
         }
     }
-    public void RenewObservation(bool allowed)
+    public bool TaskQuiet(Guid token) => token != Guid.Empty && _status.QuietTask == token && WithObservation(View).PictureFresh;
+    public void RenewObservation(bool allowed, WorkspaceAgent.PictureTask? task)
     {
         if (!Observing) return;
         var now = Environment.TickCount64;
         if (!allowed || _closing || now - _renewedObservation >= BackgroundPictureMonitor.LeaseMs ||
-            !_send.Writer.TryWrite(new("observe", _observation, now))) Observe(false);
+            !_send.Writer.TryWrite(new("observe", _observation, now, TaskToken: task?.Token ?? Guid.Empty,
+                Seconds: task?.Seconds ?? 0))) Observe(false);
         else _renewedObservation = now;
     }
     public SurfaceView WithObservation(SurfaceView view)

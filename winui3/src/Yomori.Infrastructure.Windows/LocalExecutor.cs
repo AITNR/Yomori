@@ -342,6 +342,9 @@ public sealed class Inbox : INoticeSink
         try { Deliver?.Invoke(batch, title); }
         catch (Exception error) { FailureLog.Write("workspace.notice-delivery", error, batch, localOnly: true); }
     }
+    public void PictureReminder(string channel, WorkspaceAgent.PictureTask task) =>
+        Publish(task.Batch, $"picture/{channel}/{task.Index}", "通道画面长时间未变",
+            $"{channel} · {task.Name} 的画面已连续 {task.Seconds} 秒基本未变。请核对任务，未自动停止。");
     public void TaskCompleted(string batch, ActivityRow row)
     {
         var name = row.Channel.Length == 0 ? "本机" : row.Channel;

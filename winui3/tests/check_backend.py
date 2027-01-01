@@ -577,7 +577,8 @@ def legacy_cleanup_checks(task, slot):
     calendar = root / "daily_orchestration.v2.json"
     doc = json.loads(calendar.read_text(encoding="utf-8-sig"))
     item = next(t for t in doc["Library"] if t["Id"] == task)
-    item["Task"]["close_game_on_script_exit"] = True
+    item["Task"].update(close_game_on_script_exit=True, preview_stall_enabled=True,
+                        preview_stall_force_stop=True, preview_stall_seconds=120)
     calendar.write_text(json.dumps(doc), encoding="utf8")
     boot()
     def check(expected, blocked):
@@ -599,6 +600,18 @@ def legacy_cleanup_checks(task, slot):
     check(True, True)
     local_edit("wait-keep-game", Target=task, Name="direct_process", Enabled=True)
     check(False, False)
+    def saved_picture():
+        return next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == task)
+    assert saved_picture()["PictureForceStop"] and saved_picture()["PictureSeconds"] == 120
+    local_edit("task-picture", Target=task, Enabled=False, error="rejected")
+    change = uuid.uuid4().hex
+    local_edit("task-picture", Target=task, Enabled=True, Name="replace-force-stop", Seconds=60, op=change)
+    assert not saved_picture()["PictureForceStop"] and saved_picture()["PictureSeconds"] == 60
+    local_edit("undo", Target=change)
+    assert saved_picture()["PictureForceStop"] and saved_picture()["PictureSeconds"] == 120
+    local_edit("task-picture", Target=task, Enabled=False, Name="replace-force-stop")
+    assert not saved_picture()["PictureEnabled"] and not saved_picture()["PictureForceStop"]
+    print("PASS imported force-stop preserved until explicit replacement, undo restores threshold", flush=True)
     assert not count()
     print("PASS dormant cleanup preserved, explicit conversion and undo, no game process touched", flush=True)
 
@@ -799,6 +812,20 @@ def local_dispatch_checks(task):
             assert json.loads(reader.readline())["type"] == "hello_ok"
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool)
             if cycle == 1:
+                for seconds in (59, 3601):
+                    local_edit("task-picture", Target=task, Enabled=True, Seconds=seconds, error="rejected")
+                change = uuid.uuid4().hex
+                local_edit("task-picture", Target=task, Enabled=True, Seconds=90, op=change)
+                saved = call("snapshot")["Snapshot"]
+                row = next(t for t in saved["Tasks"] if t["Id"] == task)
+                assert row["PictureEnabled"] and not row["PictureForceStop"] and row["PictureSeconds"] == 90
+                check, = call("preflight", Target=remote, Revision=saved["Revision"], Scope=saved["TodayKey"],
+                              Version=saved["Profile"]["Version"])["Checks"]
+                assert "后台画面静止提醒" in check["Problem"]
+                local_edit("start", Target=remote, error="rejected")
+                local_edit("undo", Target=change)
+                assert not next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == task)["PictureEnabled"]
+                print("PASS task picture bounds, snapshot, missing observer rejection and undo", flush=True)
                 disconnect_during_dispatch(remote, reader, send)
             if cycle == 2:
                 local_edit("wait-mode", Target=task, Name="direct_process", Enabled=True)
