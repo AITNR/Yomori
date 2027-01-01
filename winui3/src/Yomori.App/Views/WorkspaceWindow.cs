@@ -423,8 +423,13 @@ internal sealed partial class WorkspaceWindow : Window
         var record = await _client.SendAsync(new("operation", op), epoch, _closed.Token);
         if (record.Error?.Code != "uncertain") throw new InvalidOperationException("记录已改变，请刷新。");
         if (record.Error.Stage == "process-observation") throw new InvalidOperationException(record.Error.Message);
+        var remote = record.Run?.Channels?.Where(c => c.State == "uncertain" && c.Channel.Length != 0).ToArray() ?? [];
+        var evidence = remote.Length == 0 ? "" : "请到以下通道核对原脚本。代理重新在线不能确认上一条命令已经结束。\n" +
+            string.Join("\n", remote.Select(c => $"{ChannelName(c.Channel)} · 命令 {c.CommandId ?? "未记录"} · {c.Reason ?? "结果未知"}")) + "\n";
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "确认已核实工作区和原进程",
-            Content = $"操作 {op}\n批次 {record.Run?.Batch ?? "未记录"}\n请先确认原进程已退出并检查保存的数据。原结果仍记为未知，不会重新启动。核实后需手动结束维护。",
+            Content = new ScrollViewer { MaxHeight = 380, Content = new TextBlock { TextWrapping = TextWrapping.Wrap,
+                IsTextSelectionEnabled = true,
+                Text = $"操作 {op}\n批次 {record.Run?.Batch ?? "未记录"}\n{evidence}请先确认原进程已退出并检查保存的数据。原结果仍记为未知，不会重新启动。核实后需手动结束维护。" } },
             PrimaryButtonText = "已核实且原进程已退出", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var response = await _client.SendAsync(new("acknowledge-interruption", op, Target: record.Run?.Batch, Enabled: true), epoch, _closed.Token);

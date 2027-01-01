@@ -1844,7 +1844,35 @@ try:
             until(lambda: snap()["AgentOnline"], bool, 30)
             assert len(receipt.read_text().splitlines()) == 2
             print("PASS isolated workspace key, no product fallback, loopback only", flush=True)
+            # Only the isolated fixture agent is interrupted. Use the worker receipt to prove
+            # delivery, then reconnect a fresh agent without acknowledging the old command.
+            (sandbox / "finish.flag").unlink()
+            lost_op = uuid.uuid4().hex
+            dispatched = write("start", revision, Target=remote, op=lost_op)["Run"]
+            until(lambda: len(receipt.read_text().splitlines()), lambda n: n == 3, 25)
+            old_worker = int(receipt.read_text().splitlines()[-1])
+            agent.kill()
+            agent.wait(10)
+            lost = until(lambda: call("history")["History"][0],
+                         lambda row: row["Batch"] == dispatched["Batch"] and row["State"] == "uncertain", 25)
+            assert lost["CommandId"] == dispatched["CommandId"] and lost["Generation"]
+            assert lost["Channels"][0]["State"] == "uncertain" and lost["Channels"][0]["Reason"]
+            until(lambda: snap()["AgentOnline"], lambda online: not online, 20)
+            (sandbox / "finish.flag").touch()
+            def worker_gone():
+                return subprocess.run(["pwsh", "-NoProfile", "-Command",
+                    f"if (Get-Process -Id {old_worker} -ErrorAction SilentlyContinue) {{exit 1}};exit 0"], timeout=10).returncode == 0
+            until(worker_gone, bool, 15)
+            agent = subprocess.Popen(local, cwd=isolated, env=child_env)
+            until(lambda: snap()["AgentOnline"], bool, 30)
+            write("start", revision, Target=remote, error="busy")
+            original = call("operation", Operation=lost_op, error="uncertain")["Run"]
+            assert original["CommandId"] == lost["CommandId"] and original["Generation"] == lost["Generation"]
+            assert len(receipt.read_text().splitlines()) == 3
+            assert sum(row["Batch"] == lost["Batch"] for row in call("history")["History"]) == 1
+            print("PASS Rust agent loss after confirmed launch, fresh agent cannot settle or replay original command", flush=True)
         finally:
+            (sandbox / "finish.flag").touch()
             if agent.poll() is None:
                 agent.terminate()
             agent.wait(10)

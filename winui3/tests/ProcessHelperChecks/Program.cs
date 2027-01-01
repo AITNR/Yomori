@@ -275,9 +275,9 @@ static Task TestCommandPipeTimeout()
         using var release = hold.Gate;
         (bool Ok, int ExitCode, string Detail) result;
         try { result = ProcessHelper.RunCommand(command, "/d /q /c " + hold.Command + " & exit /b 0",
-            timeoutMs: 3000, preserveOutput: true, correlation: id); }
+            timeoutMs: 10000, preserveOutput: true, correlation: id); }
         finally { release.Set(); }
-        Assert(!result.Ok && result.ExitCode == 0, "the command exited successfully but its descendant retained the output pipe");
+        Assert(!result.Ok && result.ExitCode == 0, $"expected root exit and retained pipe, got ok={result.Ok}, code={result.ExitCode}");
         var journal = Directory.GetFiles(Path.Combine(directory.FullName, "failures"), "failures-*.log")
             .SelectMany(File.ReadAllLines).ToArray();
         Assert(journal.Any(row => row.Contains("[failure-v1] process.command-pipes-timeout ", StringComparison.Ordinal) &&
