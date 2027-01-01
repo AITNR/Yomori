@@ -319,7 +319,7 @@ class HostSplitChecks(unittest.TestCase):
         host = read("Yomori.Host/HostState.Input.cs")
         for guard in ("request.Epoch != Epoch", "!AllowInput", "_viewers.GetValueOrDefault(c.Instance) != peer",
                       "!session.Owns(c.Lease)", "_active.HasValue", "_config.CheckCurrent()", "ManualInput.Current(gesture, peer)",
-                      "frame.Binding == c.Binding", "_entries.ContainsKey(c.Operation)", "Block()"):
+                      "!InputSurfaceReady(session, c.Lease, c.Binding)", "frame.Binding == binding", "_entries.ContainsKey(c.Operation)", "Block()"):
             self.assertIn(guard, host)
         self.assertLess(host.index("Save(entry);"), host.index("session.DispatchGesture("))
         self.assertNotIn("gesture", host.split("entry = new Entry(", 1)[1].split(";", 1)[0].lower())
@@ -443,6 +443,19 @@ class HostSplitChecks(unittest.TestCase):
         refusal, exception = dispatch.split("if (!_server.SendCommand(", 1)[1].split("catch (Exception error)", 1)
         self.assertIn('return new("failed"', refusal)
         self.assertIn('return Unknown(', exception.split("var sent =", 1)[0])
+
+    def test_workspace_grants_expire_on_surface_loss_or_agent_replacement(self):
+        src = WINUI / "src"
+        gate = (src / "Yomori.Host/HostState.Input.cs").read_text("utf8")
+        sky = (src / "Yomori.Host/HostState.Sky.cs").read_text("utf8")
+        motion = (src / "Yomori.Infrastructure.Windows/WorkspaceAgent.cs").read_text("utf8").split("public string? MotionGeneration", 1)[1].split("public bool MoveRelative", 1)[0]
+        self.assertIn("SeparateSession", motion)
+        self.assertIn("!InputSurfaceReady(surface, grant.Lease, grant.Binding)", gate)
+        self.assertIn("MotionGeneration(surface.Target) != generation", gate)
+        self.assertIn("frame.Binding == binding", gate)
+        self.assertIn("gpu.Lease == lease && !gpu.Retiring", gate)
+        self.assertIn("InspectionGeneration(session.Target) != review.Generation", sky)
+        self.assertEqual(sky.count("!InputSurfaceReady(session, c.Lease, c.Binding)"), 2)
 
     def test_manual_grant_is_ephemeral_and_tasks_take_priority(self):
         src = WINUI / "src"

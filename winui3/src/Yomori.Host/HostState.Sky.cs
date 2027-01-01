@@ -19,8 +19,8 @@ internal sealed partial class HostState
         if (!SkyAvailable || Environment.TickCount64 - review.Started >= 30000 ||
             review.Viewer is { } c && (!ManualInput.Focused(c.ViewerWindow ?? 0, review.Peer) ||
                 _viewers.GetValueOrDefault(c.Instance) != review.Peer || !_surfaces.TryGetValue(c.Instance, out var session) ||
-                !session.Owns(c.Lease) || session.Target.Version != _config.Version ||
-                !_gpu.TryGetValue(session.Target.Channel, out var gpu) || gpu.Retiring || gpu.View?.Binding != c.Binding))
+                !InputSurfaceReady(session, c.Lease, c.Binding) || session.Target.Version != _config.Version ||
+                review.Generation == null || _agent?.All.FirstOrDefault(a => a.Channel == session.Target.Channel)?.InspectionGeneration(session.Target) != review.Generation))
             _skyReview = null;
     }
     internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, CancellationToken ct)
@@ -97,10 +97,8 @@ internal sealed partial class HostState
             if (wait.IsCancellationRequested || _blocked || _maintenance || ShuttingDown || _config.WizardPending ||
                 _inputOperation != null || _manualGrant != null || _active != null || _repairOperation != null ||
                 !_surfaces.TryGetValue(c.Instance, out var live) || !ReferenceEquals(live, session) ||
-                session.View.State != "connected" || session.Target.InputLocked || !session.Owns(c.Lease) ||
+                !InputSurfaceReady(session, c.Lease, c.Binding) ||
                 !ManualInput.Focused(c.ViewerWindow ?? 0, peer) || _viewers.GetValueOrDefault(c.Instance) != peer ||
-                !_gpu.TryGetValue(session.Target.Channel, out var gpu) || gpu.Retiring || gpu.Lease != c.Lease ||
-                gpu.View is not { Sequence: > 0, Phase: "stream" } frame || frame.Binding != c.Binding ||
                 !agent.SeparateSession || agent.InspectionGeneration(session.Target) != generation ||
                 _config.AgentReadiness(agent) != "ready") return false;
             try { _config.CheckCurrent(); return _config.Target(c.Channel, session.Target.Mode) == session.Target; }

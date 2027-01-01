@@ -160,7 +160,7 @@ public sealed partial class WorkspaceAgent : IDisposable
     {
         var generation = _server.CurrentGeneration;
         return generation != null && target.Channel == Channel && !target.InputLocked && RdpTargets.IsLocal(target.Host) &&
-            string.Equals(target.User, _target.Account, StringComparison.OrdinalIgnoreCase) && _server.SupportsRelativeMouse &&
+            string.Equals(target.User, _target.Account, StringComparison.OrdinalIgnoreCase) && SeparateSession && _server.SupportsRelativeMouse &&
             Readiness(generation) == "ready" ? generation : null;
     }
     public bool MoveRelative(GraphicsTarget target, string generation, int dx, int dy) =>

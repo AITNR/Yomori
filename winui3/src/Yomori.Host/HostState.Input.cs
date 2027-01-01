@@ -8,13 +8,29 @@ internal sealed partial class HostState
     internal bool AllowInput { get; set; }
     private Guid? _inputOperation;
     private ManualGrant? _manualGrant;
+    private bool InputSurfaceReady(GraphicsSession session, Guid lease, Guid binding)
+    {
+        var view = session.View;
+        if (view.Error != null || session.Target.InputLocked || !session.Owns(lease)) return false;
+        return view.Mode switch
+        {
+            "mstscax_capture" => view.LoggedIn && view.State == "connected" && view.Capture is > 0,
+            "embedded" => view.State == "presenting" && view.Capture is > 0,
+            "direct_gpu" => view.State == "connected" && _gpu.TryGetValue(view.Channel, out var gpu) &&
+                gpu.Lease == lease && !gpu.Retiring && gpu.View is { Phase: "stream", Sequence: > 0, Error: null } frame &&
+                binding != Guid.Empty && frame.Binding == binding,
+            _ => false
+        };
+    }
     private void ExpireManualGrant()
     {
         if (_manualGrant is not { } grant) return;
         if (!AllowInput || _active.HasValue || _maintenance || _blocked || ShuttingDown ||
             !grant.Current(Environment.TickCount64) || !ManualInput.Focused(grant.Window, grant.Peer) ||
-            !_surfaces.TryGetValue(grant.Instance, out var surface) || !surface.Owns(grant.Lease) ||
-            surface.Target.Version != _config.Version || _viewers.GetValueOrDefault(grant.Instance) != grant.Peer)
+            !_surfaces.TryGetValue(grant.Instance, out var surface) || !InputSurfaceReady(surface, grant.Lease, grant.Binding) ||
+            surface.Target.Version != _config.Version || _viewers.GetValueOrDefault(grant.Instance) != grant.Peer ||
+            grant.MotionGeneration is { } generation &&
+                _agent?.All.FirstOrDefault(a => a.Channel == surface.Target.Channel)?.MotionGeneration(surface.Target) != generation)
             _manualGrant = null;
     }
     private (Guid Lease, Guid Instance, Guid Binding, long Window, int Sequence)? _pointer;
@@ -35,17 +51,9 @@ internal sealed partial class HostState
             bool follow = gesture.Kind is "track" or "release";
             if (ShuttingDown || _blocked || _maintenance || _repairOperation.HasValue || (!follow && _inputOperation.HasValue) || _active.HasValue || _packages.Busy) return Busy(id);
             if (!follow && _entries.ContainsKey(c.Operation)) return Failure(id, "conflict", "input", "已处理过此输入。", "请查询原操作。");
-            var view = session.View;
-            bool ready = view.Mode switch
-            {
-                "mstscax_capture" => view.LoggedIn && view.State == "connected" && view.Capture is > 0,
-                "embedded" => view.State == "presenting" && view.Capture is > 0,
-                "direct_gpu" => view.State == "connected" && _gpu.TryGetValue(view.Channel, out var gpu) &&
-                    gpu.Lease == c.Lease && !gpu.Retiring && gpu.View is { Phase: "stream", Sequence: > 0 } frame && frame.Binding == c.Binding,
-                _ => false
-            };
-            if (!ready || view.Error != null) return Failure(id, "stale", "input", "没有可操作的画面。", "请确认当前连接和首帧。");
             ExpireManualGrant();
+            if (!InputSurfaceReady(session, c.Lease, c.Binding))
+                return Failure(id, "stale", "input", "没有可操作的画面。", "请确认当前连接和首帧后重新授权。");
             if (gesture.Kind is "claim" or "claim-relative")
             {
                 if (_manualGrant != null) return Failure(id, "busy", "input", "已有窗口持有手动输入授权。", "请先在原窗口关闭输入或等待授权到期。");
