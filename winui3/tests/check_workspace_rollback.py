@@ -98,6 +98,87 @@ def retire_portable(target, retired):
             time.sleep(min(.1 * (2 ** attempt), 1))
 
 
+def portable_manifest(root):
+    return {p.relative_to(root): digest(p) for p in root.rglob('*') if p.is_file()}
+
+
+def _interrupt_portable_copy(root, stop):
+    # Only receives the disposable directory made by portable_faults().
+    target = root / 'active'
+    retire_portable(target, root / 'ancestor')
+    if stop == 'retired':
+        os._exit(71)
+    target.mkdir()
+    shutil.copytree(root / 'candidate/server', target / 'server')
+    if stop == 'server':
+        os._exit(72)
+    shutil.copytree(root / 'candidate', target, dirs_exist_ok=True)
+    if stop == 'before_config':
+        os._exit(73)
+    shutil.copyfile(root / 'ancestor/config.json', target / 'config.json')
+    os._exit(74)
+
+
+def recover_portable_copy(root, expected):
+    target, backup = root / 'active', root / 'ancestor'
+    if expected and not backup.exists() and portable_manifest(target) == expected:
+        return False
+    if not expected or portable_manifest(backup) != expected:
+        raise ValueError('unverified rollback source')
+    if target.exists():
+        retire_portable(target, root / 'interrupted')
+    retire_portable(backup, target)
+    if portable_manifest(target) != expected:
+        raise ValueError('restored image changed')
+    return True
+
+
+def portable_faults(scratch, previous, candidate):
+    import multiprocessing
+    import tempfile
+    if not __debug__ or sys.platform != 'win32':
+        raise RuntimeError('requires normal Windows Python')
+    assert all((source / part).is_dir() for source in (previous, candidate) for part in ('client', 'server'))
+    assert portable_manifest(previous / 'server') != portable_manifest(candidate / 'server')
+    for code, phase in enumerate(('retired', 'server', 'before_config', 'after_config'), 71):
+        with tempfile.TemporaryDirectory(dir=scratch, prefix='portable-') as folder:
+            root = Path(folder)
+            target = root / 'active'
+            shutil.copytree(previous, target)
+            shutil.copytree(candidate, root / 'candidate')
+            (target / 'config.json').write_bytes(b'{"sentinel":"original"}')
+            original = portable_manifest(target)
+            incoming = portable_manifest(root / 'candidate')
+            assert Path('config.json') not in incoming
+            data = root / 'workspace'
+            data.mkdir()
+            journal = data / 'claims.json'
+            journal.write_bytes(b'{"state":"unresolved","launches":1}')
+            child = multiprocessing.get_context('spawn').Process(target=_interrupt_portable_copy, args=(root, phase))
+            child.start()
+            child.join(90)
+            if child.is_alive():
+                child.terminate()
+                child.join(10)
+                raise TimeoutError(phase)
+            assert child.exitcode == code, (phase, child.exitcode)
+            interrupted = portable_manifest(target)
+            if phase == 'retired':
+                assert not target.exists()
+            elif phase == 'server':
+                assert interrupted == {p: value for p, value in incoming.items() if p.parts[0] == 'server'}
+            else:
+                expected = dict(incoming)
+                if phase == 'after_config':
+                    expected[Path('config.json')] = original[Path('config.json')]
+                assert interrupted == expected
+            assert recover_portable_copy(root, original)
+            assert not recover_portable_copy(root, original)
+            assert portable_manifest(root / 'interrupted') == interrupted
+            assert journal.read_bytes() == b'{"state":"unresolved","launches":1}'
+            print('PASS portable interruption, exact restore and idempotent recheck', phase, flush=True)
+
+
 def replacement_state(target, previous, candidate):
     # Ignore a missing/locked file during Inno's rename. Only complete, distinct
     # images can witness either side of the interrupted upgrade.
@@ -345,6 +426,11 @@ def exercise(scratch, old, new, installed):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 4 and sys.argv[1] == 'local-portable':
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix='Yomori-portable-') as folder:
+            portable_faults(Path(folder), *(Path(p).resolve(strict=True) for p in sys.argv[2:]))
+        raise SystemExit(0)
     if (sys.platform != 'win32' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted' or
             not os.environ['GITHUB_REF_NAME'].startswith('codex/host-split-') or not __debug__):
         raise SystemExit('Requires a disposable GitHub-hosted Windows runner')
@@ -355,6 +441,7 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['verify'] and not os.getenv('GH_TOKEN'):
         previous, candidate = (unpack(scratch / name) for name in ('previous', 'candidate'))
         assert previous[2] != candidate[2]
+        portable_faults(scratch, previous[0], candidate[0])
         for installed in (False, True):
             exercise(scratch, previous, candidate, installed)
     else:

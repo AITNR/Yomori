@@ -236,6 +236,20 @@ class HostSplitChecks(unittest.TestCase):
         for forbidden in ("MarkCompleted(", "AppPaths.", "TrySetTelemetryUpload", "Process.Start("):
             self.assertNotIn(forbidden, wizard)
 
+    def test_portable_recovery_preserves_unknown_backup_and_interrupted_copy(self):
+        from check_workspace_rollback import recover_portable_copy, portable_manifest
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ('active', 'ancestor', 'interrupted'):
+                (root / name).mkdir()
+                (root / name / 'config.json').write_text(name)
+            before = portable_manifest(root)
+            with self.assertRaises(ValueError):
+                recover_portable_copy(root, portable_manifest(root / 'active'))
+            with self.assertRaises(FileExistsError):
+                recover_portable_copy(root, portable_manifest(root / 'ancestor'))
+            self.assertEqual(before, portable_manifest(root))
+
     def test_portable_retirement_retries_only_transient_windows_failures(self):
         from unittest.mock import Mock, patch
         from check_workspace_rollback import retire_portable
