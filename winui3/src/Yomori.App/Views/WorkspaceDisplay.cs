@@ -61,7 +61,7 @@ internal sealed partial class WorkspaceDisplay : Window
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };
-            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张缩略图或允许一次方向键需单独确认。");
+            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张缩略图、单次方向键或固定顺序的多步方向键均需单独确认。");
             bar.Children.Add(inspect);
             var navigationStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
             bar.Children.Add(navigationStatus);
@@ -119,6 +119,7 @@ internal sealed partial class WorkspaceDisplay : Window
                         }
                         inspect.Content = state switch
                         {
+                            _ when state.StartsWith("armed:", StringComparison.Ordinal) => $"已投递 {state[6..]}，点击交还",
                             "armed" => "撤销方向键授权",
                             "executing" => "停止并释放输入",
                             "releasing" => "等待释放回执",
@@ -182,10 +183,21 @@ internal sealed partial class WorkspaceDisplay : Window
                         }
                         if (navigation != null)
                         {
-                            string direction = navigation switch { "up" => "上", "down" => "下", "left" => "左", "right" => "右", _ => throw new InvalidOperationException() };
+                            var keys = navigation.Split(',');
+                            if (keys.Length is < 1 or > 5) throw new InvalidOperationException();
+                            string direction = string.Join(" → ", keys.Select(key => key switch
+                            {
+                                "up" => "上", "down" => "下", "left" => "左", "right" => "右", _ => throw new InvalidOperationException()
+                            }));
                             prompt.Title = $"允许按一次方向键「{direction}」？";
                             prompt.Content = $"{text}\n\n确认码 {code:N}\n核对完整确认码和当前程序。发起后 30 秒内允许调用方按一次方向键「{direction}」，可能改变当前选择。后台会核对画面，不向调用方发送图片。投递后立即释放，回执不明时请人工检查。";
                             prompt.PrimaryButtonText = $"允许一次「{direction}」";
+                            if (keys.Length > 1)
+                            {
+                                prompt.Title = $"允许按顺序执行 {keys.Length} 次方向键？";
+                                prompt.Content = $"{text}\n\n确认码 {code:N}\n方向顺序为 {direction}。发起后 30 秒内，调用方可逐步改变当前选择。每步重新核对窗口并释放输入，不向调用方共享画面。离开前台或交还后不能继续。";
+                                prompt.PrimaryButtonText = $"允许这 {keys.Length} 步";
+                            }
                         }
                         prompt.CloseButtonText = "拒绝";
                     }

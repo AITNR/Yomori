@@ -10,7 +10,7 @@ internal sealed partial class HostState
     // persist a decision, or turn a preview into an input or media grant.
     private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false,
-        Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null);
+        Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null, NavigationSequence? Sequence = null);
     // Compare the original bounded scope in memory only. Never persist or echo the direction,
     // and never retain a viewer, target, frame or program in a receipt.
     private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation);
@@ -23,7 +23,13 @@ internal sealed partial class HostState
             _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation));
         _skyReview = null;
     }
-    private static object SkyStatus(SkyReview active) => new
+    private static object SkyStatus(SkyReview active) => active.Sequence is { } plan ? new
+    {
+        phase = active.Paused ? "paused" : !active.Approved ? "pending_local_preview" : "ready",
+        review = active.Code.ToString("N"), scope = "foreground_sequence", delivered = plan.Delivered, total = plan.Count,
+        step = active.Approved && !active.Paused ? plan.Ticket.ToString("N") : null,
+        expires_in_ms = Math.Max(0, 30000 - (Environment.TickCount64 - active.Started))
+    } : new
     {
         phase = active.Paused ? "paused" : !active.Approved ? "pending_local_preview" : active.Navigation != null ? "ready" : "observing",
         review = active.Code.ToString("N"), scope = active.Navigation != null ? "foreground_navigation" : active.Preview ? "foreground_preview" : "foreground_metadata", delivered = 5 - active.Remaining,
@@ -31,7 +37,7 @@ internal sealed partial class HostState
     };
     private static object SkyStatus(SkyReceipt receipt) => new
     {
-        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
+        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Navigation?.Contains(',') == true ? "foreground_sequence" : receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
         delivered = receipt.Delivered, expires_in_ms = 0
     };
     private SkyReview? _skyReview;
@@ -60,6 +66,7 @@ internal sealed partial class HostState
         var code = Guid.Empty;
         var verb = action.GetString();
         var request = Guid.Empty;
+        var step = Guid.Empty;
         bool preview = false;
         string? navigation = null;
         var observe = verb is "observe" or "start";
@@ -77,7 +84,12 @@ internal sealed partial class HostState
         else if (verb == "start")
         {
             if (!args.TryGetProperty("scope", out var scope) || scope.ValueKind != JsonValueKind.String) throw new ArgumentException();
-            if (scope.ValueEquals("foreground_navigation"))
+            if (scope.ValueEquals("foreground_sequence"))
+            {
+                if (count != 4 || !args.TryGetProperty("keys", out var keys)) throw new ArgumentException();
+                navigation = NavigationSequence.Parse(keys);
+            }
+            else if (scope.ValueEquals("foreground_navigation"))
             {
                 if (count != 4 || !args.TryGetProperty("key", out var key) || key.ValueKind != JsonValueKind.String ||
                     !WorkspaceAgent.NavigationKey(navigation = key.GetString())) throw new ArgumentException();
@@ -85,6 +97,11 @@ internal sealed partial class HostState
             else if (count != 3 || (!scope.ValueEquals("foreground_metadata") && !scope.ValueEquals("foreground_preview"))) throw new ArgumentException();
             preview = scope.ValueEquals("foreground_preview");
             request = Identifier(args, "request");
+        }
+        else if (verb == "execute" && count == 3)
+        {
+            code = Identifier(args, "review");
+            step = Identifier(args, "step");
         }
         else if (count == 2 && verb is "execute" or "poll" or "cancel" or "pause" or "resume" or "stop" or "handoff" or "progress" or "result")
             code = Identifier(args, "review");
@@ -118,7 +135,8 @@ internal sealed partial class HostState
                     return existing.Caller == caller && existing.Request == request && existing.Preview == preview && existing.Navigation == navigation ? (SkyStatus(existing), false) : Denied();
                 if (_skyReceipts.Count >= 64) return Denied();
                 _config.CheckCurrent();
-                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request, Preview: preview, Navigation: navigation);
+                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request, Preview: preview, Navigation: navigation,
+                    Sequence: navigation?.Contains(',') == true ? new(navigation, 0, Guid.Empty) : null);
                 return (SkyStatus(_skyReview), false);
             }
             // A delayed poll or cancellation must never open or consume another review.
@@ -128,7 +146,9 @@ internal sealed partial class HostState
                 if (verb == "execute")
                 {
                     if (original is not { Navigation: not null, Approved: true, Paused: false } || !NavigationAllowed) return Denied();
-                    return await NavigateSkyAsync(original, ct);
+                    string? key = original.Sequence is { } sequence ? sequence.Resolve(step) : step == Guid.Empty ? original.Navigation : null;
+                    if (key == null) return Denied();
+                    return await NavigateSkyAsync(original, key, ct);
                 }
                 if (verb == "poll" && original.Navigation != null) return (SkyStatus(original), false);
                 if (verb is not ("poll" or "cancel"))
@@ -142,13 +162,19 @@ internal sealed partial class HostState
                     if (verb is "pause" or "resume")
                     {
                         // Replace the record to invalidate any inspection currently awaiting an agent reply.
-                        if (original.Paused != (verb == "pause")) _skyReview = original with { Paused = verb == "pause" };
+                        if (original.Paused != (verb == "pause")) _skyReview = original with
+                        {
+                            Paused = verb == "pause",
+                            Sequence = original.Sequence is not { } plan ? null :
+                                verb == "resume" && original.Approved ? plan.Resume() : plan with { Ticket = Guid.Empty }
+                        };
                     }
                     return (SkyStatus(_skyReview!), false);
                 }
                 if (verb == "cancel")
                 {
                     EndSkyReview("cancelled");
+                    if (original.Sequence != null) return (SkyStatus(_skyReceipts[^1]), false);
                     return (new { phase = "cancelled", review = code.ToString("N") }, false);
                 }
             }

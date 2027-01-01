@@ -303,7 +303,7 @@ internal sealed partial class HostState : IDisposable
                         bound.Binding != c.Binding || bound.ViewerWindow != c.ViewerWindow)
                         return new(id, Position, ObjectId: "ended");
                     return new(id, Position, ObjectId: _navigationStop != null ? _navigationStop.IsCancellationRequested ? "releasing" : "executing" :
-                        progress.Paused ? "paused" : progress.Navigation != null ? "armed" : progress.Preview ? "sharing" : "observing");
+                        progress.Paused ? "paused" : progress.Sequence is { } sequence ? $"armed:{sequence.Delivered}/{sequence.Count}" : progress.Navigation != null ? "armed" : progress.Preview ? "sharing" : "observing");
                 case "sky-review":
                     ExpireSkyReview();
                     // A stale local stop is harmless after automatic expiry or the last poll.
@@ -315,7 +315,7 @@ internal sealed partial class HostState : IDisposable
                         viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
                         viewer.Binding != c.Binding || viewer.ViewerWindow != c.ViewerWindow)
                         return Failure(id, "denied", "sky", "确认已过期或画面已变化。", "请重新检查目标。");
-                    if (c.Enabled == true) _skyReview = review with { Approved = true };
+                    if (c.Enabled == true) _skyReview = review with { Approved = true, Sequence = review.Sequence?.Resume() };
                     else EndSkyReview(review.Approved ? "handed_off" : "declined");
                     return new(id, Position);
                 case "inspect-agent": return await InspectInstallationAsync(id, c, peer, wait);

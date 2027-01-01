@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Yomori.Host;
 using Yomori.Services;
 
 internal static class UnifiedInputChecks
@@ -10,6 +11,30 @@ internal static class UnifiedInputChecks
         {
             Write(buffer.Span[..1]);
             return ValueTask.FromException(new IOException("partial fixture"));
+        }
+    }
+    private static void SequenceChecks()
+    {
+        var keys = new[] { "up", "down", "left", "left", "right" };
+        var order = NavigationSequence.Parse(JsonSerializer.SerializeToElement(keys));
+        var plan = new NavigationSequence(order, 0, Guid.Empty);
+        Require(plan.Resolve(Guid.Empty) == null && plan.Count == 5);
+        plan = plan.Resume();
+        for (var step = 0; step < keys.Length; step++)
+        {
+            var old = plan.Ticket;
+            plan = plan.Resume();
+            Require(plan.Resolve(old) == null && plan.Resolve(Guid.Empty) == null);
+            Require(plan.Delivered == step && plan.Resolve(plan.Ticket) == keys[step]);
+            Require(plan.Advance("unknown", true, true) == null && plan.Advance("rejected", true, true) == null);
+            Require(plan.Advance("delivered", false, true) == null && plan.Advance("delivered", true, false) == null);
+            var next = plan.Advance("delivered", true, true);
+            if (step == keys.Length - 1) Require(next == null);
+            else
+            {
+                Require(next != null && next.Resolve(plan.Ticket) == null && next.Ticket != Guid.Empty);
+                plan = next!;
+            }
         }
     }
     private static async Task NavigationAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
@@ -351,7 +376,7 @@ internal static class UnifiedInputChecks
         foreach (var path in new[] { "App.exe", Path.Combine(folder, "..", "App.exe"), Path.Combine(folder, "child", "App.exe"),
             Path.Combine(folder, "missing.exe"), Path.Combine(folder, "plan.json"), Path.Combine(folder + "2", "App.exe") })
             Require(SelectFile(path) == null);
-        foreach (var final in new[] { "ended", "delivered_released", "rejected", "unknown", "release_unknown" })
+        foreach (var final in new[] { "ended", "partial_released", "delivered_released", "rejected", "unknown", "release_unknown" })
         {
             var states = new Queue<string>(new[] { "executing", "releasing", final });
             Require(await Yomori.SkyStop.WaitAsync(() => Task.FromResult(states.Dequeue()), () => true, () => Task.CompletedTask) == final);
@@ -361,6 +386,7 @@ internal static class UnifiedInputChecks
         Task<string> Pending() { reads++; return Task.FromResult("releasing"); }
         Require(await Yomori.SkyStop.WaitAsync(Pending, () => true, () => Task.CompletedTask) == "timeout" && reads == 48);
         Require(await Yomori.SkyStop.WaitAsync(Pending, () => false, () => Task.CompletedTask) == "timeout" && reads == 48);
+        SequenceChecks();
         await NavigationAsync(server, agent, generation, epoch, ct);
         await DispatchOrderAsync(server, agent, generation, epoch, ct);
     }

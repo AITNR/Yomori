@@ -27,19 +27,22 @@ internal sealed partial class HostState
         try { _config.CheckCurrent(); return _config.Target(c.Channel, session.Target.Mode) == session.Target; }
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException) { return false; }
     }
-    private async Task<(object, bool)> NavigateSkyAsync(SkyReview review, CancellationToken wait)
+    private async Task<(object, bool)> NavigateSkyAsync(SkyReview review, string key, CancellationToken wait)
     {
         if (review is not { Viewer: { } viewer, Generation: { } generation, Reference: { } reference, View: { } target,
-                Navigation: { } key } || !NavigationCurrent(review) || _inputOperation != null || _inspecting.Contains(viewer.Instance) ||
-            _entries.ContainsKey(review.Code)) return (new { error = "unavailable" }, true);
+                Navigation: not null } || !NavigationCurrent(review) || _inputOperation != null || _inspecting.Contains(viewer.Instance) ||
+            (review.Sequence == null && _entries.ContainsKey(review.Code))) return (new { error = "unavailable" }, true);
         var endpoint = _agent!.All.Single(a => a.Channel == viewer.Channel);
         var stream = _gpu[viewer.Channel!];
         var adapter = stream.ActiveAdapter;
-        var entry = new Entry(new Command("sky-navigation", review.Code, Channel: viewer.Channel, Instance: viewer.Instance), "pending");
+        // The public review spans multiple steps. Journal one independent intent per
+        // step without persisting a capability, a direction, or a replayable sequence.
+        var operation = review.Sequence == null ? review.Code : Guid.NewGuid();
+        var entry = new Entry(new Command("sky-navigation", operation, Channel: viewer.Channel, Instance: viewer.Instance), "pending");
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(wait);
         cancel.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(0, 30000 - (Environment.TickCount64 - review.Started))));
         Save(entry);
-        _inputOperation = review.Code;
+        _inputOperation = operation;
         _navigationStop = cancel;
         bool Current() => !cancel.IsCancellationRequested && ManualInput.Focused(viewer.ViewerWindow ?? 0, review.Peer) &&
             stream.ActiveAdapter == adapter && stream.View.Binding == viewer.Binding && McpMode == "write";
@@ -52,13 +55,32 @@ internal sealed partial class HostState
         _inputOperation = null;
         bool uncertain = !outcome.Released || outcome.Delivery == "unknown";
         var phase = !outcome.Released ? "release_unknown" : outcome.Delivery == "delivered" ? "delivered_released" : outcome.Delivery;
-        if (outcome.Delivery == "delivered") _skyReview = review with { Remaining = 4 };
+        try { Save(entry with { State = uncertain ? "uncertain" : outcome.Delivery == "delivered" ? "queued" : "rejected" }); }
+        catch { EndSkyReview("unknown"); Block(); throw; }
+        NavigationSequence? next = null;
+        try
+        {
+            if (review.Sequence is { } plan && !uncertain && outcome.Delivery == "delivered")
+                next = plan.Advance(outcome.Delivery, outcome.Released, Current() && NavigationCurrent(review));
+        }
+        catch (Exception error)
+        {
+            // The completed step must never become executable again, even if a target check fails.
+            Yomori.Services.FailureLog.Write("workspace.navigation-recheck", code: error.HResult, localOnly: true);
+        }
+        if (outcome.Delivery == "delivered") _skyReview = review with { Remaining = review.Remaining - 1 };
+        if (next != null)
+        {
+            _skyReview = _skyReview! with { Sequence = next };
+            Changed("sky-navigation", operation.ToString("N"));
+            return (SkyStatus(_skyReview), false);
+        }
+        if (review.Sequence is { } sequence && outcome.Delivery == "delivered" && outcome.Released && sequence.Delivered + 1 < sequence.Count)
+            phase = "partial_released";
         _lastNavigation = new(review.Code, viewer.Instance, viewer.Lease, viewer.Binding, review.Peer, phase, Environment.TickCount64);
         EndSkyReview(phase);
-        try { Save(entry with { State = uncertain ? "uncertain" : outcome.Delivery == "delivered" ? "queued" : "rejected" }); }
-        catch { Block(); throw; }
         if (uncertain) Block();
-        Changed("sky-navigation", review.Code.ToString("N"));
-        return (SkyStatus(_skyReceipts[^1]), uncertain || outcome.Delivery != "delivered");
+        Changed("sky-navigation", operation.ToString("N"));
+        return (SkyStatus(_skyReceipts[^1]), phase != "delivered_released");
     }
 }

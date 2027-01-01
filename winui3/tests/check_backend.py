@@ -642,9 +642,11 @@ def sky_checks(imported):
                 command.append("--allow-input")
             boot(False, mcp=access)
             enabled = access == "write" and allow
+            sequence = dict(action="start", scope="foreground_sequence", request=uuid.uuid4().hex, keys=["up", "left", "left"])
             assert metadata(action="status")["control"] == enabled
             if not enabled:
                 assert ask_sky(caller, **navigation)["result"]["isError"]
+                assert ask_sky(caller, **sequence)["result"]["isError"]
             else:
                 for invalid in ("ctrl", "LEFT", "left+right", 1, None):
                     assert ask_sky(caller, **dict(navigation, key=invalid))["error"]["code"] == -32602
@@ -667,6 +669,27 @@ def sky_checks(imported):
                     assert ask_sky(caller, **dict(navigation, key=other))["result"]["isError"]
                 assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
                 assert ask_sky(uuid.uuid4().hex, action="result", review=code)["result"]["isError"]
+                for invalid in (None, "left,right", [], ["left"], ["left"] * 6, ["up", 1], ["left", "enter"]):
+                    assert ask_sky(caller, **dict(sequence, keys=invalid))["error"]["code"] == -32602
+                pending = metadata(**sequence)
+                code = pending["review"]
+                assert pending["step"] is None and pending["delivered"] == 0 and pending["total"] == 3
+                assert pending["scope"] == "foreground_sequence" and pending["phase"] == "pending_local_preview"
+                changed = dict(sequence, keys=["left", "up", "left"])
+                assert ask_sky(caller, **changed)["result"]["isError"]
+                assert ask_sky(caller, **dict(sequence, key="up"))["error"]["code"] == -32602
+                call("sky-review", Target=code, Enabled=True, Name="confirm-key-up,left,left", error="denied")
+                for action in ("pause", "resume", "progress"):
+                    assert sky_reply(action, code)["step"] is None
+                    assert ask_sky(caller, action="execute", review=code, step=uuid.uuid4().hex)["result"]["isError"]
+                assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
+                assert ask_sky(caller, action="execute", review=code, step="")["error"]["code"] == -32602
+                assert ask_sky(uuid.uuid4().hex, action="handoff", review=code)["result"]["isError"]
+                ended = sky_reply("handoff", code)
+                assert ended["phase"] == "handed_off" and ended["delivered"] == 0 and "step" not in ended
+                assert metadata(**sequence) == ended and ask_sky(caller, **changed)["result"]["isError"]
+                assert ask_sky(caller, action="execute", review=code, step=uuid.uuid4().hex)["result"]["isError"]
+                print("PASS sequence bounds, ordering, missing focus, pause, handoff and stale step rejection", flush=True)
                 second = metadata(**dict(navigation, request=uuid.uuid4().hex))["review"]
                 mode_epoch = call("snapshot")["Position"]["Epoch"]
                 assert call("revoke-mcp", epoch=mode_epoch, Target="write", Enabled=False)["ObjectId"] == "read"
