@@ -1942,7 +1942,8 @@ try:
             call("stop-script", **request, error="stale")
             print("PASS Rust agent script-only stop and stale replay after settlement", flush=True)
             caption = sandbox / "caption.flag"
-            for mode, keyword, expected in [("cmdline_keyword", "hostworker.EXE", "completed"),
+            for mode, keyword, expected in [("process_name", "HostWorker.exe", "completed"),
+                                             ("cmdline_keyword", "hostworker.EXE", "completed"),
                                              ("window_title", "窗口 sample", "completed"),
                                              ("window_title", "missing-caption-84", "failed")]:
                 change = uuid.uuid4().hex
@@ -1985,14 +1986,14 @@ try:
         agent = subprocess.Popen(local, cwd=isolated, env=child_env)
         try:
             until(lambda: snap()["AgentOnline"], bool, 30)
-            assert len(receipt.read_text().splitlines()) == 5
+            assert len(receipt.read_text().splitlines()) == 6
             print("PASS isolated workspace key, no product fallback, loopback only", flush=True)
             # Only the isolated fixture agent is interrupted. Use the worker receipt to prove
             # delivery, then reconnect a fresh agent without acknowledging the old command.
             (sandbox / "finish.flag").unlink()
             lost_op = uuid.uuid4().hex
             dispatched = write("start", revision, Target=remote, op=lost_op)["Run"]
-            until(lambda: len(receipt.read_text().splitlines()), lambda n: n == 6, 25)
+            until(lambda: len(receipt.read_text().splitlines()), lambda n: n == 7, 25)
             old_worker = int(receipt.read_text().splitlines()[-1])
             agent.kill()
             agent.wait(10)
@@ -2011,7 +2012,7 @@ try:
             write("start", revision, Target=remote, error="busy")
             original = call("operation", Operation=lost_op, error="uncertain")["Run"]
             assert original["CommandId"] == lost["CommandId"] and original["Generation"] == lost["Generation"]
-            assert len(receipt.read_text().splitlines()) == 6
+            assert len(receipt.read_text().splitlines()) == 7
             assert sum(row["Batch"] == lost["Batch"] for row in call("history")["History"]) == 1
             print("PASS Rust agent loss after confirmed launch, fresh agent cannot settle or replay original command", flush=True)
         finally:

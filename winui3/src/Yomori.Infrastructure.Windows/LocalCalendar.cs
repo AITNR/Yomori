@@ -220,9 +220,11 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             string? monitor = null;
             if (task.WaitMode == WaitModes.ProcessName)
             {
-                if (channel.Length != 0 || task.HasEnabledSubtasks || string.IsNullOrWhiteSpace(task.WaitProcessName) ||
+                if (task.HasEnabledSubtasks || string.IsNullOrWhiteSpace(task.WaitProcessName) ||
                     Path.GetFileName(task.WaitProcessName) != task.WaitProcessName)
-                    throw new InvalidOperationException("目标进程监控仅支持本机、无子任务且明确指定工作区程序的任务。");
+                    throw new InvalidOperationException("目标进程监控仅支持无子任务且明确指定工作区程序的任务。");
+                if (channel.Length != 0 && generation != null && _agents?.Require(channel).SupportsProcessMonitor(generation) != true)
+                    throw new InvalidOperationException("目标进程监控需要 Rust 代理 3.2.33 或更高版本，请更新后重新连接。");
                 monitor = _workspace.ApprovedPath(task.WaitProcessName);
             }
             string? keyword = null;

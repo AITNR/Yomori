@@ -112,7 +112,7 @@ internal sealed partial class WorkspaceWindow
         if (_scripts.ItemsSource is IEnumerable<string> scripts)
             programs.AddRange(scripts.Where(s => System.IO.Path.GetFileName(s) == s));
         if (task.MonitorProgram != null && !programs.Contains(task.MonitorProgram)) programs.Add(task.MonitorProgram);
-        var monitor = new ComboBox { Header = "本机目标进程", ItemsSource = programs, IsEnabled = !detach.IsOn,
+        var monitor = new ComboBox { Header = "工作区目标进程", ItemsSource = programs, IsEnabled = !detach.IsOn,
             SelectedIndex = task.MonitorProgram == null ? 0 : programs.IndexOf(task.MonitorProgram) };
         var filter = new ComboBox { Header = "等待目标", ItemsSource = new[] { "程序退出或目标进程", "本脚本窗口标题", "本脚本启动命令" },
             SelectedIndex = task.WaitMode switch { "window_title" => 1, "cmdline_keyword" => 2, _ => 0 } };
@@ -131,7 +131,7 @@ internal sealed partial class WorkspaceWindow
         content.Children.Add(monitor);
         content.Children.Add(keyword);
         content.Children.Add(Text(13, "关键词只检查本次启动的脚本。命令匹配程序路径或授权参数，标题匹配可见窗口。关键词会保存在工作区，请勿填写密码。"));
-        content.Children.Add(Text(13, "关键词支持本机和 Rust 3.2.32 以上的通道代理，目标进程选项仅限本机。请先停用子任务。目标须先出现再连续消失 15 秒，启动程序也须退出。"));
+        content.Children.Add(Text(13, "关键词支持本机和 Rust 3.2.32 以上的通道代理，目标进程支持本机和 Rust 3.2.33 以上的通道代理。请先停用子任务。目标须先出现再连续消失 15 秒，启动程序也须退出。"));
         content.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
             Text = "开启后只确认启动，不等待执行结果。脚本可能与后续任务同时运行，之后停止队列不会结束该脚本。请先停用子任务。关闭后等待脚本退出。" });
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = task.Name, Content = new ScrollViewer { Content = content, MaxHeight = 420 },

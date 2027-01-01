@@ -200,6 +200,25 @@ fn image_name_matches(image: &str, expected: &str) -> bool {
         .is_some_and(|name| name.to_lowercase() == expected.to_lowercase())
 }
 
+// Read-only, session-local evidence. Never add an observed process to cleanup.
+pub(crate) fn workspace_image(path: &Path) -> Option<bool> {
+    let name = path.file_name()?.to_str()?.to_lowercase();
+    let session = crate::wts::query_process_session_id(std::process::id()).ok()?;
+    let (entries, mut complete) = snapshot_processes_with(0, &mut |_| {});
+    let expected = path.to_str()?.to_lowercase();
+    for entry in entries.iter().filter(|e| e.name.to_lowercase() == name) {
+        if crate::wts::query_process_session_id(entry.pid).ok()? != session { continue; }
+        let Some(handle) = open_timed_process(entry.pid, session, 0, file_time_now(),
+            PROCESS_QUERY_LIMITED_INFORMATION, &mut |_| {}) else { complete = false; continue; };
+        match process_image(handle.as_raw_handle() as isize) {
+            Some(image) if image.to_lowercase() == expected => return Some(true),
+            Some(_) => (),
+            None => complete = false,
+        }
+    }
+    complete.then_some(false)
+}
+
 pub(crate) fn find_started_child(parent_pid: u32, image_path: &Path, launch_time: u64, session: u32,
     snapshot: &[SnapshotEntry], report: &mut impl FnMut(ProcessFailure)) -> Option<ProcessOwner> {
     let image_path = std::path::absolute(image_path).map_err(|error| {

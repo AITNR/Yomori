@@ -500,6 +500,10 @@ public sealed class TaskConfig : ObservableObject, ICloneable
     }
 
     // Sent only by the workspace agent adapter. Never used to select cleanup targets.
+    [JsonPropertyName("workspace_monitor_path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceMonitorPath { get; set; }
+
     [JsonPropertyName("workspace_monitor_keyword")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? WorkspaceMonitorKeyword { get; set; }

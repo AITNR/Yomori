@@ -18,6 +18,7 @@ import tempfile
 import threading
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -51,7 +52,7 @@ def run(exe, stall=False):
                              ("connection_failed", "连接失败"), ("instance_guard", "已有代理实例"))
                              if marker in text]
                     raise RuntimeError(f"isolated agent did not connect; exit={proc.poll()}; log_categories={flags}") from None
-                with conn:
+                with conn, ExitStack() as reconnects:
                     received = queue.Queue()
 
                     def reader(wire_conn, inbox):
@@ -121,13 +122,27 @@ def run(exe, stall=False):
                     assert ack("0f0000000002") is False
                     send(type="stop", id="0f0000000001", emergency=False)
                     terminal("0f0000000001", "cancelled", "stopped")
-                    time.sleep(.3)
+                    def require_idle(previous, phase):
+                        nonlocal conn, received
+                        # Terminal delivery precedes runner cleanup. Confirm the released
+                        # stop slot and history without resubmitting any command.
+                        conn.shutdown(socket.SHUT_RDWR)
+                        conn.close()
+                        conn = reconnects.enter_context(server.accept()[0])
+                        received = queue.Queue()
+                        threading.Thread(target=reader, args=(conn, received), daemon=True).start()
+                        state = handshake()
+                        assert not state.get("activeCommandId"), "still active on reconnect"
+                        assert (state["lastCommandId"], state["lastPhase"]) == (previous, phase)
+                        evidence["cases"].append({"case": "idle_after_terminal", "phase": phase})
+
+                    require_idle("0f0000000001", "stopped")
                     command("0f0000000003", 1)
                     assert ack("0f0000000003") is True
                     terminal("0f0000000003", "completed", "done")
                     assert not any(m["type"] == "status" and m["id"] == "0f0000000002" for m in history)
                     evidence["cases"].append({"case": "busy_rejection", "ack": False, "runner_frames": 0})
-                    time.sleep(.3)
+                    require_idle("0f0000000003", "done")
                     command("0f0000000004", 30)
                     assert ack("0f0000000004") is True
                     until(lambda m: m["type"] == "status" and m["id"] == "0f0000000004")

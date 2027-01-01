@@ -74,7 +74,7 @@ public sealed partial class LocalCalendar
             {
                 if (enabled != true || parent.HasEnabledSubtasks || string.IsNullOrWhiteSpace(executable) ||
                     Path.GetFileName(executable) != executable)
-                    throw new InvalidOperationException("请停用子任务，并确认要观察的本机程序。");
+                    throw new InvalidOperationException("请停用子任务，并确认要观察的工作区程序。");
                 parent.WaitProcessName = Path.GetFileName(_workspace.ProgramPath(executable));
             }
             else if (name is WaitModes.WindowTitle or WaitModes.CmdlineKeyword)

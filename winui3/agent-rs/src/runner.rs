@@ -1591,6 +1591,18 @@ impl Runner {
         }
 
         let scoped = task.workspace_monitor_keyword.as_deref();
+        let image = task.workspace_monitor_path.as_deref().map(std::path::Path::new);
+        if let Some(path) = image {
+            if !monitor_spec.is_direct() || scoped.is_some() || task.subtasks.iter().any(|s| s.enabled) ||
+                wait_mode::normalize(&task.wait_mode) != wait_mode::PROCESS_NAME || !path.is_absolute() ||
+                !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) || !path.is_file() ||
+                proc::workspace_image(path) != Some(false) {
+                let message = "目标程序已在运行或无法核实目标进程，未启动";
+                self.mark_task_error(message);
+                self.raise_task_completed(&name, index, total, 0, message, true);
+                return RunOutcome::Continue;
+            }
+        }
         let scoped_command = wait_mode::normalize(&task.wait_mode) == wait_mode::CMDLINE_KEYWORD;
         if let Some(keyword) = scoped {
             let needle = keyword.to_lowercase();
@@ -1793,6 +1805,7 @@ impl Runner {
 
         let mut last_emit_second = -1;
         let mut monitor_seen = false;
+        let mut image_unknown = None;
         let mut known_window_pid = None;
         let mut launcher_exited_at: Option<f64> = None;
         let mut monitor_absent_since: Option<f64> = None;
@@ -1916,7 +1929,19 @@ impl Runner {
                 }
                 monitor::MonitorKind::Direct => {
                     let mut ready = true;
-                    if let Some(keyword) = scoped {
+                    if let Some(path) = image {
+                        let sample = proc::workspace_image(path);
+                        if sample.is_some() { image_unknown = None; }
+                        monitor_seen |= sample == Some(true);
+                        if (sample.is_none() && now - *image_unknown.get_or_insert(now) >= 180.0) ||
+                            (exited && !monitor_seen && now >= 180.0) {
+                            let message = "无法核实目标进程状态或未观察到目标启动";
+                            self.mark_task_error(message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                        }
+                        ready = monitor_seen && monitor::confirmed_absence(&mut monitor_absent_since,
+                            sample == Some(true), sample.is_some(), now, MONITOR_ABSENT_GRACE_SECONDS);
+                    } else if let Some(keyword) = scoped {
                         let (present, complete) = if exited { (false, true) }
                             else if !matches!(status, ProcessStatus::Running) { (false, false) }
                             else if scoped_command { (true, true) }
@@ -1954,7 +1979,7 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
-                        if scoped.is_some() && code != 0 {
+                        if (image.is_some() || scoped.is_some()) && code != 0 {
                             let message = format!("工作区脚本异常退出，退出码：{code}");
                             self.mark_task_error(&message);
                             return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
