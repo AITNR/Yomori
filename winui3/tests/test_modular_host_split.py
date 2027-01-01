@@ -15,6 +15,17 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_direct_picture_alert_only_observes_fresh_presented_slots(self):
+        tile = (WINUI / "src/Yomori.App/Views/WorkspaceTile.cs").read_text("utf8")
+        probe = tile.split("internal void MonitorPicture", 1)[1].split("private readonly WorkspaceProgress", 1)[0]
+        for guard in ('!_observer', '"direct_gpu"', 'published < _publishedSequence', 'tap.IsFreshDirect(_publishedSequence)',
+                      'tap.CollectGpu(this)', 'tap.Take(this, now)', '!tap.HasDemand', '_visual.Interrupt()', '_visualTap?.Invalidate(this)'):
+            self.assertIn(guard, probe)
+        self.assertNotIn('SendAsync', probe)
+        present = tile.split('private void PresentDirect()', 1)[1].split('private void DropCapture()', 1)[0]
+        self.assertLess(present.index('TryPresentDirect('), present.index('NoteDirectPresent()'))
+        self.assertIn('MonitorPicture(false)', tile.split('private void DropCapture()', 1)[1])
+
     def test_interrupted_setup_rejects_local_runs_and_job_tokens(self):
         from unittest.mock import patch
         from check_workspace_rollback import interrupt_setup

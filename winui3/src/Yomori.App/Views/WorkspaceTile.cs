@@ -23,6 +23,71 @@ internal sealed class WorkspaceTile
     private RdpD3DRenderer? _renderer;
     private Guid _binding;
     private long _frames, _waiting;
+    private RdpPreviewStallTap? _visualTap;
+    private PreviewStallDetector _visual = new();
+    private bool _awaitingPicture;
+    private long _nextVisual;
+    private ulong _publishedSequence;
+    internal void MonitorPicture(bool enabled)
+    {
+        ResetPicture();
+        _visualTap = enabled && !_closed && !_failed && !_observer && _target.Mode == "direct_gpu"
+            ? new RdpPreviewStallTap(_target.Channel) : null;
+    }
+    private void ResetPicture()
+    {
+        _visualTap?.Invalidate(this);
+        if (_nextVisual != 0) _visual = new();
+        _awaitingPicture = false;
+        _nextVisual = 0;
+        _publishedSequence = 0;
+    }
+    private void ObservePicture(ulong published)
+    {
+        if (_visualTap is not { } tap) return;
+        if (!CanInput || _panel.ActualWidth <= 0 || _panel.ActualHeight <= 0 || published == 0)
+        {
+            ResetPicture();
+            return;
+        }
+        if (published < _publishedSequence) ResetPicture();
+        _publishedSequence = published;
+        var now = PreviewStallDetector.NowMs();
+        if (now >= _nextVisual)
+        {
+            if (_awaitingPicture) _visual.Interrupt();
+            _awaitingPicture = true;
+            tap.Bind(this, PreviewStallRoute.DirectGpu, 1);
+            tap.Request(this, now);
+            tap.IsFreshDirect(published);
+            _nextVisual = now + PreviewStallDetector.IntervalMs;
+        }
+        if (_visual.IsStalled) _status.Text += " · 画面至少 60 秒基本未变，请核对任务";
+        else if (!_visual.HasObservation) _status.Text += " · 等待有效画面样本";
+    }
+    private RdpPreviewStallTap? SamplePicture()
+    {
+        if (_visualTap is not { } tap || !_verified || _nextVisual == 0) return null;
+        if (!CanInput || _panel.ActualWidth <= 0 || _panel.ActualHeight <= 0)
+        {
+            ResetPicture();
+            return null;
+        }
+        tap.CollectGpu(this);
+        var now = PreviewStallDetector.NowMs();
+        if (tap.Take(this, now) is { } sample)
+        {
+            _awaitingPicture = false;
+            _visual.Observe(sample);
+        }
+        else if (_awaitingPicture && !tap.HasDemand)
+        {
+            _awaitingPicture = false;
+            tap.Cancel(this);
+            _visual.Interrupt();
+        }
+        return tap.IsFreshDirect(_publishedSequence) ? tap : null;
+    }
     private readonly WorkspaceProgress _published = new(20000), _presented = new(20000);
     private void ObserveFrames(ulong? published, long? presented)
     {
@@ -164,6 +229,7 @@ internal sealed class WorkspaceTile
         if (gpu.Phase != "stream" || gpu.Sequence == 0)
         {
             _present.Stop();
+            ResetPicture();
             _verified = false;
             _panel.Opacity = 0;
             _waiting = 0;
@@ -178,8 +244,10 @@ internal sealed class WorkspaceTile
         if (_closed || _failed || _renderer == null) return;
         try
         {
-            if (_renderer.TryPresentDirect(_verified ? null : DirectGpuBridge.IsUsableFirstFrame, out var error))
+            var sample = SamplePicture();
+            if (_renderer.TryPresentDirect(_verified ? null : DirectGpuBridge.IsUsableFirstFrame, out var error, sample))
             {
+                _visualTap?.NoteDirectPresent();
                 _frames++;
                 if (!_verified) { _verified = true; _panel.Opacity = 1; }
                 return;
@@ -200,6 +268,7 @@ internal sealed class WorkspaceTile
     private void DropCapture()
     {
         _present.Stop();
+        MonitorPicture(false);
         _capture?.Dispose();
         _capture = null;
         _panel.Visibility = Visibility.Collapsed;
@@ -250,7 +319,11 @@ internal sealed class WorkspaceTile
             {
                 UpdateDirect(response.Gpu);
                 _status.Text = view.Channel + " · " + _status.Text;
-                if (response.Gpu is { Phase: "stream" } stream) ObserveFrames(stream.Sequence, _frames);
+                if (response.Gpu is { Phase: "stream" } stream)
+                {
+                    ObserveFrames(stream.Sequence, _frames);
+                    ObservePicture(stream.Sequence);
+                }
                 else ObserveFrames(null, null);
                 return;
             }

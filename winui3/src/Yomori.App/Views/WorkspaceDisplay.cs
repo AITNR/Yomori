@@ -40,7 +40,9 @@ internal sealed partial class WorkspaceDisplay : Window
         if (multi) bar.Children.Add(new TextBlock { Text = "只读 · 点击小画面切换主画面", VerticalAlignment = VerticalAlignment.Center });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        root.Children.Add(bar);
+        root.Children.Add(new ScrollViewer { Content = bar, HorizontalScrollMode = ScrollMode.Enabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollMode = ScrollMode.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled });
         Grid.SetRow(_canvas, 1);
         root.Children.Add(_canvas);
         root.KeyDown += (_, e) =>
@@ -54,6 +56,10 @@ internal sealed partial class WorkspaceDisplay : Window
         Add(target);
         if (!multi && target.Mode == "direct_gpu")
         {
+            var visual = new ToggleSwitch { OffContent = "静止提醒关", OnContent = "静止提醒开", MinWidth = 0 };
+            ToolTipService.SetToolTip(visual, "仅此窗口每 5 秒抽查直传画面。画面持续 60 秒基本未变时提示，不保存画面、不停止任务。");
+            visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
+            bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };
             ToolTipService.SetToolTip(inspect, "只检查副会话前台程序和窗口尺寸，不共享画面或控制权。");
             bar.Children.Add(inspect);
