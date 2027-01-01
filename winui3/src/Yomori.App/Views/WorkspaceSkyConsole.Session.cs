@@ -28,6 +28,7 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
         _external = external;
         _local = !external && control.LocalConsole;
         _connected = control.Connected;
+        if (_external) Silence();
         control.Changed += Changed;
         if (_local) control.InstructionStatus += Receipt;
     }
@@ -145,8 +146,17 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
         if (!Check()) return false;
         _stopping = true;
         Dispose();
-        _stop();
+        // DiscardQueued may synchronously notify the owner and end the binding.
+        if (_isCurrent()) _stop();
         return true;
+    }
+
+    private void Silence()
+    {
+        // PreparingMic transitions and ToggleMic are serialized on the UI thread.
+        // Do not toggle an active device: it could already have muted after a capture error.
+        if (_control.PreparingMic) _control.ToggleMic(Environment.TickCount64);
+        if (_control.Voice.Enabled) _control.Voice.Mute();
     }
 
     public void Dispose()
@@ -155,10 +165,10 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
         _closed = true;
         _control.Changed -= Changed;
         if (_local) _control.InstructionStatus -= Receipt;
-        if (!_external && _control.PreparingMic) _control.ToggleMic(Environment.TickCount64);
-        if (_control.Voice.Enabled) _control.Voice.Mute();
+        Silence();
         if (_pending != null && _control.HasInstruction) _control.DiscardQueued();
         Draft = "";
+        Composing = false;
         _pending = null;
     }
 }

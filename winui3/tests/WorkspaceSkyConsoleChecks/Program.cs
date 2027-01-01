@@ -113,6 +113,26 @@ foreach (bool local in new[] { false, true })
     Check(!ui.CanEdit && !ui.Submit() && !ui.ApplyMic(MicAction.Open) && control.MicRequests == 0, "external delegation denied even if misconfigured");
     Check(ui.Stop(), "external session can still be stopped");
 }
+foreach (bool local in new[] { false, true })
+{
+    var control = Control(local);
+    long now = Environment.TickCount64;
+    control.ToggleMic(now);
+    using var ui = Bind(control, external: true);
+    control.PublishedVideo(true, now + 10);
+    control.PublishedVideo(true, now + 20);
+    Check(!control.PreparingMic && !control.Voice.Enabled && control.MicRequests == 1,
+        "external binding never inherits active or pending audio");
+}
+{
+    bool current = true;
+    int stopped = 0;
+    var control = Control();
+    control.InstructionStatus = (_, phase) => { if (phase == "discarded") current = false; };
+    using var ui = Bind(control, current: () => current, stop: () => stopped++);
+    ui.Edit("待撤销", false);
+    Check(ui.Submit() && ui.Stop() && stopped == 0 && !control.Sending, "discard callback cannot stop replacement");
+}
 {
     var control = Control(device: null);
     using var ui = Bind(control);
@@ -154,5 +174,12 @@ foreach (bool local in new[] { false, true })
     while (callbacks.TryDequeue(out var action)) action();
     Check(!previous.Submit() && !previous.Stop() && !previous.ApplyMic(MicAction.Open), "released events rejected");
     Check(current.Draft == "新连接" && !replacement.Sending && !replacement.Voice.Enabled, "delayed callbacks isolated");
+}
+{
+    var control = Control();
+    using var ui = Bind(control);
+    ui.Edit("组合中", true);
+    control.Pause();
+    Check(!ui.CanEdit && !ui.Composing && ui.Draft == "" && !ui.ApplyMic(MicAction.Open), "pause clears composition and rejects stale actions");
 }
 Console.WriteLine($"WorkspaceSkyConsoleChecks OK ({checkedCount})");

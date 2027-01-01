@@ -985,8 +985,16 @@ def test_plan_header_and_flyout() -> None:
                      where='empty ordinary bootstrap, then one typed write after real video and RTC readiness')
     flow = read_text(APP / 'Services' / 'SkyFlow.cs')
     require_in_order(live, 'async Task<string?> WriteTextAsync()', 'await requireAccount(token)', 'await writer.WaitAsync(token)',
-                     'check();', 'textStart.TryWrite(', 'target.Server.CommitObservation(', 'send.WriteAsync(packet, token)',
+                     'check();', 'textStart.TryWrite(', 'capture.CommitAsync(', 'send.WriteAsync(packet, token)',
                      where='only take text after account, writer and final UI checks')
+    ports = read_text(APP / 'Services' / 'SkyLivePorts.cs')
+    shared = read_text(APP / 'Services' / 'WorkspaceLiveSource.cs')
+    require_in_order(ports, 'class WindowLiveSource', 'override ValueTask CommitAsync(',
+                     'target.Server.CommitObservation(target.Generation, target.Epoch, start)',
+                     where='original video still checks generation and epoch before writing')
+    require_in_order(shared, 'override ValueTask CommitAsync(', 'lock (_gate)', '_lifetime.ThrowIfCancellationRequested()',
+                     'ObjectDisposedException.ThrowIf(_closed, this)', 'return start();',
+                     where='workspace video stops writing after lifetime cancellation or reader closure')
     require_in_order(flow, 'Waiting && !Ready(flow, now, utcMs)', '!control.DraftCurrent', 'control.TakeInstruction()',
                      'type = "input.text.append"', 'beginWrite(packet)', where='one video-gated text packet')
     require((flow + live).count('type = "input.text.append"') == 1 and 'textStart.Gap()' in live and
