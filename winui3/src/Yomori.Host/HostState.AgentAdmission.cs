@@ -32,6 +32,7 @@ internal sealed partial class HostState
                     if (state == "ready")
                     {
                         var generation = endpoint.Check(work.Channel);
+                        stop.ThrowIfCancellationRequested();
                         if (!_owner.BindAgent(work, generation)) throw new InvalidOperationException("本次代理等待已失效。");
                         var lanes = run.Channels.Select(row => row.Channel == work.Channel && row.CommandId == work.Command &&
                             row.Claim == work.Claim ? row with { Generation = generation } : row).ToArray();
@@ -61,7 +62,8 @@ internal sealed partial class HostState
                         }
                         if (owned != null)
                         {
-                            if (owned.Target != target || owned.Ended || owned.View.State is "failed" or "disconnected" or "closing")
+                            if (!_surfaces.TryGetValue(owned.Instance, out var live) || !ReferenceEquals(live, owned) ||
+                                owned.Target != target || owned.Ended || owned.View.State is "failed" or "disconnected" or "closing")
                                 throw new InvalidOperationException("自动连接已结束，请手动核对目标、凭据和证书。");
                             if (!requested && owned.View.State == "ready" && endpoint.ReadinessForDispatch == "offline")
                             {

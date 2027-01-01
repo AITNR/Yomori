@@ -117,14 +117,14 @@ internal sealed partial class HostState : IDisposable
         if (!_gate.Wait(0)) return false;
         try
         {
-            if (_inputOperation.HasValue || _packages.Busy || _owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
+            if (_repairOperation.HasValue || _inputOperation.HasValue || _packages.Busy || _owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
             _maintenance = ShuttingDown = true;
             return true;
         }
         finally { _gate.Release(); }
     }
     private Cursor Position => new(Epoch, _sequence);
-    private bool Unresolved(Entry entry) => (entry.State == "pending" && _inputOperation != entry.Intent.Operation) || entry.State == "uncertain" ||
+    private bool Unresolved(Entry entry) => (entry.State == "pending" && _inputOperation != entry.Intent.Operation && _repairOperation != entry.Intent.Operation) || entry.State == "uncertain" ||
         (entry.State == "transferring" && (!_packages.Busy || _packages.View?.Operation != entry.Intent.Operation)) ||
         (entry.State == "running" && _active != entry.Intent.Operation);
     private Guid? FirstUnresolved => _entries.Values.Where(Unresolved).Select(e => (Guid?)e.Intent.Operation).Order().FirstOrDefault();
@@ -224,7 +224,7 @@ internal sealed partial class HostState : IDisposable
         return new(id, Position, error, Run: run, ObjectId: entry.ObjectId, Revision: entry.Revision,
             Package: _packages.View?.Operation == entry.Intent.Operation ? _packages.View : entry.Package);
     }
-    private async Task<Reply> InspectInstallationAsync(Guid id, Command c, CancellationToken wait)
+    private async Task<Reply> InspectInstallationAsync(Guid id, Command c, int peer, CancellationToken wait)
     {
         if (_agent == null || c.Enabled != true || c.Operation != Guid.Empty || string.IsNullOrEmpty(c.Channel))
             return Failure(id, "denied", "agent", "请选择已启用的本机代理通道。", "请先检查后台启动权限。");
@@ -241,11 +241,24 @@ internal sealed partial class HostState : IDisposable
         // DispatchAsync owns the gate. Always restore that ownership before unwinding.
         (string Payload, string Logon) result;
         var ambiguous = _config.AmbiguousLogonTask(agent!);
+        var propose = peer > 0 && CanRepair(agent!, c);
+        WorkspaceAgent.RepairProposal? proposal = null;
         _gate.Release();
-        try { result = await Task.Run(() => agent!.InspectInstallation(ambiguous), wait); }
+        try
+        {
+            result = await Task.Run(() => agent!.InspectInstallation(ambiguous), wait);
+            if (propose) proposal = await Task.Run(() => agent!.ProposeRepair(), wait);
+        }
         finally { await _gate.WaitAsync(); }
         if (!Current()) return Stale();
-        return new(id, Position, Inspection: new(agent!.Channel, result.Payload, result.Logon, _config.AgentReadiness(agent)));
+        Guid? token = null;
+        if (proposal != null && CanRepair(agent!, c))
+        {
+            token = Guid.NewGuid();
+            _repairPrompt = new(token.Value, peer, c.Version!, c.Revision, agent!, proposal, Environment.TickCount64);
+        }
+        return new(id, Position, Inspection: new(agent!.Channel, result.Payload, result.Logon, _config.AgentReadiness(agent),
+            token, token.HasValue ? agent.FinishTarget : null));
     }
     private Reply Preflight(Guid id, Command c)
     {
@@ -272,10 +285,13 @@ internal sealed partial class HostState : IDisposable
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : 120) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
+            if (_repairOperation.HasValue && c.Method is not ("health" or "snapshot" or "operation" or "changes" or "repair-agent" or "history" or "revoke-mcp"))
+                return Busy(id);
             switch (c.Method)
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
-                case "inspect-agent": return await InspectInstallationAsync(id, c, wait);
+                case "inspect-agent": return await InspectInstallationAsync(id, c, peer, wait);
+                case "repair-agent": return await RepairAgentAsync(id, c, peer);
                 case "preflight":
                     return Preflight(id, c);
                 case "calendar-rule":
@@ -581,7 +597,7 @@ internal sealed partial class HostState : IDisposable
         }
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == intent ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
-        if (_inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
+        if (_repairOperation.HasValue || _inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
         if (_packages.Busy && c.Method is "profile" or "configure-channel" or "channel-target" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check" or "update-download") return Busy(id);
         if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" or "update-download" && (c.Version != _config.Version || c.Enabled != true))
             return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
@@ -798,7 +814,7 @@ internal sealed partial class HostState : IDisposable
                     _online[agent.Channel] = online;
                     Changed("agent", agent.Channel);
                 }
-            if (!_config.WizardPending && !_inputOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
+            if (!_config.WizardPending && !_inputOperation.HasValue && !_repairOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
                 {
                     var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);

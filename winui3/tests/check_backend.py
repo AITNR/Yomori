@@ -1347,6 +1347,8 @@ try:
             call("inspect-agent", **dict(probe, Version="stale"), error="stale")
             call("inspect-agent", **dict(probe, Enabled=False), error="denied")
             probe_result = call("inspect-agent", **probe)["Inspection"]
+            assert not probe_result.get("Confirmation") and not probe_result.get("RepairTarget")
+            call("repair-agent", Operation=uuid.uuid4().hex, Instance=str(uuid.uuid4()), Revision=revision, **probe, error="denied")
             assert probe_result["Channel"] == "test" and probe_result["Readiness"] == "ready"
             assert probe_result["Logon"] and probe_result["Payload"] and snap()["Revision"] == revision
             assert not (imported / "scripts" / "starts.txt").exists()
@@ -1625,6 +1627,26 @@ try:
             print("PASS Rust agent script-only stop and stale replay after settlement", flush=True)
         finally:
             (sandbox / "finish.flag").touch()
+            if agent.poll() is None:
+                agent.terminate()
+            agent.wait(10)
+        until(lambda: snap()["AgentOnline"], lambda online: not online, 20)
+        isolated = imported / "isolated-agent"
+        isolated.mkdir()
+        standalone = shutil.copy2(agent_program, isolated)
+        args = [standalone, "--agent", "--workspace-agent"]
+        local = [*args, f"--connect:127.0.0.1:{port}"]
+        assert subprocess.run(local, cwd=isolated, env=child_env, timeout=10).returncode == 3
+        (isolated / "agent.key").write_text(to64(key_bytes))
+        (key_dir / "agent.key").write_text(to64(os.urandom(32)))
+        for endpoint in ["127.0.0.1:80", f"192.0.2.1:{port}"]:
+            assert subprocess.run([*args, "--connect:" + endpoint], cwd=isolated, env=child_env, timeout=10).returncode == 2
+        agent = subprocess.Popen(local, cwd=isolated, env=child_env)
+        try:
+            until(lambda: snap()["AgentOnline"], bool, 30)
+            assert len(receipt.read_text().splitlines()) == 2
+            print("PASS isolated workspace key, no product fallback, loopback only", flush=True)
+        finally:
             if agent.poll() is None:
                 agent.terminate()
             agent.wait(10)

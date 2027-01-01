@@ -157,6 +157,20 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("_tasks.IsEnabled = false;", ui)
         self.assertIn("_tasks.IsEnabled = true; LoadTaskFields();", ui)
 
+    def test_workspace_repair_requires_idle_peer_and_durable_confirmation(self):
+        read = lambda path: (WINUI / "src" / path).read_text("utf8")
+        host = read("Yomori.Host/HostState.cs")
+        self.assertIn("!_inputOperation.HasValue && !_repairOperation.HasValue", host)
+        repair = read("Yomori.Host/HostState.AgentRepair.cs")
+        for guard in ["prompt.Peer != peer", "prompt.Token != c.Instance", "prompt.Created >= 60000",
+                      "_config.IsConfiguredChannel", "agent.SeparateSession", "!agent.Online", "_config.PinCurrent()"]:
+            self.assertIn(guard, repair)
+        self.assertLess(repair.index("Save(entry)"), repair.index(".RepairInstallation("))
+        deployment = read("Yomori.Infrastructure.Windows/WorkspaceAgent.Repair.cs")
+        self.assertLess(deployment.index("MatchesDeployment(xml, sid)"), deployment.index(".RegisterTask("))
+        self.assertIn("prior != proposal.Prior", deployment)
+        self.assertNotIn(".Run(", deployment)
+
     def test_incomplete_setup_blocks_dispatch_and_review_cannot_rewrite_the_marker(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")

@@ -13,6 +13,20 @@ public sealed partial class WorkspaceAgent
     internal string LogonTaskName => TaskName(_target.Account, Channel);
     public (string Payload, string Logon) InspectInstallation(bool ambiguous)
     {
+        var workspaceTask = ReadWorkspaceTask(WorkspaceTask);
+        if (workspaceTask.Status == TaskXmlQueryStatus.Found)
+        {
+            try
+            {
+                if (MatchesDeployment(workspaceTask.Xml, LocalSid()))
+                    return ("独立工作区代理、回放组件和密钥匹配", "独立登录任务、目标账户和触发器匹配");
+            }
+            catch (Exception error) when (error is IdentityNotMappedException or InvalidOperationException or IOException or UnauthorizedAccessException)
+            {
+                FailureLog.Write("workspace.agent-inspection-deployment", code: error.HResult, localOnly: true);
+            }
+            return ("未能确认工作区副本", "独立登录任务或副本不匹配，请核对目标账户、权限和文件");
+        }
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Yomori");
         var paths = new[] { "agent", "agent_b" }.Select(slot => Path.Combine(root, slot, "Yomori.Agent.exe"));
         var shipped = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "agent-rust", "Yomori.Agent.exe"));

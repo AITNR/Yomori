@@ -84,6 +84,106 @@ internal static class AgentTaskInspection
         return text.Contains('\\') ? text : $"{Environment.MachineName}\\{text}";
     }
 
+    internal static string LogonXml(string? user, string exe, string arguments, string workDir, string taskName, string? ownerTag)
+    {
+        var account = Escape(QualifiedUser(user));
+        var name = Escape(taskName);
+        var command = Escape(exe);
+        var args = Escape(arguments);
+        var directory = Escape(workDir);
+        var sanitizedOwner = SanitizeOwnerTag(ownerTag);
+        var description = sanitizedOwner.Length == 0
+            ? "Yomori 会话执行代理（登录自启，最高权限）"
+            : $"Yomori 会话执行代理（登录自启，最高权限） [owner:{sanitizedOwner}]";
+
+        // 每个非默认值都对应一个坑，改动前先看计划书 §3.2：
+        //   ExecutionTimeLimit=PT0S —— 默认 72 小时，到点任务计划会直接杀掉常驻代理；
+        //   DisallowStartIfOnBatteries / StopIfGoingOnBatteries=false —— 默认 true，
+        //     笔记本在电池上根本不启动（最典型的"别人机器上就是不行"）；
+        //   StopOnIdleEnd=false —— 默认 true，机器一忙就把代理停掉；
+        //   MultipleInstancesPolicy=IgnoreNew —— 防双代理抢同一路通道。
+        return $"""
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo>
+                <Description>{description}</Description>
+                <URI>\{name}</URI>
+              </RegistrationInfo>
+              <Triggers>
+                <LogonTrigger>
+                  <Enabled>true</Enabled>
+                  <UserId>{account}</UserId>
+                </LogonTrigger>
+              </Triggers>
+              <Principals>
+                <Principal id="Author">
+                  <UserId>{account}</UserId>
+                  <LogonType>InteractiveToken</LogonType>
+                  <RunLevel>HighestAvailable</RunLevel>
+                </Principal>
+              </Principals>
+              <Settings>
+                <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+                <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+                <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+                <AllowHardTerminate>true</AllowHardTerminate>
+                <StartWhenAvailable>true</StartWhenAvailable>
+                <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+                <IdleSettings>
+                  <StopOnIdleEnd>false</StopOnIdleEnd>
+                  <RestartOnIdle>false</RestartOnIdle>
+                </IdleSettings>
+                <AllowStartOnDemand>true</AllowStartOnDemand>
+                <Enabled>true</Enabled>
+                <Hidden>false</Hidden>
+                <RunOnlyIfIdle>false</RunOnlyIfIdle>
+                <WakeToRun>false</WakeToRun>
+                <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+                <Priority>7</Priority>
+              </Settings>
+              <Actions Context="Author">
+                <Exec>
+                  <Command>{command}</Command>
+                  <Arguments>{args}</Arguments>
+                  <WorkingDirectory>{directory}</WorkingDirectory>
+                </Exec>
+              </Actions>
+            </Task>
+            """;
+    }
+
+    private static string SanitizeOwnerTag(string? ownerTag)
+    {
+        if (string.IsNullOrWhiteSpace(ownerTag))
+        {
+            return string.Empty;
+        }
+
+        var builder = new StringBuilder(ownerTag.Length);
+        foreach (var ch in ownerTag.Trim())
+        {
+            if (ch is (>= 'a' and <= 'f') or (>= 'A' and <= 'F') or (>= '0' and <= '9'))
+            {
+                builder.Append(char.ToLowerInvariant(ch));
+                if (builder.Length >= 32)
+                {
+                    break;
+                }
+            }
+        }
+
+        return builder.Length >= 8 ? builder.ToString() : string.Empty;
+    }
+
+    private static string Escape(string? value) =>
+        (value ?? string.Empty)
+            .Replace("&", "&amp;")
+            .Replace("<", "&lt;")
+            .Replace(">", "&gt;")
+            .Replace("\"", "&quot;")
+            .Replace("'", "&apos;");
+
+
     internal enum TaskXmlQueryStatus
     {
         Found,
@@ -123,9 +223,14 @@ internal static class AgentTaskInspection
         return new(TaskXmlQueryStatus.Error, Error: "登录自启任务返回的 XML 无效");
     }
 
-    internal static TaskXmlQueryResult ReadLocalTaskXml(string taskName)
+    internal const string WorkspacePrefix = "YomoriWorkspaceAgent_";
+    internal static TaskXmlQueryResult ReadLocalTaskXml(string taskName) => ReadTask(taskName, IsLocalRootAgentTask(taskName));
+    internal static TaskXmlQueryResult ReadWorkspaceTask(string taskName) => ReadTask(taskName,
+        taskName.StartsWith(WorkspacePrefix, StringComparison.Ordinal) && taskName.Length == WorkspacePrefix.Length + 32 &&
+        taskName[WorkspacePrefix.Length..].All(char.IsAsciiHexDigit));
+    private static TaskXmlQueryResult ReadTask(string taskName, bool allowed)
     {
-        if (!OperatingSystem.IsWindows() || !IsLocalRootAgentTask(taskName))
+        if (!OperatingSystem.IsWindows() || !allowed)
             return new(TaskXmlQueryStatus.Error, Error: "仅支持读取 Windows 本机根目录的代理自启任务");
         // A watchdog cannot cancel a hung scheduler RPC. Keep one in-flight worker so
         // rapid repeated preflights cannot accumulate abandoned calls.

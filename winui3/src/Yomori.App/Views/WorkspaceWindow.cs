@@ -605,14 +605,25 @@ internal sealed partial class WorkspaceWindow : Window
         var basis = View;
         if (channel.Length == 0 || basis.Agents?.Any(a => a.Channel == channel) != true)
             throw new InvalidOperationException("请选择已启用独立监听的本机代理通道。");
-        var result = await ReadAsync(new("inspect-agent", Channel: channel, Version: basis.Profile?.Version, Enabled: true), basis.Position.Epoch);
+        var result = await ReadAsync(new("inspect-agent", Revision: basis.Revision, Channel: channel, Version: basis.Profile?.Version, Enabled: true), basis.Position.Epoch);
         if (result.Inspection is not { } check || check.Channel != channel || View.Position.Epoch != basis.Position.Epoch ||
             TargetChannel != channel || View.Profile?.Version != basis.Profile?.Version)
             throw new InvalidOperationException("所选通道或配置已改变，请重新检查。");
         var status = check.Readiness == "ready" ? "当前代理可以接收任务" : "当前代理暂不可派发，请在通道页检查状态";
-        await new ContentDialog { XamlRoot = Content.XamlRoot, Title = ChannelName(channel) + " · 代理检查",
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = ChannelName(channel) + " · 代理检查",
             Content = $"{check.Payload}\n{check.Logon}\n{status}\n\n仅检查本机部署和此通道的登录任务，不会更改配置或启动代理。",
-            CloseButtonText = "关闭" }.ShowAsync();
+            CloseButtonText = "关闭" };
+        if (check.Confirmation.HasValue) dialog.PrimaryButtonText = "查看修复方案";
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || check.Confirmation is not Guid token) return;
+        var confirm = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "修复本机工作区代理？",
+            Content = $"{ChannelName(channel)} · {check.RepairTarget}\n\n将为这个账户在 Program Files 下创建独立代理副本和密钥，创建或更新工作区登录任务。下次登录此账户时将以最高可用权限运行。\n\n不会立即启动代理、结束进程或修改正式版任务。旧副本保留。确认在检查后 60 秒内有效。",
+            PrimaryButtonText = "确认修复", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+        if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+        if (View.Position.Epoch != basis.Position.Epoch || TargetChannel != channel || View.Revision != basis.Revision ||
+            View.Profile?.Version != basis.Profile?.Version) throw new InvalidOperationException("目标已改变，请重新检查。");
+        await SendAsync(new("repair-agent", Guid.NewGuid(), basis.Revision, Channel: channel, Version: basis.Profile?.Version,
+            Instance: token, Enabled: true));
+        _message.Text = "工作区副本和登录任务已核验。下次登录目标账户后请检查代理在线状态。";
     }
     private async Task CheckSlotAsync()
     {

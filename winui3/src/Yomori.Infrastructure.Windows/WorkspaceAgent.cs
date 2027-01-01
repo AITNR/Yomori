@@ -4,7 +4,7 @@ using Yomori.Services;
 
 namespace Yomori.Backend.Windows;
 
-// This opt-in listener never deploys an agent, opens a desktop, or reads the ordinary installation's keys.
+// Listening alone grants no repair or desktop rights. Product account keys are never used.
 public sealed partial class WorkspaceAgent : IDisposable
 {
     internal sealed record Target(string Channel, string Account, int Session, int Port, int WaitForAgentSeconds = 0,

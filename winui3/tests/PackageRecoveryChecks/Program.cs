@@ -9,6 +9,13 @@ using Yomori.Services;
 // No external download or launch. The fixture apphost is only read as a known PE file.
 if (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT") != "github-hosted" ||
     Environment.GetEnvironmentVariable("RUNNER_TEMP") is not { } temp) return 2;
+var fixtureTask = AgentTaskInspection.WorkspacePrefix + Guid.NewGuid().ToString("N");
+var xmlFixture = AgentTaskInspection.LogonXml("test&user", @"C:\A & B\Agent.exe",
+    "--agent --connect:127.0.0.1:14001 --workspace-agent", @"C:\A & B", fixtureTask, "0123456789abcdef");
+if (AgentTaskInspection.IsLocalRootAgentTask(fixtureTask) || !xmlFixture.Contains("test&amp;user") ||
+    !xmlFixture.Contains("[owner:0123456789abcdef]") || !xmlFixture.Contains("HighestAvailable") ||
+    !AgentTaskInspection.ReadLogonTask(xmlFixture, 14001, "127.0.0.1").Enabled ||
+    AgentTaskInspection.ReadLogonTask(xmlFixture, 14002, "127.0.0.1").Enabled) throw new InvalidDataException("workspace task");
 var root = Directory.CreateTempSubdirectory("yomori-recovery-").FullName;
 var project = new LaunchProject { Id = "fixture", Entries = ["Worker.exe"] };
 var library = new LaunchPresetLibrary { Projects = [project] };

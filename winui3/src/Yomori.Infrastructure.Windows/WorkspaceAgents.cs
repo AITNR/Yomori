@@ -9,13 +9,15 @@ public sealed class WorkspaceAgents : IDisposable
         throw new InvalidOperationException("未启用指定的独立通道。");
     public bool AllowShots { get; }
     public bool AllowFinish { get; }
+    public bool AllowRepair { get; }
     public bool AllowAutoConnect { get; }
-    public WorkspaceAgents(Workspace workspace, bool allowShots = false, bool allowFinish = false, bool allowAutoConnect = false)
+    public WorkspaceAgents(Workspace workspace, bool allowShots = false, bool allowFinish = false, bool allowAutoConnect = false, bool allowRepair = false)
     {
         var path = Path.Combine(workspace.Root, "agent-targets.json");
         var legacy = Path.Combine(workspace.Root, "agent-target.json");
         AllowShots = allowShots;
         AllowFinish = allowFinish;
+        AllowRepair = allowRepair;
         AllowAutoConnect = allowAutoConnect;
         var multiple = File.Exists(path);
         if (multiple && File.Exists(legacy)) throw new InvalidDataException("请仅保留一套通道配置。");

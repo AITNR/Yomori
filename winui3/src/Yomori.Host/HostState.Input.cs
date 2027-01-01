@@ -33,7 +33,7 @@ internal sealed partial class HostState
                 session.Target.InputLocked || session.Target.Version != _config.Version || !ManualInput.Current(gesture, peer))
                 return Failure(id, "denied", "input", "当前窗口、授权或目标已经变化。", "请重新核对画面。");
             bool follow = gesture.Kind is "track" or "release";
-            if (ShuttingDown || _blocked || _maintenance || (!follow && _inputOperation.HasValue) || _active.HasValue || _packages.Busy) return Busy(id);
+            if (ShuttingDown || _blocked || _maintenance || _repairOperation.HasValue || (!follow && _inputOperation.HasValue) || _active.HasValue || _packages.Busy) return Busy(id);
             if (!follow && _entries.ContainsKey(c.Operation)) return Failure(id, "conflict", "input", "已处理过此输入。", "请查询原操作。");
             var view = session.View;
             bool ready = view.Mode switch

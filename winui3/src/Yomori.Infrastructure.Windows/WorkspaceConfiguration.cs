@@ -103,6 +103,12 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         TaskLogModel.SetEnabled(_value.UseTaskLogModel, _value.UseTaskLogModelForErrors);
         Version = source.Digest!;
     }
+    public FileStream PinCurrent()
+    {
+        var handle = File.Open(_manager.ConfigPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try { CheckCurrent(); return handle; }
+        catch { handle.Dispose(); throw; }
+    }
     public void CheckCurrent()
     {
         if (Capture().Digest != Version || ChannelRemovalFiles.Pending(_manager.ConfigPath))
