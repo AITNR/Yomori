@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tempfile
 import uuid
 
 if os.getenv("GITHUB_ACTIONS") != "true" or sys.platform != "win32":
@@ -423,9 +424,41 @@ try:
     write("settings", Enabled=False)
     write("settings", 1, Enabled=True)
     print("PASS handshake, exclusive owner, local authorization, revisions, settings and V2 edits", flush=True)
-    close()
+    # Separate install paths have separate pipe names but must share one workspace writer.
+    with tempfile.TemporaryDirectory(prefix="Yomori second install ") as directory:
+        second_root = Path(directory)
+        for component in ("server", "client"):
+            shutil.copytree(package / component, second_root / component)
+        second_command = [str(second_root / "server" / server.name), "--workspace", workspace]
+        first_command, first_client = command, client
+        original = call("snapshot")["Snapshot"]
+        assert subprocess.run(second_command, timeout=15).returncode == 4
+        assert call("snapshot")["Snapshot"] == original
+        close()
+        try:
+            command, client = second_command, second_root / "client" / first_client.name
+            boot(False)
+            reopened = call("snapshot")["Snapshot"]
+            second_epoch = reopened["Position"]["Epoch"]
+            assert second_epoch != epoch and reopened["Profile"]["Policy"]["HostPid"] == process.pid
+            assert reopened["Revision"] == original["Revision"] and reopened["Tasks"] == original["Tasks"]
+            assert subprocess.run(first_command, timeout=15).returncode == 4
+            call("save-task", Operation=uuid.uuid4().hex, Target=task, Name="stale install", Revision=3,
+                 epoch=epoch, error="resync")
+            assert write("save-task", op=create, Name="后台测试", Executable="HostWorker.exe")["ObjectId"] == task
+            assert call("snapshot")["Snapshot"] == reopened and not starts.exists()
+            close()
+        finally:
+            command, client = first_command, first_client
+            if process.poll() is None:
+                process.kill()
+                process.wait(10)
     boot()
+    call("snapshot", epoch=second_epoch, error="resync")
     call("snapshot", epoch=epoch, error="resync")
+    restored = call("snapshot")["Snapshot"]
+    assert restored["Revision"] == original["Revision"] and restored["Tasks"] == original["Tasks"]
+    print("PASS cross-install writer exclusion, cold takeover, stale write rejection and original operation replay", flush=True)
     marker = root / "init-wizard.json"
     assert not marker.exists()
     write("start", 3, Target=slot, error="setup-required")
