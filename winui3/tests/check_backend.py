@@ -135,7 +135,7 @@ def sample_reopen(view, lease):
         by_pid = {row["Id"]: row for row in rows}
         if samples:
             assert all(row["Start"] == samples[0]["processes"][pid]["Start"] for pid, row in by_pid.items())
-        samples.append(dict(cycle=cycle, processes=by_pid))
+        samples.append(dict(cycle=cycle, processes=by_pid, at_ns=time.perf_counter_ns()))
     for cycle in range(1, 56):
         owner = dict(lease, Lease=str(uuid.uuid4()))
         observer = dict(lease, Lease=str(uuid.uuid4()), Name="observer")
@@ -166,6 +166,12 @@ def sample_reopen(view, lease):
         if cycle % 10 == 5:
             resources(cycle - 5)
     assert len(costs) == 50 and len(samples) == 6
+    time.sleep(2)
+    resources(50)
+    idle = samples.pop()
+    print("REOPEN_IDLE", json.dumps(dict(worker=worker_pid, elapsed_ns=idle["at_ns"] - samples[-1]["at_ns"],
+        handles=[row["processes"][worker_pid]["HandleCount"] for row in [*samples, idle]],
+        idle=idle), separators=(",", ":")), flush=True)
     print("REOPEN_RESOURCES", json.dumps(dict(host=host, worker=worker_pid, epoch=epoch, warmup=5, cycles=50,
           cycle_ns=costs, p95_ns=sorted(costs)[47], samples=samples), separators=(",", ":")), flush=True)
 

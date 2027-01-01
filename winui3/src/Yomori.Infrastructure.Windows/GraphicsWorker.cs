@@ -48,10 +48,22 @@ public static class GraphicsWorker
         var logs = Path.Combine(root, "logs");
         Workspace.CheckPath(logs);
         FailureLog.Configure(logs, logs);
-        owner.EnableRaisingEvents = true;
+        using var wake = new AutoResetEvent(false);
+        void Wake()
+        {
+            try { wake.Set(); }
+            catch (ObjectDisposedException) { /* Pipe completion after worker shutdown. */ }
+        }
         // Let the STA release a held button and drain its final messages first.
         // A blocked credential prompt still needs an independent exit deadline.
-        owner.Exited += async (_, _) => { await Task.Delay(1000).ConfigureAwait(false); Environment.Exit(4); };
+        owner.Exited += async (_, _) =>
+        {
+            Wake();
+            await Task.Delay(1000).ConfigureAwait(false);
+            Environment.Exit(4);
+        };
+        owner.EnableRaisingEvents = true;
+        var ownerHandle = owner.SafeHandle;
         if (owner.HasExited) return 4;
         using var desktop = new GraphicsDesktop(target);
         GraphicsStatus? last = null;
@@ -63,18 +75,25 @@ public static class GraphicsWorker
             last = state;
         }
         Report(new("ready"));
-        var next = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
+        Task<GraphicsControl> Receive()
+        {
+            var read = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
+            if (!read.IsCompleted) read.ConfigureAwait(false).GetAwaiter().OnCompleted(Wake);
+            return read;
+        }
+        var next = Receive();
         long started = Environment.TickCount64;
         try
         {
-            while (!owner.HasExited)
+            // WAIT_TIMEOUT means the original process is still alive. Never reopen by PID.
+            while (WaitForSingleObject(ownerHandle, 0) == 258)
             {
                 // Drain queued lease heartbeats without delaying the next message pump.
                 // Preserve a pump boundary after every input or lifecycle command.
                 for (int i = 0; i < 8 && next.IsCompleted; i++)
                 {
                     var command = next.GetAwaiter().GetResult();
-                    next = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
+                    next = Receive();
                     if (command.Kind is "connect" or "connect-saved")
                     {
                         Report(new("authorizing"));
@@ -98,9 +117,9 @@ public static class GraphicsWorker
                 if (desktop.Created) Thread.Sleep(16);
                 else if (!next.IsCompleted)
                 {
-                    // A prepared worker has no frames to pace. Wake on the next command
-                    // instead of limiting the pipe to one message every 50 ms.
-                    Task.WhenAny(next, Task.Delay(50)).GetAwaiter().GetResult();
+                    // Reuse one wake handle. A late signal is harmless: the loop always
+                    // checks the current read before accessing the command.
+                    wake.WaitOne(50);
                 }
             }
         }
@@ -308,6 +327,7 @@ public static class GraphicsWorker
     [DllImport("user32.dll")] private static extern IntPtr DispatchMessageW(ref Message msg);
     [DllImport("ole32.dll")] private static extern int CoInitializeEx(nint reserved, uint apartment);
     [DllImport("ole32.dll")] private static extern void CoUninitialize();
+    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeProcessHandle process, uint milliseconds);
     [DllImport("credui.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern uint CredUIPromptForCredentialsW(ref Prompt info, string target, IntPtr reserved, int error,
         StringBuilder username, int userLength, StringBuilder password, int passwordLength, ref bool save, int flags);

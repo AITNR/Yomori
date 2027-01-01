@@ -122,7 +122,10 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("i < 8 && next.IsCompleted", worker)
         self.assertLess(worker.index('if (command.Kind != "renew") break;'), worker.index('desktop.CheckHold()'))
         self.assertIn('if (desktop.Created) Thread.Sleep(16);', worker)
-        self.assertIn('Task.WhenAny(next, Task.Delay(50))', worker)
+        self.assertIn('wake.WaitOne(50)', worker)
+        self.assertIn('GetAwaiter().OnCompleted(Wake)', worker)
+        self.assertIn('WaitForSingleObject(ownerHandle, 0) == 258', worker)
+        self.assertNotIn('Task.WhenAny(next, Task.Delay(50))', worker)
         self.assertIn('message.Issued >= 6000', worker)
 
     def test_idle_poll_does_not_block_actions_or_replace_a_newer_snapshot(self):
