@@ -204,7 +204,10 @@ class HostSplitChecks(unittest.TestCase):
         ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
         self.assertIn("await _client.ReadSnapshotAsync(_closed.Token)", ui)
         self.assertIn("_draftTask = SelectedTask?.Id;", ui)
-        self.assertLess(ui.index("id != _draftTask"), ui.index('new("save-task"'))
+        self.assertLess(ui.index("id != _draftTask"), ui.index('new Command("save-task"'))
+        for check in ("draft.Epoch != View.Position.Epoch", "draft.Version != View.Profile?.Version",
+                      "draft.Scope != _scope", "draft.Slot != EditingSlot?.Id", "draft.Channel != TargetChannel"):
+            self.assertLess(ui.index(check), ui.index('new Command("create-entry"'))
         self.assertIn("_tasks.IsEnabled = false;", ui)
         self.assertIn("_tasks.IsEnabled = true; LoadTaskFields();", ui)
 

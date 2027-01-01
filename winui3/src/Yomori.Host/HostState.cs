@@ -689,7 +689,7 @@ internal sealed partial class HostState : IDisposable
             c.Method == "automatic" && c.Enabled == true))
             return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
         if ((c.Method is "create-entry" or "complete-wizard" or "profile" or "configure-channel" or "channel-target" or "remove-channel" or "surface-prepare" or "surface-connect" ||
-            (c.Method is "start" or "toggle-queue") && c.Version != null) && c.Version != _config.Version)
+            (c.Method is "start" or "toggle-queue" or "move-entry") && c.Version != null) && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
         if (c.Method != "read-notice" && c.Revision != revision)

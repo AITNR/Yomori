@@ -1304,6 +1304,16 @@ try:
         saved = call("snapshot")["Snapshot"]
         assert saved["Revision"] == rev + 1 and len(saved["Tasks"]) == len(initial["Tasks"]) + 1
         assert saved["Today"][0]["Queues"][0]["Tasks"] == [task, added]
+        move = dict(Target=slot, Scope="daily", Channel="", FromChannel="", Index=1, Name=added,
+                    Destination=0, Version=saved["Profile"]["Version"])
+        local_edit("move-entry", **dict(move, Version="stale"), error="revision")
+        local_edit("move-entry", **dict(move, Index=0), error="rejected")
+        local_edit("move-entry", **dict(move, Destination=2), error="rejected")
+        moved = uuid.uuid4().hex
+        write("move-entry", saved["Revision"], op=moved, **move)
+        assert call("snapshot")["Snapshot"]["Today"][0]["Queues"][0]["Tasks"] == [added, task]
+        local_edit("undo", Target=moved)
+        assert call("snapshot")["Snapshot"]["Today"] == saved["Today"]
         local_edit("undo", Target=op)
         restored = call("snapshot")["Snapshot"]
         assert restored["Today"] == initial["Today"] and restored["Tasks"] == initial["Tasks"]

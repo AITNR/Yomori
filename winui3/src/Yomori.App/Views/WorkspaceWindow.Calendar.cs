@@ -85,6 +85,7 @@ internal sealed partial class WorkspaceWindow
         _online.Children.Add(Row(ButtonFor("上移", () => EditEntryAsync("move-entry", -1)),
             ButtonFor("下移", () => EditEntryAsync("move-entry", 1)),
             ButtonFor("移至目标通道末尾", () => EditEntryAsync("move-entry")),
+            ButtonFor("拖放排序", ReorderAsync),
             ButtonFor("移除任务", () => EditEntryAsync("remove-entry"))));
         _online.Children.Add(Text(20, "今天的执行安排"));
         _online.Children.Add(Row(_running, ButtonFor("仅停脚本", StopScriptAsync), ButtonFor("停止所选通道", StopChannelAsync)));
