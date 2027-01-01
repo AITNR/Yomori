@@ -487,12 +487,20 @@ internal sealed partial class WorkspaceWindow : Window
         string? id = edit ? SelectedTask?.Id ?? throw new InvalidOperationException("请先选择任务。") : null;
         if (edit && _taskRevision.HasValue && id != _draftTask) throw new InvalidOperationException("原任务已改变，请先放弃草稿再重新选择。");
         var revision = _taskRevision ?? View.Revision;
-        var reply = await SendAsync(new("save-task", Guid.NewGuid(), revision, id, _name.Text, _scripts.SelectedItem as string));
+        var draft = _manual;
+        if (draft != null && (edit || draft.Epoch != View.Position.Epoch || draft.Version != View.Profile?.Version ||
+            draft.Scope != _scope || draft.Slot != EditingSlot?.Id || draft.Channel != TargetChannel || revision != View.Revision))
+            throw new InvalidOperationException("草稿目标已改变或操作不匹配，请核对后放弃草稿并重新添加。");
+        var reply = await SendAsync(draft == null
+            ? new Command("save-task", Guid.NewGuid(), revision, id, _name.Text, _scripts.SelectedItem as string)
+            : new Command("create-entry", Guid.NewGuid(), revision, draft.Slot, _name.Text, _scripts.SelectedItem as string,
+                Channel: draft.Channel, Scope: draft.Scope, Version: draft.Version, Enabled: true));
         if (_slotRevision == revision) _slotRevision = reply.Revision;
         ClearDrafts(task: true, slot: false);
         if (!_slotRevision.HasValue) _tasks.SelectedIndex = Array.FindIndex(View.Tasks, t => t.Id == reply.ObjectId);
         LoadTaskFields();
-        _message.Text = edit ? "已保存所选任务。" : "已添加任务。";
+        if (draft != null) _entries.SelectedIndex = Array.FindIndex(_items, e => e.Id == reply.ObjectId && e.Channel == draft.Channel);
+        _message.Text = draft != null ? $"已保存并追加到{ChannelName(draft.Channel)}。" : edit ? "已保存所选任务。" : "已添加任务。";
     }
     private async Task CopyTaskAsync()
     {
@@ -711,6 +719,12 @@ internal sealed partial class WorkspaceWindow : Window
         _rendering = true;
         try
         {
+            if (task && _manual != null)
+            {
+                _manual = null;
+                _channel.IsEnabled = _ruleSlots.IsEnabled = true;
+                RenderEntries();
+            }
             if (task) { _draftTask = null; _taskRevision = null; _tasks.IsEnabled = true; LoadTaskFields(); }
             if (slot) { _time.Text = ""; _slotRevision = null; }
         }

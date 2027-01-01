@@ -1285,6 +1285,29 @@ try:
         local_edit("automatic", Enabled=False)
         task = local_edit("save-task", Name="replay fixture", Executable="HostWorker.exe")["ObjectId"]
         slot = local_edit("save-slot", Name=task)["ObjectId"]
+        initial = call("snapshot")["Snapshot"]
+        rev = initial["Revision"]
+        fields = dict(Target=slot, Channel="", Scope="daily", Name="manual", Enabled=True,
+                      Executable="HostWorker.exe", Version=initial["Profile"]["Version"])
+        for invalid in [dict(Target="missing"), dict(Channel="missing"), dict(Channel=None), dict(Scope=None),
+                        dict(Enabled=False), dict(Name=" "), dict(Executable="../HostWorker.exe")]:
+            write("create-entry", rev, **dict(fields, **invalid), error="rejected")
+        write("create-entry", rev, **dict(fields, Version="old"), error="revision")
+        before = call("snapshot")["Snapshot"]
+        assert all(before[k] == initial[k] for k in ("Tasks", "Today", "Revision"))
+        op = uuid.uuid4().hex
+        added = write("create-entry", rev, op=op, **fields)["ObjectId"]
+        write("create-entry", rev, **fields, error="revision")
+        close()
+        boot()
+        assert write("create-entry", rev, op=op, **fields)["ObjectId"] == added
+        saved = call("snapshot")["Snapshot"]
+        assert saved["Revision"] == rev + 1 and len(saved["Tasks"]) == len(initial["Tasks"]) + 1
+        assert saved["Today"][0]["Queues"][0]["Tasks"] == [task, added]
+        local_edit("undo", Target=op)
+        restored = call("snapshot")["Snapshot"]
+        assert restored["Today"] == initial["Today"] and restored["Tasks"] == initial["Tasks"]
+        print("PASS manual entry atomic creation, invalid drafts, stale targets, restart replay and undo", flush=True)
         archive_checks(task, slot)
         legacy_monitor_checks(task, slot)
         legacy_cleanup_checks(task, slot)

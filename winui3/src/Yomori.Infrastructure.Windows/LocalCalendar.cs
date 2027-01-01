@@ -27,21 +27,29 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     }
     public CalendarDocument Read() => _store.Read();
     public long Revision => Read().Revision;
-    public string SaveTask(long revision, string? id, string? name, string? executable)
+    private TaskConfig NewTask(string? name, string? executable) => new()
+    {
+        Name = ValidName(name), ScriptPath = _workspace.ProgramPath(executable),
+        CloseGameOnScriptExit = false, WaitSeconds = 0,
+    };
+    private static string ValidName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Length > 120 || name.Any(char.IsControl))
             throw new InvalidOperationException("请输入有效的任务名。");
+        return name.Trim();
+    }
+    public string SaveTask(long revision, string? id, string? name, string? executable)
+    {
         var library = new TaskLibrarySession(_store);
         if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
         if (id == null)
         {
-            library.Create(new TaskConfig { Name = name.Trim(), ScriptPath = _workspace.ProgramPath(executable),
-                CloseGameOnScriptExit = false, WaitSeconds = 0 });
+            library.Create(NewTask(name, executable));
         }
         else
         {
             library.Select(id);
-            library.Draft!.Name = name.Trim();
+            library.Draft!.Name = ValidName(name);
             if (executable != null) library.Draft.ScriptPath = _workspace.ProgramPath(executable);
         }
         library.Save();

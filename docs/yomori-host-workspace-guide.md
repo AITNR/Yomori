@@ -113,3 +113,7 @@ $id
 使用 yomori_status 的 view=stats 并传 batch_id 可分页读取任务顺序、通道、耗时、结果及退出码。可用 channel 筛选。列表不包含脚本名称、命令行和日志正文。yomori_tasks 预览的 finish 为 disconnect 或 logoff 时，MCP 发起该队列会返回 session-finish-denied。请在工作区内核对后启动。
 
 仅显式授权的后台提供本机 MCP。用 tools/list 核实当前权限。写权限下，先用 yomori_tasks 的 preview 核对当天规则、时段和通道。start、enable、disable 要把 revision 和 profile_version 分别原样传为 expected_revision 和 expected_profile。旧客户端缺少字段会被拒绝。版本冲突时重新预览并让操作者核对，切勿自动重试。相同意图查询结果时保留原 request_id 和原参数。stop 仍用 batch_id 和通道范围，随后用 yomori_status 查看实际终态。不要分享令牌或代理密钥。
+
+## 手动添加到当前通道
+
+先选择正在编辑的时段和目标通道，在「脚本目录与更新」点击「手动添加」。队列末尾会选中未保存的草稿。填写任务名称、选择工作区程序，点击「添加任务」同时保存到任务库和队列。点击「放弃草稿」可取消。保存后一步撤销会同时移除新任务和队列项。若后台重启或日历、通道配置发生变化，请先保留填写内容，放弃草稿后重新选择目标。没有选择时段时只添加到任务库。

@@ -15,6 +15,8 @@ internal sealed partial class WorkspaceWindow
     private readonly ComboBox _releaseChannel = new() { Header = "应用更新渠道", Width = 200, ItemsSource = new[] { "正式版", "测试版" } };
     private CatalogItem[] _catalog = [];
     private CatalogItem? SelectedProject => _catalog.ElementAtOrDefault(_projects.SelectedIndex);
+    private sealed record ManualTarget(Guid Epoch, string Version, string Scope, string Slot, string Channel);
+    private ManualTarget? _manual;
     private void AddPackageControls()
     {
         var panel = new StackPanel { Spacing = 10 };
@@ -22,7 +24,19 @@ internal sealed partial class WorkspaceWindow
         panel.Children.Add(Row(_filter, ButtonFor("搜索", SearchAsync), ButtonFor("手动添加", () =>
         {
             RequireClean();
+            var target = EditingSlot is { } slot ? new ManualTarget(View.Position.Epoch,
+                View.Profile?.Version ?? throw new InvalidOperationException("请先刷新工作区设置。"),
+                _scope, slot.Id, TargetChannel) : null;
             _tasks.SelectedIndex = -1;
+            MarkDirty();
+            _manual = target;
+            if (target != null)
+            {
+                _channel.IsEnabled = _ruleSlots.IsEnabled = false;
+                RenderEntries();
+            }
+            _message.Text = target == null ? "未选择时段，添加后仅保存到任务库。" :
+                $"已在{ChannelName(target.Channel)}末尾选择草稿。填写名称和程序后点击添加任务，或放弃草稿。";
             _name.Text = "";
             _scripts.SelectedIndex = -1;
             _name.Focus(FocusState.Programmatic);

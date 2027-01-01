@@ -595,7 +595,7 @@ internal sealed partial class HostState : IDisposable
                 case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "replace-monitor-keep": case "replace-monitor": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "undo": case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
-                case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
+                case "create-entry": case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false, peer);
                 default: return Failure(id, "unsupported", "request", "不支持此操作。", "请检查后端能力。");
             }
@@ -688,7 +688,7 @@ internal sealed partial class HostState : IDisposable
         if (_config.WizardPending && (c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install" or "update-download" ||
             c.Method == "automatic" && c.Enabled == true))
             return Failure(id, "setup-required", "admission", "工作区尚未完成引导。", "请先在界面核对工作区权限、隐私和自动运行状态。");
-        if ((c.Method is "complete-wizard" or "profile" or "configure-channel" or "channel-target" or "remove-channel" or "surface-prepare" or "surface-connect" ||
+        if ((c.Method is "create-entry" or "complete-wizard" or "profile" or "configure-channel" or "channel-target" or "remove-channel" or "surface-prepare" or "surface-connect" ||
             (c.Method is "start" or "toggle-queue") && c.Version != null) && c.Version != _config.Version)
             return Failure(id, "revision", "profile", "工作区设置已经改变。", "请刷新后再操作。");
         long revision = c.Method == "settings" ? _settings.Revision : _calendar.Revision;
@@ -728,7 +728,7 @@ internal sealed partial class HostState : IDisposable
                     Save(entry);
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
-                case "save-task": case "save-slot": case "automatic": case "undo":
+                case "create-entry": case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "replace-monitor-keep": case "replace-monitor": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
@@ -741,6 +741,8 @@ internal sealed partial class HostState : IDisposable
                         (c.Channel == "" ? !_allowLocal || c.CleanupGeneration != null : _agent == null) ||
                         McpMode == "write" || c.Child != null || _packages.Busy))
                         throw new InvalidOperationException("请完成引导、开启对应执行权限并关闭外部写入，核对脚本和会话后重试。");
+                    if (c.Method == "create-entry" && c.Channel == null)
+                        throw new InvalidOperationException("请明确选择目标通道。");
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
                         c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration, c.CleanupGeneration, c.Binding);
                     break;

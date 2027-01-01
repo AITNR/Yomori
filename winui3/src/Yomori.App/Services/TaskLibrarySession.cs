@@ -69,6 +69,12 @@ public sealed class TaskLibrarySession
         LoadDefinition(RequireDefinition(Document, _selectedId));
     }
 
+    internal static TaskDefinition NewDefinition(CalendarDocument document, TaskConfig task) => new()
+    {
+        Id = CreateId(document), Task = NormalizeForLibrary(task, resetIdentity: true),
+        Archived = false, LegacyId = null, Version = 1,
+    };
+
     public void Save()
     {
         if (Draft is null)

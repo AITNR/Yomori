@@ -101,6 +101,16 @@ public sealed partial class LocalCalendar
         string? result = target;
         switch (method)
         {
+            case "create-entry":
+                config.CheckCurrent();
+                if (enabled != true || configVersion != config.Version || string.IsNullOrWhiteSpace(scope))
+                    throw new InvalidOperationException("请核对当前规则和通道，确认添加任务。");
+                var staged = before.Copy();
+                var definition = TaskLibrarySession.NewDefinition(staged, NewTask(name, executable));
+                staged.Library.Add(definition);
+                ChangeRule(staged, scope, "append-entry", target, definition.Id, channel, null, null, null, null, null);
+                result = definition.Id;
+                break;
             case "save-task": result = SaveTask(revision, target, name, executable); break;
             case "save-slot": result = SaveSlot(revision, target, name, time, enabled, channel, scope); break;
             case "copy-task":

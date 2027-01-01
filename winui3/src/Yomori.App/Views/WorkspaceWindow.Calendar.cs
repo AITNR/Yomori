@@ -20,7 +20,9 @@ internal sealed partial class WorkspaceWindow
     private sealed record Item(string Channel, int Index, string Id, bool Enabled, int Seconds, bool Active, bool Before);
     private Item[] _items = [];
     private SlotInfo? EditingSlot => _editing.ElementAtOrDefault(_ruleSlots.SelectedIndex);
-    private Item? SelectedEntry => _items.ElementAtOrDefault(_entries.SelectedIndex);
+    private int _draftIndex = -1;
+    private Item? SelectedEntry => _entries.SelectedIndex == _draftIndex ? null :
+        _items.ElementAtOrDefault(_entries.SelectedIndex - (_draftIndex >= 0 && _entries.SelectedIndex > _draftIndex ? 1 : 0));
     private string TargetChannel => _channels.ElementAtOrDefault(_channel.SelectedIndex)
         ?? throw new InvalidOperationException("请重新选择目标通道。");
     private static string ChannelName(string id) => id.Length == 0 ? "本机" : id;
@@ -165,8 +167,16 @@ internal sealed partial class WorkspaceWindow
         var old = SelectedEntry;
         _items = (EditingSlot?.Queues ?? []).SelectMany(q => q.Tasks.Select((id, i) => new Item(q.Channel, i, id, q.Enabled,
             q.Waits?[i] ?? 0, q.EnabledEntries?[i] ?? true, q.BeforeConnect?[i] == true))).ToArray();
-        _entries.ItemsSource = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {EntryName(e.Id, e.Seconds, e.Before)}{(e.Active ? "" : "（已停用）")}").ToArray();
-        _entries.SelectedIndex = old == null && _items.Length > 0 ? 0 :
+        var labels = _items.Select(e => $"{ChannelName(e.Channel)} · {e.Index + 1}. {EntryName(e.Id, e.Seconds, e.Before)}{(e.Active ? "" : "（已停用）")}").ToList();
+        _draftIndex = -1;
+        if (_manual is { } draft && draft.Scope == _scope && draft.Slot == EditingSlot?.Id)
+        {
+            int last = Array.FindLastIndex(_items, e => e.Channel == draft.Channel);
+            _draftIndex = last < 0 ? labels.Count : last + 1;
+            labels.Insert(_draftIndex, $"{ChannelName(draft.Channel)} · 未保存的新任务");
+        }
+        _entries.ItemsSource = labels;
+        _entries.SelectedIndex = _draftIndex >= 0 ? _draftIndex : old == null && _items.Length > 0 ? 0 :
             Array.FindIndex(_items, e => e.Channel == old?.Channel && e.Id == old.Id && e.Index == old.Index);
         RenderQueue();
     }
