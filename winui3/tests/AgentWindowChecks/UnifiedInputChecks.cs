@@ -58,6 +58,19 @@ internal static class UnifiedInputChecks
     private static async Task NavigationAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
     {
         const string binding = "0123456789abcdef0123456789abcdef";
+        foreach (int width in new[] { 640, 1280, 1920, 2560, 3840 })
+        {
+            for (int px = 0; px < width; px++)
+            {
+                var point = new Yomori.Domain.Skydive.ReviewedClick(px, 1079, width, 1080);
+                if (!point.TryGrid(out var grid)) { Require(width > 1280); continue; }
+                Require(grid.Width is >= 64 and <= 1280 && grid.X >= 0 && grid.X < grid.Width &&
+                    Math.Floor((grid.X + 0.5) * ((double)width / grid.Width)) == px && grid.Y == 1079);
+            }
+        }
+        Require(!new Yomori.Domain.Skydive.ReviewedClick(0, 0, 3840, 2160).Valid);
+        Require(new Yomori.Domain.Skydive.ReviewedClick(960, 540, 1920, 1080).Valid);
+        Console.WriteLine("PASS exact client pixel projection and unrepresentable edges");
         foreach (string scenario in new[] { "revoked", "ok", "click", "contradiction", "zero", "lost-release" })
         {
             var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
