@@ -417,7 +417,11 @@ try:
     assert call("limit-mcp", Seconds=60)["ObjectId"] == "read"
     call("limit-mcp", Seconds=120, error="stale")
     assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["McpUntil"]
-    call("limit-mcp", Seconds=2)
+    expiry_cursor = call("limit-mcp", Seconds=2)["Position"]
+    # McpMode can report off before Tick publishes the expiry. Wait for both
+    # before comparing the complete cursor across the competing startup.
+    until(lambda: call("changes", After=expiry_cursor)["Changes"],
+          lambda events: any(event["Kind"] == "mcp-expired" for event in events))
     until(lambda: call("snapshot")["Snapshot"]["Profile"]["Policy"], lambda p: p["Mcp"] == "off" and not p.get("McpUntil"))
     call("limit-mcp", Seconds=60, error="invalid")
     print("PASS MCP expiry, shorter limit only, same host remains responsive", flush=True)
@@ -435,7 +439,8 @@ try:
         first_command, first_client = command, client
         original = call("snapshot")["Snapshot"]
         assert subprocess.run(second_command, timeout=15).returncode == 4
-        assert call("snapshot")["Snapshot"] == original
+        after_conflict = call("snapshot")["Snapshot"]
+        assert after_conflict == original, [k for k in original if original[k] != after_conflict.get(k)]
         close()
         try:
             command, client = second_command, second_root / "client" / first_client.name
