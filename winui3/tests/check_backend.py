@@ -1490,12 +1490,17 @@ def isolated_catalog():
             sky_edit("control", Enabled=True)
             sky_edit("external", Enabled=True)
             sky_edit("voice", Enabled=True)
+            for unexpected in ("sd-:low", "sd-fast:extra", "sd-test:low:high", "sd-test/:low", "x:high"):
+                sky_edit("engine", Name=unexpected, error="rejected")
+            state = sky_edit("engine", Name="sd-fast:high")
+            assert (state["Model"], state["Effort"]) == ("sd-fast", "high")
             device = "fixture-microphone-" + "a" * 260
             state = sky_edit("device", Name=device)
             assert state["DeviceHash"] == hashlib.sha256(device.encode()).hexdigest().upper()
             assert device not in json.dumps(call("snapshot"))
             sky_edit("device", Name="bad\ninput", error="rejected")
             saved = json.loads(config.read_text(encoding="utf-8-sig"))
+            assert saved["skydive"]["reasoning_effort"] == "high" and saved["skydive"]["realtime_model"] == "sd-fast"
             assert "skydrive" not in saved and saved["skydive"]["future"] == 42 and saved["skydive"]["microphone_id"] == device
             assert sky_edit("device", Name="")["DeviceHash"] == ""
             assert not sky_edit("voice", Enabled=False)["Voice"]

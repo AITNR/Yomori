@@ -177,6 +177,12 @@ internal static class CodexChannelChecks
     internal static void Run()
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
+        var workspace = Guid.NewGuid();
+        var login = CodexAppServerClient.LoginRoot(workspace);
+        Check(login == CodexAppServerClient.LoginRoot(workspace));
+        Check(login != CodexAppServerClient.LoginRoot(null) && login != CodexAppServerClient.LoginRoot(Guid.NewGuid()));
+        Check(Path.GetFileName(login) == workspace.ToString("N"));
+        Reject(() => CodexAppServerClient.LoginRoot(Guid.Empty));
         SharingConflicts();
         Ownership();
         ManualInputDuringDispatch();

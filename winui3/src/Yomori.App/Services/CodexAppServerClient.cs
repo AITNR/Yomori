@@ -67,14 +67,39 @@ internal sealed class CodexAppServerClient : IDisposable
         throw new CodexFailure($"需要已核验的 Windows x64 Codex CLI {Version}（npm 默认全局安装），未启动其他版本。");
     }
 
-    internal static async Task<CodexAppServerClient> StartAsync(CancellationToken ct)
+    internal static Task<CodexAppServerClient> StartAsync(CancellationToken ct) => StartCoreAsync(null, ct);
+    internal static Task<CodexAppServerClient> StartWorkspaceAsync(Guid workspace, CancellationToken ct) =>
+        StartCoreAsync(workspace, ct);
+
+    internal static string LoginRoot(Guid? workspace)
     {
         string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "Codex");
+        if (workspace is not Guid id) return root;
+        if (id == Guid.Empty) throw IsolationError();
+        return Path.Combine(root, "workspaces", id.ToString("N"));
+    }
+
+    private static async Task<CodexAppServerClient> StartCoreAsync(Guid? workspace, CancellationToken ct)
+    {
+        string root = LoginRoot(workspace);
         string home = Path.Combine(root, "home"), cwd = Path.Combine(root, "work", Guid.NewGuid().ToString("N"));
         CodexAppServerClient? client = null;
         try
         {
-            var process = await Task.Run(() => Launch(home, cwd), ct);
+            var process = await Task.Run(() =>
+            {
+                if (workspace.HasValue)
+                {
+                    foreach (var folder in new[] { Path.GetDirectoryName(root)!, root, home, Path.GetDirectoryName(cwd)! })
+                    {
+                        if ((Directory.CreateDirectory(folder).Attributes & FileAttributes.ReparsePoint) != 0) throw IsolationError();
+                    }
+                    var auth = Path.Combine(home, "auth.json");
+                    if (new FileInfo(auth).LinkTarget != null) throw IsolationError();
+                }
+                ct.ThrowIfCancellationRequested();
+                return Launch(home, cwd);
+            }, ct);
             client = new CodexAppServerClient(new CodexRpc(process), cwd);
             var hello = await client.Rpc.RequestAsync("initialize", new { clientInfo = new { name = "yomori", title = "Yomori", version = "1.0.0" },
                 capabilities = new { experimentalApi = true } }, ct);

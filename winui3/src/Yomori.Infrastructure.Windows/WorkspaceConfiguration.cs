@@ -54,7 +54,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             var sky = _value.Skydive;
             return new(sky.Enabled, sky.ControlEnabled, sky.ExternalEnabled, sky.VoiceEnabled,
                 sky.MicrophoneId.Length == 0 ? "" : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                    System.Text.Encoding.UTF8.GetBytes(sky.MicrophoneId))));
+                    System.Text.Encoding.UTF8.GetBytes(sky.MicrophoneId))), sky.RealtimeModel, sky.ReasoningEffort);
         }
     }
     public bool ExternalSky => _value.Skydive is { Enabled: true, ControlEnabled: true, ExternalEnabled: true };
@@ -346,6 +346,12 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
                 break;
             case "sky-voice" when enabled.HasValue && (!enabled.Value || next.Skydive.Enabled):
                 next.Skydive.VoiceEnabled = enabled.Value;
+                break;
+            case "sky-engine" when enabled == null && name?.Split(':') is [var model, var effort] &&
+                model.Length is >= 4 and <= 64 && model.StartsWith("sd-", StringComparison.Ordinal) &&
+                model.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.') && effort is "low" or "medium" or "high":
+                next.Skydive.RealtimeModel = model;
+                next.Skydive.ReasoningEffort = effort;
                 break;
             case "sky-device" when enabled == null && name is { Length: <= 512 } && !name.Any(char.IsControl):
                 next.Skydive.MicrophoneId = name;

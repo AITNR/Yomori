@@ -29,10 +29,20 @@ internal sealed partial class WorkspaceWindow
         Add(_skyVoice, "sky-voice", "只保存本机语音偏好，不开始录音。外部请求不能打开麦克风。");
         panel.Children.Add(ButtonFor("选择录音设备", SelectSkyDeviceAsync));
         panel.Children.Add(_skyDevice);
+        panel.Children.Add(Text(16, "实时服务"));
+        panel.Children.Add(_skyEngine);
+        panel.Children.Add(Row(ButtonFor("选择模型", EditSkyEngineAsync),
+            ButtonFor("查询账号", () => SkyAccountAsync(SkyAction.Query)),
+            ButtonFor("登录", () => SkyAccountAsync(SkyAction.Login))));
+        panel.Children.Add(Row(ButtonFor("测试实时连接", () => SkyAccountAsync(SkyAction.Check)),
+            ButtonFor("注销", () => SkyAccountAsync(SkyAction.Logout))));
+        panel.Children.Add(Text(13, "登录仅用于当前工作区。测试连接会访问实时服务，不发送窗口、指令或麦克风音频。"));
+        panel.Children.Add(_skyLoginStatus);
     }
 
     private void RenderSkyPreferences(SkyPreferences? sky)
     {
+        _skyEngine.Text = sky == null ? "" : $"{sky.Model} · 推理强度 {EffortLabel(sky.Effort)}";
         _skyEnabled.IsOn = sky?.Enabled == true;
         _skyControl.IsEnabled = _skyVoice.IsEnabled = _skyEnabled.IsOn;
         _skyControl.IsOn = sky?.Control == true;

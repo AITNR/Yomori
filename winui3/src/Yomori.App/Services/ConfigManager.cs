@@ -251,14 +251,19 @@ public sealed class ConfigManager
             case "theme": root["theme"] = value.Theme; break;
             case "local": root["local_execution_enabled"] = value.LocalExecutionEnabled; break;
             case "auto-exit": root["auto_exit_after_done"] = value.AutoExitAfterDone; break;
-            case "sky-enabled": case "sky-control": case "sky-external": case "sky-voice": case "sky-device":
+            case "sky-enabled": case "sky-control": case "sky-external": case "sky-voice": case "sky-device": case "sky-engine":
                 // Preserve unknown fields and the original device when changing unrelated switches.
                 var section = root["skydive"] ?? root["skydrive"]?.DeepClone() ?? new JsonObject();
                 if (section is not JsonObject sky) throw new IOException("Skydive 配置格式错误。");
                 if (root["skydive"] == null) root["skydive"] = sky;
                 root.Remove("skydrive");
                 var settings = value.Skydive;
-                if (preference == "sky-device") sky["microphone_id"] = settings.MicrophoneId;
+                if (preference == "sky-engine")
+                {
+                    sky["realtime_model"] = settings.RealtimeModel;
+                    sky["reasoning_effort"] = settings.ReasoningEffort;
+                }
+                else if (preference == "sky-device") sky["microphone_id"] = settings.MicrophoneId;
                 else
                 {
                     sky["enabled"] = settings.Enabled;
