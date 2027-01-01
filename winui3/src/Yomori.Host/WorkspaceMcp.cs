@@ -113,7 +113,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 return Ok(new { protocolVersion = v is "2025-03-26" or "2024-11-05" ? v : "2025-06-18",
                     capabilities = new { tools = new { listChanged = false } }, serverInfo = new { name = "Yomori.Host", version = "1.0" } });
             case "ping": return Ok(new { });
-            case "tools/list": return Ok(new { tools = HostState.McpTools(_write && _state.McpMode == "write", sky != Guid.Empty && _state.SkyConfigured) });
+            case "tools/list": return Ok(new { tools = HostState.McpTools(_write && _state.McpMode == "write", sky != Guid.Empty && _state.SkyConfigured, _state.AllowInput) });
             case "tools/call":
                 if (!Unique(p) || !p.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
                     return Error(id, -32602, "Invalid tool");
@@ -122,7 +122,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                 try
                 {
                     var targets = name.ValueEquals("yomori_skydive");
-                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, ct)
+                    var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, _write, ct)
                         : await _state.McpAsync(name.GetString()!, args, _write, ct);
                     if (value is HostState.SkyImage image)
                         return Ok(new { content = new[] { new { type = "image", mimeType = "image/png", data = image.Png } }, isError = false });

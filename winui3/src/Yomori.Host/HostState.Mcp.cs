@@ -9,7 +9,7 @@ namespace Yomori.Host;
 internal sealed partial class HostState
 {
     internal bool SkyConfigured => _allowGraphics && _config.ExternalSky && _agent != null;
-    internal static object[] McpTools(bool write, bool sky)
+    internal static object[] McpTools(bool write, bool sky, bool input)
     {
         object Tool(string name, string description, object properties, bool readOnly, params string[] required) => new
         {
@@ -44,11 +44,25 @@ internal sealed partial class HostState
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
         if (!sky) return tools;
-        var direction = new { @enum = new[] { "up", "down", "left", "right" } };
-        return [.. tools, Tool("yomori_skydive", "targets 申请一次，observe 申请限时核对同一目标（最多五次，间隔至少一秒，wait 时稍后再查）。30 秒内用同一客户端请求头和 review 确认码执行 poll 查询或 cancel 撤回，在本机直传窗口检查目标并核对确认码。默认仅返回程序名和尺寸。仅当 start 指定 scope=foreground_preview 且本机单独同意，poll 返回一张当前窗口的 PNG 缩略图并结束，不授予输入权限。status 查询可用性。start 需指定 scope 和唯一 request，核对程序名和尺寸使用 foreground_metadata，返回 review。使用 review 调用 progress、pause、resume、poll、stop、handoff 或 result。交还后需本地另行开启人工输入。写入和输入均启用时可用 foreground_navigation 及 key 单独申请一次方向键，本机确认后使用 execute 和 review 投递。foreground_sequence 使用 keys 申请固定的 2 至 5 个方向，本机确认完整顺序后，每步 execute 都要带 review 和最新 step，暂停恢复后重新查询 progress。每步确认释放后才能继续，超时、失焦或交还即结束。状态未知不得重试。",
-            new { action = new { @enum = new[] { "targets", "observe", "poll", "cancel", "status", "start", "progress", "pause", "resume", "stop", "handoff", "result", "execute" } },
-                review = batch, request = batch, scope = new { @enum = new[] { "foreground_metadata", "foreground_preview", "foreground_navigation", "foreground_sequence" } },
-                key = direction, keys = new { type = "array", items = direction, minItems = 2, maxItems = 5 }, step = batch }, false, "action")];
+        var verbs = new List<string> { "targets", "observe", "poll", "cancel", "status", "start", "progress", "pause", "resume", "stop", "handoff", "result" };
+        var scopes = new List<string> { "foreground_metadata", "foreground_preview" };
+        var skyFields = new Dictionary<string, object>
+        {
+            ["action"] = new { @enum = verbs }, ["scope"] = new { @enum = scopes },
+            ["review"] = batch, ["request"] = batch
+        };
+        var description = "targets 申请一次，observe 申请限时核对同一目标（最多五次，间隔至少一秒，wait 时稍后再查）。30 秒内用同一客户端请求头和 review 确认码执行 poll 查询或 cancel 撤回，在本机直传窗口检查目标并核对确认码。默认仅返回程序名和尺寸。仅当 start 指定 scope=foreground_preview 且本机单独同意，poll 返回一张当前窗口的 PNG 缩略图并结束，不授予输入权限。status 查询可用性。start 需指定 scope 和唯一 request，核对程序名和尺寸使用 foreground_metadata，返回 review。使用 review 调用 progress、pause、resume、poll、stop、handoff 或 result。交还后需本地另行开启人工输入。";
+        if (write && input)
+        {
+            verbs.Add("execute");
+            scopes.AddRange(["foreground_navigation", "foreground_sequence"]);
+            var direction = new { @enum = new[] { "up", "down", "left", "right" } };
+            skyFields["key"] = direction;
+            skyFields["keys"] = new { type = "array", items = direction, minItems = 2, maxItems = 5 };
+            skyFields["step"] = batch;
+            description += "写入和输入均启用时可用 foreground_navigation 及 key 单独申请一次方向键，本机确认后使用 execute 和 review 投递。foreground_sequence 使用 keys 申请固定的 2 至 5 个方向，本机确认完整顺序后，每步 execute 都要带 review 和最新 step，暂停恢复后重新查询 progress。每步确认释放后才能继续，超时、失焦或交还即结束。状态未知不得重试。";
+        }
+        return [.. tools, Tool("yomori_skydive", description, skyFields, false, "action")];
     }
 
     internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct)

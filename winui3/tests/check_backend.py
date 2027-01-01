@@ -644,6 +644,16 @@ def sky_checks(imported):
             enabled = access == "write" and allow
             sequence = dict(action="start", scope="foreground_sequence", request=uuid.uuid4().hex, keys=["up", "left", "left"])
             assert metadata(action="status")["control"] == enabled
+            tools = rpc("tools/list", **{header: caller})["result"]["tools"]
+            tool, = (t for t in tools if t["name"] == "yomori_skydive")
+            fields = tool["inputSchema"]["properties"]
+            assert ("execute" in fields["action"]["enum"]) == enabled
+            assert {"key", "keys", "step"}.intersection(fields) == ({"key", "keys", "step"} if enabled else set())
+            scopes = {"foreground_metadata", "foreground_preview"}
+            if enabled:
+                scopes.update(("foreground_navigation", "foreground_sequence"))
+            assert set(fields["scope"]["enum"]) == scopes
+            assert ("foreground_sequence" in tool["description"]) == enabled
             if not enabled:
                 assert ask_sky(caller, **navigation)["result"]["isError"]
                 assert ask_sky(caller, **sequence)["result"]["isError"]
