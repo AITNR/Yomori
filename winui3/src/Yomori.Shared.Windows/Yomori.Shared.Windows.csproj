@@ -27,6 +27,13 @@
     <Compile Include="../Yomori.App/Services/UnifiedInputSession.cs" Link="Production/Services/UnifiedInputSession.cs" />
     <Compile Include="../Yomori.App/Services/FrameReplyValidation.cs" Link="Production/Services/FrameReplyValidation.cs" />
     <Compile Include="../Yomori.App/Services/DirectFrameSlot.cs" Link="Production/Services/DirectFrameSlot.cs" />
+    <Compile Include="../Yomori.App/Services/ReadOnlyFramePump.cs" Link="Production/Services/ReadOnlyFramePump.cs" />
+    <Compile Include="../Yomori.App/Services/ReadOnlyFrameBuffer.cs" Link="Production/Services/ReadOnlyFrameBuffer.cs" />
+    <Compile Include="../Yomori.App/Services/WindowFrameFanout.cs" Link="Production/Services/WindowFrameFanout.cs" />
+    <Compile Include="../Yomori.App/Services/LocalFramePipe.cs" Link="Production/Services/LocalFramePipe.cs" />
+    <Compile Include="../Yomori.App/Services/WindowVideoRun.cs" Link="Production/Services/WindowVideoRun.cs" />
+    <Compile Include="../Yomori.App/Services/WindowVideoControlBlock.cs" Link="Production/Services/WindowVideoControlBlock.cs" />
+    <Compile Include="../Yomori.App/Services/WindowVideoLayout.cs" Link="Production/Services/WindowVideoLayout.cs" />
     <Compile Include="../Yomori.App/Services/WindowActivation.cs" Link="Production/Services/WindowActivation.cs" />
     <Compile Include="../Yomori.App/Services/McpInputBatch.cs" Link="Production/Services/McpInputBatch.cs" />
     <Compile Include="../Yomori.App/Models/MonitorSpec.cs" Link="Production/Models/MonitorSpec.cs" />

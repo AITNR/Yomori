@@ -1478,6 +1478,38 @@ def isolated_catalog():
         check_tools(common | ({"stop"} if mode == "write" else set()))
         visible = read | ({"stop", "connect"} if mode == "write" else set())
         check_tools(visible | ({"input"} if allow_input else set()), **header)
+        def video(who=header, **args):
+            return rpc("tools/call", dict(name="yomori_frames", arguments=args), **who)
+
+        def frame_result(**args):
+            result = video(**args)["result"]
+            assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        subscribe = dict(action="pipe_open", request=uuid.uuid4().hex, client_pid=os.getpid())
+        for invalid in (dict(client_pid=True), dict(client_pid=0), dict(client_pid=-1), dict(client_pid="1"),
+                        dict(window={}), dict(scope="foreground_preview"), dict(for_input=True), dict(request="0" * 32)):
+            assert video(**dict(subscribe, **invalid))["error"]["code"] == -32602
+        assert video(**dict(subscribe, client_pid=2147483647))["result"]["isError"]
+        pending = frame_result(**subscribe)
+        assert set(pending) == {"phase", "stream", "expires_in_ms"} and pending["phase"] == "pending_local_preview"
+        stream = pending["stream"]
+        assert frame_result(**subscribe)["stream"] == stream
+        assert video(**dict(subscribe, client_pid=process.pid))["result"]["isError"]
+        assert video(action="open", request=subscribe["request"])["result"]["isError"]
+        assert video(action="progress", review=stream)["result"]["isError"]
+        assert video(action="acquire", review=stream, step=uuid.uuid4().hex)["result"]["isError"]
+        stranger = {"X-Yomori-Skydive-Client": uuid.uuid4().hex}
+        for action in ("pipe_status", "pipe_close"):
+            assert video(stranger, action=action, stream=stream)["result"]["isError"]
+        status = frame_result(action="pipe_status", stream=stream)
+        assert set(status) == set(pending) and status["phase"] == pending["phase"] and status["stream"] == stream
+        closed = frame_result(action="pipe_close", stream=stream)
+        assert closed == dict(phase="cancelled", stream=stream, closed=True)
+        assert frame_result(**subscribe) == frame_result(action="pipe_close", stream=stream) == closed
+        assert video(action="open", request=subscribe["request"])["result"]["isError"]
+        assert not call("snapshot")["Snapshot"]["Surfaces"]
+        print("PASS video reader identity, isolated preview, no pipe secret before review, idempotent close", flush=True)
         if allow_input:
             def pointer(**args):
                 return rpc("tools/call", dict(name="yomori_input", arguments=args), **header)

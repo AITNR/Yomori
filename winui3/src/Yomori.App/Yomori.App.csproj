@@ -54,6 +54,13 @@
     <Compile Remove="Services/UnifiedInputSession.cs" />
     <Compile Remove="Services/FrameReplyValidation.cs" />
     <Compile Remove="Services/DirectFrameSlot.cs" />
+    <Compile Remove="Services/ReadOnlyFramePump.cs" />
+    <Compile Remove="Services/ReadOnlyFrameBuffer.cs" />
+    <Compile Remove="Services/WindowFrameFanout.cs" />
+    <Compile Remove="Services/LocalFramePipe.cs" />
+    <Compile Remove="Services/WindowVideoRun.cs" />
+    <Compile Remove="Services/WindowVideoControlBlock.cs" />
+    <Compile Remove="Services/WindowVideoLayout.cs" />
     <Compile Remove="Services/WindowActivation.cs" />
     <Compile Remove="Services/McpInputBatch.cs" />
     <Compile Remove="Models/TaskStallGuard.cs" />

@@ -12,7 +12,7 @@ internal sealed partial class HostState
     private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false,
         Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null, NavigationSequence? Sequence = null,
-        string Tool = "yomori_skydive", Guid FrameTicket = default)
+        string Tool = "yomori_skydive", Guid FrameTicket = default, int ReaderPid = 0, long ReaderStarted = 0)
     {
         // Keep the review identity stable while a write awaits an agent response.
         // Only the matching caller's progress/result requests refresh this deadline.
@@ -30,7 +30,7 @@ internal sealed partial class HostState
     }
     // Compare the original bounded scope in memory only. Never persist or echo the direction,
     // and never retain a viewer, target, frame or program in a receipt.
-    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation, string Tool);
+    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation, string Tool, int ReaderPid, Task? VideoDrain);
     internal sealed record SkyImage(string Png, string Review);
     private readonly List<SkyReceipt> _skyReceipts = [];
     private void EndSkyReview(string phase)
@@ -38,12 +38,17 @@ internal sealed partial class HostState
         if (_navigationStop != null) { _navigationStop.Cancel(); return; }
         if (_skyReview is { Request: var request } active && request != Guid.Empty)
         {
+            var drain = active.ReaderPid != 0 ? StopVideoPipe() : null;
             RememberNavigation(active, phase);
-            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation, active.Tool));
+            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation, active.Tool, active.ReaderPid, drain));
         }
         _skyReview = null;
     }
-    private static object SkyStatus(SkyReview active) => active.Frames ? new
+    private static object SkyStatus(SkyReview active) => active.ReaderPid != 0 ? new
+    {
+        stream = active.Code.ToString("N"), phase = active.Approved ? "approved" : "pending_local_preview",
+        expires_in_ms = Math.Max(0, 30000 - (Environment.TickCount64 - active.Started))
+    } : active.Frames ? new
     {
         phase = active.Approved ? "ready" : "pending_local_preview", scope = "foreground_frames",
         review = active.Code.ToString("N"), delivered = 5 - active.Remaining, total = 5,
@@ -61,7 +66,7 @@ internal sealed partial class HostState
         review = active.Code.ToString("N"), scope = ReviewedPointer.TryRead(active.Navigation, out _) ? "foreground_click" : active.Navigation != null ? "foreground_navigation" : active.Preview ? "foreground_preview" : "foreground_metadata", delivered = 5 - active.Remaining,
         expires_in_ms = Math.Max(0, 30000 - (Environment.TickCount64 - active.Started))
     };
-    private static object SkyStatus(SkyReceipt receipt) => new
+    private static object SkyStatus(SkyReceipt receipt) => receipt.ReaderPid != 0 ? VideoReceipt(receipt) : new
     {
         phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Tool == "yomori_frames" ? "foreground_frames" : receipt.Navigation?.Contains(',') == true ? "foreground_sequence" : ReviewedPointer.TryRead(receipt.Navigation, out _) ? "foreground_click" : receipt.Navigation != null ? "foreground_navigation" : receipt.Preview ? "foreground_preview" : "foreground_metadata",
         delivered = receipt.Delivered, expires_in_ms = 0
@@ -75,6 +80,11 @@ internal sealed partial class HostState
         if (_navigationStop != null)
         {
             if (!NavigationCurrent(review)) _navigationStop.Cancel();
+            return;
+        }
+        if (review.ReaderPid != 0 && _videoPipe?.Ended == true)
+        {
+            EndSkyReview("ended");
             return;
         }
         if (review.ContactLost())
@@ -108,7 +118,25 @@ internal sealed partial class HostState
                 throw new ArgumentException();
             return id;
         }
-        if (verb is "targets" or "observe" or "status")
+        int readerPid = 0;
+        if (route == "yomori_frames" && verb is ("pipe_open" or "pipe_status" or "pipe_close"))
+        {
+            route = "workspace_video";
+            if (verb == "pipe_open")
+            {
+                if (count != 3 || !args.TryGetProperty("client_pid", out var pid) || pid.ValueKind != JsonValueKind.Number ||
+                    !pid.TryGetInt32(out readerPid) || readerPid <= 0) throw new ArgumentException();
+                request = Identifier(args, "request");
+                verb = "start";
+            }
+            else
+            {
+                if (count != 2) throw new ArgumentException();
+                code = Identifier(args, "stream");
+                verb = verb == "pipe_close" ? "stop" : "progress";
+            }
+        }
+        else if (verb is "targets" or "observe" or "status")
         {
             if (count != 1) throw new ArgumentException();
         }
@@ -168,7 +196,7 @@ internal sealed partial class HostState
                 var prior = _skyReceipts.FirstOrDefault(item => item.Caller == caller &&
                     (request != Guid.Empty ? item.Request == request : item.Code == code));
                 if (prior != null && route != "yomori_stop" && prior.Tool != route) return Denied();
-                if (prior != null) return verb == "start" && (prior.Preview != preview || prior.Navigation != navigation) ? Denied() : (SkyStatus(prior), false);
+                if (prior != null) return verb == "start" && (prior.ReaderPid != readerPid || prior.Preview != preview || prior.Navigation != navigation) ? Denied() : (SkyStatus(prior), false);
             }
             if (route != "yomori_stop" && _skyReview is { } bound && bound.Tool != route) return Denied();
             if (verb is "progress" or "result" && _skyReview is { Navigation: not null } live &&
@@ -186,10 +214,17 @@ internal sealed partial class HostState
             if (verb == "start")
             {
                 if (_skyReview is { } existing)
-                    return existing.Caller == caller && existing.Request == request && existing.Preview == preview && existing.Navigation == navigation ? (SkyStatus(existing), false) : Denied();
+                    return existing.Caller == caller && existing.Request == request && existing.ReaderPid == readerPid && existing.Preview == preview && existing.Navigation == navigation ? (SkyStatus(existing), false) : Denied();
                 if (_skyReceipts.Count >= 64) return Denied();
                 _config.CheckCurrent();
-                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request, Preview: preview, Navigation: navigation, Tool: route,
+                long readerStarted = 0;
+                if (readerPid != 0)
+                {
+                    if (!VideoAvailable()) return Denied();
+                    try { readerStarted = WorkspaceAgent.CheckVideoReader(readerPid); }
+                    catch (Exception) { return Denied(); }
+                }
+                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, ReaderPid: readerPid, ReaderStarted: readerStarted, Request: request, Preview: preview, Navigation: navigation, Tool: route,
                     Sequence: navigation?.Contains(',') == true ? new(navigation, 0, Guid.Empty) : null);
                 return (SkyStatus(_skyReview), false);
             }
@@ -197,6 +232,7 @@ internal sealed partial class HostState
             if (code != Guid.Empty)
             {
                 if (_skyReview is not { } original || original.Caller != caller || original.Code != code) return Denied();
+                if (original.ReaderPid != 0 && verb == "progress") return await VideoStatusAsync(original, ct);
                 if (verb == "acquire")
                 {
                     if (!original.Frames || !PreviewTicket.Accept(original.Approved, original.Remaining, original.FrameTicket, step)) return Denied();
@@ -350,7 +386,7 @@ internal sealed partial class HostState
                 return Failure(id, "stale", "sky", "鼠标申请的客户区尺寸与当前窗口不一致。", "请重新核对尺寸和坐标后申请。");
             }
             _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
-            result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview, Navigation = pending.Navigation, Frames = pending.Frames };
+            result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview, Navigation = pending.Navigation, Frames = pending.Frames, ReaderPid = pending.ReaderPid };
         }
         return new(id, Position, Sky: result);
     }

@@ -104,6 +104,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
         var verb = a.GetString();
         if (route == "yomori_frames")
         {
+            if (verb is "pipe_open" or "pipe_status" or "pipe_close") return args;
             if (verb is "progress" or "result") return args;
             if (verb == "close" && args.EnumerateObject().Count() == 2 && args.TryGetProperty("review", out var review))
                 return JsonSerializer.SerializeToElement(new { action = "stop", review });
