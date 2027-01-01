@@ -14,6 +14,7 @@ public sealed class WorkspaceGpu : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private volatile GpuView _view;
     private long _adapter;
+    public long ActiveAdapter => !Retiring && View.Phase == "stream" ? _adapter : 0;
     private Task? _monitor;
     public Guid Lease { get; }
     public string Channel { get; }

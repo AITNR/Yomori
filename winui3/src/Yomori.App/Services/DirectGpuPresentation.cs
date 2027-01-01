@@ -67,9 +67,9 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
                 Report("create-security-descriptor", error);
                 throw new Win32Exception(error, $"共享显存 ACL 创建失败 ({error})");
             }
-            var attributes = new RdpD3DRenderer.Win32SecurityAttributes
+            var attributes = new SharedTextureHandle.Win32SecurityAttributes
             {
-                nLength = (uint)sizeof(RdpD3DRenderer.Win32SecurityAttributes),
+                nLength = (uint)sizeof(SharedTextureHandle.Win32SecurityAttributes),
                 lpSecurityDescriptor = descriptor,
             };
             for (int i = 0; i < _slots.Length; i++)
@@ -190,7 +190,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
         throw new InvalidOperationException($"Unexpected wait status: 0x{result:X8}");
     }
 
-    private IntPtr CreateSlotEvent(RdpD3DRenderer.Win32SecurityAttributes* attributes, string name, bool signaled)
+    private IntPtr CreateSlotEvent(SharedTextureHandle.Win32SecurityAttributes* attributes, string name, bool signaled)
     {
         var handle = CreateEventW(attributes, false, signaled, name);
         int error = Marshal.GetLastWin32Error();
@@ -288,7 +288,7 @@ internal sealed unsafe class DirectGpuPresentation : IDisposable
     [DllImport("dcomp.dll", ExactSpelling = true)]
     private static extern int DCompositionCreateSurfaceHandle(uint access, IntPtr security, out IntPtr handle);
     [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern IntPtr CreateEventW(RdpD3DRenderer.Win32SecurityAttributes* security,
+    private static extern IntPtr CreateEventW(SharedTextureHandle.Win32SecurityAttributes* security,
         [MarshalAs(UnmanagedType.Bool)] bool manualReset, [MarshalAs(UnmanagedType.Bool)] bool initialState, string name);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

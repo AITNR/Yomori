@@ -308,6 +308,7 @@ internal sealed partial class HostState : IDisposable
                     if (c.Enabled == false && c.Operation == Guid.Empty && Guid.TryParseExact(c.Target, "N", out var stopCode) &&
                         stopCode != Guid.Empty && _skyReview?.Code != stopCode) return new(id, Position);
                     if (_skyReview is not { Viewer: { } viewer } review || review.Peer != peer || (review.Approved && c.Enabled != false) ||
+                        (c.Enabled == true && (review.Paused || (review.Preview ? c.Name != "confirm-window-preview" : c.Name != null))) ||
                         c.Operation != Guid.Empty || c.Enabled == null || c.Target != review.Code.ToString("N") ||
                         viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
                         viewer.Binding != c.Binding || viewer.ViewerWindow != c.ViewerWindow)

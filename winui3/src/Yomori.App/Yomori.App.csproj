@@ -51,6 +51,8 @@
     <Compile Remove="Services/RawLogArchive.cs" />
     <Compile Remove="Services/FrameTimings.cs" />
     <Compile Remove="Services/DirectFrameLayout.cs" />
+    <Compile Remove="Services/FrameReplyValidation.cs" />
+    <Compile Remove="Services/DirectFrameSlot.cs" />
     <Compile Remove="Services/WindowActivation.cs" />
     <Compile Remove="Services/McpInputBatch.cs" />
     <Compile Remove="Models/TaskStallGuard.cs" />

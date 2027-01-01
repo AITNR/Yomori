@@ -584,6 +584,20 @@ def sky_checks(imported):
         assert ask_sky(caller, action=action, review=ticket)["result"]["isError"]
     assert sky_reply("progress", successor)["phase"] == "pending_local_preview"
     assert sky_reply("stop", successor)["phase"] == "cancelled"
+    preview = dict(start, scope="foreground_preview", request=uuid.uuid4().hex)
+    assert ask_sky(caller, **dict(preview, request=start["request"]))["result"]["isError"]
+    requested = metadata(**preview)
+    assert requested["scope"] == "foreground_preview" and requested["phase"] == "pending_local_preview"
+    assert ask_sky(caller, **dict(preview, scope="foreground_metadata"))["result"]["isError"]
+    image_code = requested["review"]
+    call("sky-review", Target=image_code, Enabled=True, Name="confirm-window-preview", error="denied")
+    assert sky_reply("poll", image_code)["phase"] == "pending_local_preview"
+    assert sky_reply("pause", image_code)["phase"] == "paused"
+    assert sky_reply("poll", image_code)["phase"] == "paused"
+    assert sky_reply("handoff", image_code)["delivered"] == 0
+    assert metadata(**preview)["phase"] == "handed_off"
+    assert ask_sky(caller, action="poll", review=image_code)["result"]["isError"]
+    print("PASS independent window preview scope, no media without focused approval, pause and handoff")
     assert metadata(action="status")["available"]
     print("PASS Sky scoped start, pause, resume, handoff, receipt isolation and stale stop", flush=True)
     print("PASS Sky bounded observation separated from one-shot approval and stale local stop", flush=True)

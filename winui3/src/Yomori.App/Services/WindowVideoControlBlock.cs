@@ -27,8 +27,8 @@ internal sealed unsafe class WindowVideoControlBlock : IDisposable
             throw new Win32Exception(error, "无法建立窗口视频 ACL");
         try
         {
-            var sa = new RdpD3DRenderer.Win32SecurityAttributes {
-                nLength = (uint)Marshal.SizeOf<RdpD3DRenderer.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
+            var sa = new SharedTextureHandle.Win32SecurityAttributes {
+                nLength = (uint)Marshal.SizeOf<SharedTextureHandle.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
             _mapping = CreateFileMappingW(new IntPtr(-1), ref sa, 4, 0, VideoLayout.Bytes, @"Global\YomoriVideo_" + tag);
             error = Marshal.GetLastPInvokeError();
             if (_mapping.IsInvalid || error == 183) throw new Win32Exception(error, "无法独占创建窗口视频控制块");
@@ -116,9 +116,9 @@ internal sealed unsafe class WindowVideoControlBlock : IDisposable
     }
 
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeWaitHandle CreateEventW(ref RdpD3DRenderer.Win32SecurityAttributes security, bool manual, bool initial, string name);
+    private static extern SafeWaitHandle CreateEventW(ref SharedTextureHandle.Win32SecurityAttributes security, bool manual, bool initial, string name);
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileMappingW(IntPtr file, ref RdpD3DRenderer.Win32SecurityAttributes security,
+    private static extern SafeFileHandle CreateFileMappingW(IntPtr file, ref SharedTextureHandle.Win32SecurityAttributes security,
         uint protect, uint high, uint low, string name);
     [DllImport("kernel32", SetLastError = true)]
     private static extern IntPtr MapViewOfFile(SafeFileHandle handle, uint access, uint high, uint low, nuint bytes);

@@ -124,6 +124,8 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
                     var targets = name.ValueEquals("yomori_skydive");
                     var (value, failed) = targets ? await _state.SkyTargetsAsync(sky, args, ct)
                         : await _state.McpAsync(name.GetString()!, args, _write, ct);
+                    if (value is HostState.SkyImage image)
+                        return Ok(new { content = new[] { new { type = "image", mimeType = "image/png", data = image.Png } }, isError = false });
                     var text = JsonSerializer.Serialize(value);
                     if (text.Length > MaxBytes) return Error(id, -32603, "Reduce page size");
                     return Ok(new { content = new[] { new { type = "text", text } }, isError = failed });

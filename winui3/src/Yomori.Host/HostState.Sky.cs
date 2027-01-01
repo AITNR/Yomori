@@ -10,25 +10,26 @@ internal sealed partial class HostState
     // persist a decision, or turn a preview into an input or media grant.
     private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false,
-        Guid Request = default, bool Paused = false);
+        Guid Request = default, bool Paused = false, bool Preview = false);
     // Retain only operation identifiers and counters. Never keep the viewer, target or program in a receipt.
-    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished);
+    private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview);
+    internal sealed record SkyImage(string Png, string Review);
     private readonly List<SkyReceipt> _skyReceipts = [];
     private void EndSkyReview(string phase)
     {
         if (_skyReview is { Request: var request } active && request != Guid.Empty)
-            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64));
+            _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview));
         _skyReview = null;
     }
     private static object SkyStatus(SkyReview active) => new
     {
         phase = active.Paused ? "paused" : active.Approved ? "observing" : "pending_local_preview",
-        review = active.Code.ToString("N"), scope = "foreground_metadata", delivered = 5 - active.Remaining,
+        review = active.Code.ToString("N"), scope = active.Preview ? "foreground_preview" : "foreground_metadata", delivered = 5 - active.Remaining,
         expires_in_ms = Math.Max(0, 30000 - (Environment.TickCount64 - active.Started))
     };
     private static object SkyStatus(SkyReceipt receipt) => new
     {
-        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = "foreground_metadata",
+        phase = receipt.Phase, review = receipt.Code.ToString("N"), scope = receipt.Preview ? "foreground_preview" : "foreground_metadata",
         delivered = receipt.Delivered, expires_in_ms = 0
     };
     private SkyReview? _skyReview;
@@ -52,6 +53,7 @@ internal sealed partial class HostState
         var code = Guid.Empty;
         var verb = action.GetString();
         var request = Guid.Empty;
+        bool preview = false;
         var observe = verb is "observe" or "start";
         static Guid Identifier(JsonElement args, string name)
         {
@@ -67,7 +69,8 @@ internal sealed partial class HostState
         else if (verb == "start")
         {
             if (count != 3 || !args.TryGetProperty("scope", out var scope) || scope.ValueKind != JsonValueKind.String ||
-                !scope.ValueEquals("foreground_metadata")) throw new ArgumentException();
+                (!scope.ValueEquals("foreground_metadata") && !scope.ValueEquals("foreground_preview"))) throw new ArgumentException();
+            preview = scope.ValueEquals("foreground_preview");
             request = Identifier(args, "request");
         }
         else if (count == 2 && verb is "poll" or "cancel" or "pause" or "resume" or "stop" or "handoff" or "progress" or "result")
@@ -86,16 +89,16 @@ internal sealed partial class HostState
             {
                 var prior = _skyReceipts.FirstOrDefault(item => item.Caller == caller &&
                     (request != Guid.Empty ? item.Request == request : item.Code == code));
-                if (prior != null) return (SkyStatus(prior), false);
+                if (prior != null) return verb == "start" && prior.Preview != preview ? Denied() : (SkyStatus(prior), false);
             }
             if (!SkyAvailable) return Denied();
             if (verb == "start")
             {
                 if (_skyReview is { } existing)
-                    return existing.Caller == caller && existing.Request == request ? (SkyStatus(existing), false) : Denied();
+                    return existing.Caller == caller && existing.Request == request && existing.Preview == preview ? (SkyStatus(existing), false) : Denied();
                 if (_skyReceipts.Count >= 64) return Denied();
                 _config.CheckCurrent();
-                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request);
+                _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, Request: request, Preview: preview);
                 return (SkyStatus(_skyReview), false);
             }
             // A delayed poll or cancellation must never open or consume another review.
@@ -138,8 +141,16 @@ internal sealed partial class HostState
             if (_inspecting.Contains(review.Viewer.Instance)) return Denied();
             try
             {
-                var reply = await InspectSkyAsync(Guid.NewGuid(), review.Viewer, review.Peer, ct, review);
+                string? png = null;
+                var reply = await InspectSkyAsync(Guid.NewGuid(), review.Viewer, review.Peer, ct, review, frame => png = frame);
                 if (reply.Sky is not { } view || !ReferenceEquals(_skyReview, review)) return Denied();
+                if (review.Preview)
+                {
+                    if (png == null || ct.IsCancellationRequested) return Denied();
+                    _skyReview = review with { Remaining = review.Remaining - 1 };
+                    EndSkyReview("completed");
+                    return (new SkyImage(png, review.Code.ToString("N")), false);
+                }
                 if (review.Observe)
                 {
                     var remaining = review.Remaining - 1;
@@ -156,7 +167,7 @@ internal sealed partial class HostState
         finally { _gate.Release(); }
     }
     private readonly HashSet<Guid> _inspecting = [];
-    private async Task<Reply> InspectSkyAsync(Guid id, Command c, int peer, CancellationToken wait, SkyReview? delivery = null)
+    private async Task<Reply> InspectSkyAsync(Guid id, Command c, int peer, CancellationToken wait, SkyReview? delivery = null, Action<string>? image = null)
     {
         Reply Denied() => Failure(id, "denied", "sky", "无法确认独立窗口或本机代理。",
             "请在前台单路直传窗口中检查，先结束任务和人工输入。");
@@ -182,8 +193,24 @@ internal sealed partial class HostState
         SkyInspection result;
         string? reference = null;
         var started = Environment.TickCount64;
+        var adapter = _gpu.GetValueOrDefault(session.Target.Channel)?.ActiveAdapter ?? 0;
+        string? frame = null;
         _gate.Release();
-        try { (result, reference) = await agent.InspectForegroundAsync(generation, wait, delivery?.Reference); }
+        try
+        {
+            (result, reference) = await agent.InspectForegroundAsync(generation, wait, delivery?.Reference);
+            if (delivery is { Approved: true, Preview: true, Paused: false } && delivery.View == result && delivery.Reference == reference)
+            {
+                await _gate.WaitAsync(wait);
+                try
+                {
+                    ExpireSkyReview();
+                    if (!ReferenceEquals(delivery, _skyReview) || !Current()) throw new InvalidOperationException();
+                }
+                finally { _gate.Release(); }
+                frame = await agent.PreviewForegroundAsync(generation, adapter, result, reference, wait);
+            }
+        }
         catch (Exception error)
         {
             Yomori.Services.FailureLog.Write("workspace.sky-inspect", code: error.HResult, correlation: c.Instance.ToString("N"), localOnly: true);
@@ -196,11 +223,16 @@ internal sealed partial class HostState
         {
             if (!ReferenceEquals(delivery, _skyReview) || delivery.Generation != generation || delivery.Reference != reference ||
                 delivery.View != result) return Denied();
+            if (delivery.Preview)
+            {
+                if (frame == null || _gpu.GetValueOrDefault(session.Target.Channel)?.ActiveAdapter != adapter) return Denied();
+                image?.Invoke(frame);
+            }
         }
         else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
         {
             _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
-            result = result with { Review = pending.Code, Observe = pending.Observe };
+            result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview };
         }
         return new(id, Position, Sky: result);
     }

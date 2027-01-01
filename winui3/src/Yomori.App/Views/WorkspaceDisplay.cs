@@ -112,7 +112,7 @@ internal sealed partial class WorkspaceDisplay : Window
                 try
                 {
                     if (observation is Guid current) { await RevokeAsync(current); return; }
-                    bool observe = false;
+                    bool observe = false, preview = false;
                     string text;
                     Guid? review = null;
                     try
@@ -120,6 +120,7 @@ internal sealed partial class WorkspaceDisplay : Window
                         var view = await _tiles[0].InspectSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64());
                         review = view.Review;
                         observe = view.Observe;
+                        preview = view.Preview;
                         text = $"{view.Program} · {view.Width} × {view.Height}\n仅显示检查时的前台程序和客户区尺寸。未开启 AI 会话或授予控制权。";
                     }
                     catch (Exception error)
@@ -134,6 +135,12 @@ internal sealed partial class WorkspaceDisplay : Window
                     {
                         prompt.Content = $"{text}\n\nMCP 确认码 {code:N}\n请与发起方核对完整确认码。{(observe ? "允许后可核对同一程序名和尺寸最多五次，点「停止限时核对」撤回。" : "允许后仅返回一次上面的程序名和尺寸。")}请保持窗口在前台，请求发起 30 秒后失效。";
                         prompt.PrimaryButtonText = observe ? "允许限时核对" : "允许读取一次";
+                        if (preview)
+                        {
+                            prompt.Title = "向 MCP 调用方共享一张窗口缩略图？";
+                            prompt.Content = $"{text}\n\n确认码 {code:N}\n请核对完整确认码。允许后 30 秒时限内的下一次查询会读取此窗口当时的画面，可能包含个人信息。仅发送一张 PNG，不授予键盘或鼠标权限。离开前台即撤销。";
+                            prompt.PrimaryButtonText = "允许共享一张";
+                        }
                         prompt.CloseButtonText = "拒绝";
                     }
                     var decision = await prompt.ShowAsync();
@@ -147,7 +154,7 @@ internal sealed partial class WorkspaceDisplay : Window
                                 inspect.Content = "停止限时核对";
                             }
                             await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
-                                decision == ContentDialogResult.Primary);
+                                decision == ContentDialogResult.Primary, preview);
                             if (!_closed && observation == ticket) _ = ResetAsync(ticket);
                         }
                         catch (InvalidOperationException error)

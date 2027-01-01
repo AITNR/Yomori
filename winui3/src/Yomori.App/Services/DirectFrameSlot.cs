@@ -109,8 +109,8 @@ internal sealed class DirectFrameSlot : IDisposable
                         throw new Win32Exception(aclError, "无法建立只读帧 ACL");
                     try
                     {
-                        var sa = new RdpD3DRenderer.Win32SecurityAttributes {
-                            nLength = (uint)Marshal.SizeOf<RdpD3DRenderer.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
+                        var sa = new SharedTextureHandle.Win32SecurityAttributes {
+                            nLength = (uint)Marshal.SizeOf<SharedTextureHandle.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
                         stage = "frame-slot.create-file-mapping";
                         _outputHandle = CreateFileMappingW(new IntPtr(-1), ref sa, 4, 0, (uint)bytes + 16, Resource);
                         var mappingError = Marshal.GetLastPInvokeError();
@@ -160,7 +160,7 @@ internal sealed class DirectFrameSlot : IDisposable
     {
         if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(sid, out var sd, out var error, readOnly))
             throw new Win32Exception(error, "无法建立共享纹理 ACL");
-        try { return new SafeFileHandle(RdpD3DRenderer.CreateNamedTextureHandle(texture, name, sd, readOnly), true); }
+        try { return new SafeFileHandle(SharedTextureHandle.CreateNamedTextureHandle(texture, name, sd, readOnly), true); }
         finally { DirectGpuControlBlock.FreeSecurityDescriptor(sd, _channel); }
     }
 
@@ -419,7 +419,7 @@ internal sealed class DirectFrameSlot : IDisposable
     }
 
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileMappingW(IntPtr file, ref RdpD3DRenderer.Win32SecurityAttributes security,
+    private static extern SafeFileHandle CreateFileMappingW(IntPtr file, ref SharedTextureHandle.Win32SecurityAttributes security,
         uint protect, uint high, uint low, string name);
     [DllImport("kernel32", SetLastError = true)]
     private static extern IntPtr MapViewOfFile(SafeFileHandle handle, uint access, uint high, uint low, nuint bytes);
