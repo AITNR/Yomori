@@ -1774,6 +1774,42 @@ mod tests {
     }
 
     #[test]
+    fn line_reader_command_at_every_byte_boundary() {
+        // Yield one timeout at the split, including within UTF-8 and between CR and LF.
+        struct Split<'a>(&'a [u8], &'a [u8], bool);
+        impl Read for Split<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.0.is_empty() { return self.0.read(buf); }
+                if !self.2 {
+                    self.2 = true;
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        let json = r#"{"type":"command","id":"0f0000000005","tasks":[{"name":"等待","task_kind":"wait","wait_seconds":1}]}"#;
+        for delimiter in ["\n", "\r\n"] {
+            let packet = format!("{json}{delimiter}");
+            for cut in 0..packet.len() {
+                let (prefix, suffix) = packet.as_bytes().split_at(cut);
+                let mut eof = LineReader::new(prefix);
+                if cut == 0 {
+                    assert!(matches!(eof.next(), Ok(LineRead::Closed)));
+                } else {
+                    assert!(matches!(eof.next(), Err(e) if e.contains("未完成的帧") && !e.contains("等待")));
+                }
+                let mut resumed = LineReader::new(Split(prefix, suffix, false));
+                assert!(matches!(resumed.next(), Ok(LineRead::Idle)));
+                let Ok(LineRead::Line(text)) = resumed.next() else { panic!("split {cut}") };
+                assert_eq!(text, json);
+                assert!(matches!(proto::parse_line(&text), Ok(Frame::Command { id, tasks, .. })
+                    if id == "0f0000000005" && tasks.len() == 1));
+                assert!(matches!(resumed.next(), Ok(LineRead::Closed)));
+            }
+        }
+    }
+
+    #[test]
     fn line_reader_bounds_unterminated_frames_and_respects_handshake_deadline() {
         let mut reader = LineReader::new(std::io::repeat(b'x'));
         assert!(matches!(reader.next(), Err(error) if error.contains("缓冲上限")));

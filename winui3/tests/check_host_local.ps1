@@ -27,6 +27,8 @@ try {
     dotnet build winui3/src/Yomori.App/Yomori.App.csproj -c Release -r win-x64 -p:PlatformTarget=x64 *> "$out/winui.log"
     Copy-Item -LiteralPath 'winui3/src/Yomori.App/bin/Release/net8.0-windows10.0.19041.0/win-x64' -Destination "$out/ui" -Recurse
     cargo build --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$out/rust" *> "$out/cargo.log"
+    cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$out/rust" --lib -- session::tests proto::tests task::tests *> "$out/agent-unit.log"
+    cargo test --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$out/rust" --test golden *> "$out/agent-golden.log"
     $agent = "$out/rust/debug/yomori-agent.exe"
     & "$out/package/PackageRecoveryChecks.exe" --local-fixture | Tee-Object -FilePath "$out/packages.log"
     py -3.11 -B "$out/conditional_queue_wire_smoke.py" $agent "$out/agent-wire.json"

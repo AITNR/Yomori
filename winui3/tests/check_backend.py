@@ -536,6 +536,39 @@ def sky_checks(imported):
     print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
 
 
+def locked_terminal_check():
+    # Windows open without delete sharing prevents atomic replacement of only this journal.
+    boot()
+    task = local_edit("save-task", Name="journal fixture", Executable="HostWorker.exe")["ObjectId"]
+    slot = local_edit("save-slot", Name=task)["ObjectId"]
+    revision = call("snapshot")["Snapshot"]["Revision"]
+    prior, op = count(), uuid.uuid4().hex
+    journal = root / "operations" / (op + ".json")
+    finish.unlink(missing_ok=True)
+    try:
+        run = write("start", revision, Target=slot, op=op)["Run"]
+        until(count, lambda n: n == prior + 1)
+        with journal.open("rb") as held:
+            original = held.read()
+            assert json.loads(original)["State"] == "running"
+            finish.touch()
+            until(lambda: call("snapshot")["Snapshot"]["Unresolved"], lambda v: v and uuid.UUID(v).hex == op, 20)
+            assert journal.read_bytes() == original and not list(journal.parent.glob(journal.name + ".*.tmp"))
+    finally:
+        finish.touch()
+    for restart in (False, True):
+        if restart:
+            close()
+            boot()
+        result = write("start", revision, Target=slot, op=op, error="uncertain")["Run"]
+        assert result["Batch"] == run["Batch"] and result["State"] == "uncertain" and result["Finished"] is None
+        assert all(c["State"] == "uncertain" for c in result["Channels"])
+        local_edit("start", Target=slot, error="busy")
+        assert count() == prior + 1 and not any(n["Batch"] == run["Batch"] for n in call("notices")["Notices"])
+    close()
+    print("PASS locked terminal journal, original retained, no duplicate launch or completion after restart", flush=True)
+
+
 def archive_checks(task, slot):
     before = call("snapshot")["Snapshot"]
     op = uuid.uuid4().hex
@@ -718,6 +751,7 @@ try:
         close()
         local_dispatch_checks(task)
         sky_checks(root)
+        locked_terminal_check()
         raise SystemExit(0)
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
