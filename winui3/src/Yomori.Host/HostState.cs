@@ -15,6 +15,7 @@ internal sealed partial class HostState : IDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Workspace _workspace;
     private readonly LocalCalendar _calendar;
+    private bool _readingReplay;
     private readonly WorkspaceConfiguration _config;
     private readonly WorkspacePackages _packages;
     private PackageView? _seenPackage;
@@ -497,7 +498,25 @@ internal sealed partial class HostState : IDisposable
                     if (!_workspace.AllowReplay || !_allowLocal || peer <= 0 || _config.WizardPending || c.Operation != Guid.Empty)
                         return Failure(id, "denied", "replay", "未授权本机回放。", "请核对工作区后台启动选项。");
                     if (_maintenance || _blocked || _active.HasValue || _packages.Busy || _inputOperation.HasValue) return Busy(id);
-                    try { return new(id, Position, Arguments: _calendar.Replay(c, peer)); }
+                    if (_readingReplay && !(c.Method == "grant-replay" && c.Enabled == false)) return Busy(id);
+                    async Task ReadReplayAsync(Action read)
+                    {
+                        var version = _config.Version;
+                        _readingReplay = true;
+                        _gate.Release();
+                        try { await Task.Run(read, wait); }
+                        finally { await _gate.WaitAsync(); _readingReplay = false; }
+                        wait.ThrowIfCancellationRequested();
+                        if (ShuttingDown || _maintenance || _blocked || _active.HasValue || _packages.Busy ||
+                            _inputOperation.HasValue || _repairOperation.HasValue || _config.WizardPending || version != _config.Version)
+                            throw new InvalidOperationException("后台状态已改变，请重新核对回放。");
+                        _config.CheckCurrent();
+                    }
+                    try
+                    {
+                        var replayView = await _calendar.ReplayAsync(c, peer, ReadReplayAsync);
+                        return new(id, Position, Arguments: replayView);
+                    }
                     catch (InvalidOperationException error) { return Failure(id, "invalid", "replay", error.Message, "请重新检查回放文件。"); }
                 case "read-arguments": case "grant-arguments":
                     try

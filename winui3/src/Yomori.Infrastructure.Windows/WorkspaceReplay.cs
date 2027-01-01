@@ -129,7 +129,8 @@ public sealed partial class LocalCalendar
         using var pinned = new Workspace.ReplayFiles(_workspace, program, child.ProfilePath, child.Locator);
         return new(item.Id, item.Version, child.Id, program, child.ProfilePath, child.Locator, pinned.Digest, pinned.Count);
     }
-    public ArgumentView Replay(Command c, int peer)
+    private long _replayRequest;
+    public async Task<ArgumentView> ReplayAsync(Command c, int peer, Func<Action, Task> outsideGate)
     {
         var doc = Read();
         if (doc.Revision != c.Revision || c.Channel != "") throw new InvalidOperationException("请重新选择本机父任务。");
@@ -138,6 +139,7 @@ public sealed partial class LocalCalendar
         item = ResolvePaths(doc, item, "");
         var child = item.Task.Subtasks.SingleOrDefault(s => s.Id == c.Child && s.Kind == SubtaskConfig.GuiClickKind)
             ?? throw new InvalidOperationException("回放子任务已改变。");
+        var request = ++_replayRequest;
         if (c.Method == "grant-replay" && c.Enabled == false)
         {
             _offer = null;
@@ -146,20 +148,38 @@ public sealed partial class LocalCalendar
         }
         var pending = _offer;
         if (pending?.Peer == peer) _offer = null;
-        var grant = DescribeReplay(item, child);
+        var program = _workspace.ApprovedPath(_workspace.ProgramKey(item.Task.ScriptPath));
+        if (program != item.Task.ScriptPath) throw new InvalidOperationException("请重新核对本机父程序。");
+        var file = child.ProfilePath;
+        var mode = child.Locator;
+        Workspace.ReplayFiles? files = null;
+        try
+        {
+            await outsideGate(() => files = new Workspace.ReplayFiles(_workspace, program, file, mode));
+            if (files == null || request != _replayRequest || Revision != doc.Revision ||
+                _workspace.ApprovedPath(_workspace.ProgramKey(program)) != program)
+                throw new InvalidOperationException("回放请求或任务已改变，请重新检查。");
+            var grant = new ReplayGrant(item.Id, item.Version, child.Id, program, file, mode, files.Digest, files.Count);
+            return ConfirmReplay(c, peer, doc.Revision, grant, pending);
+        }
+        finally { files?.Dispose(); }
+    }
+    private ArgumentView ConfirmReplay(Command c, int peer, long revision, ReplayGrant grant,
+        (Guid Token, int Peer, long At, long Revision, ReplayGrant Grant)? pending)
+    {
         Guid? token = null;
         if (c.Method == "preview-replay")
         {
             token = Guid.NewGuid();
-            _offer = (token.Value, peer, Environment.TickCount64, doc.Revision, grant);
+            _offer = (token.Value, peer, Environment.TickCount64, revision, grant);
         }
         else
         {
             if (c.Enabled != true || pending is not { } offer || offer.Peer != peer || offer.Token != c.Instance ||
-                offer.Revision != doc.Revision || Environment.TickCount64 - offer.At >= 60000 || offer.Grant != grant)
+                offer.Revision != revision || Environment.TickCount64 - offer.At >= 60000 || offer.Grant != grant)
                 throw new InvalidOperationException("回放文件、任务或授权已改变，请重新确认。");
             _offer = null;
-            _replays.RemoveWhere(g => g.Task == item.Id && g.Child == child.Id);
+            _replays.RemoveWhere(g => g.Task == grant.Task && g.Child == grant.Child);
             _replays.Add(grant);
         }
         return new(_workspace.ProgramKey(grant.Program), $"{grant.File} · {grant.Count} 步 · {grant.Digest[..12]}", _replays.Contains(grant), token);

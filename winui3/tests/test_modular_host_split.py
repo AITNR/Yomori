@@ -15,6 +15,18 @@ from host_split_inventory import inventory
 
 
 class HostSplitChecks(unittest.TestCase):
+    def test_replay_review_releases_gate_and_rechecks_before_grant(self):
+        src = WINUI / "src"
+        host = (src / "Yomori.Host/HostState.cs").read_text("utf8").split("async Task ReadReplayAsync", 1)[1]
+        review = (src / "Yomori.Infrastructure.Windows/WorkspaceReplay.cs").read_text("utf8").split("Task<ArgumentView> ReplayAsync", 1)[1]
+        for body, order in [(host, ["_gate.Release()", "Task.Run(read, wait)", "await _gate.WaitAsync()",
+                                   "wait.ThrowIfCancellationRequested()", "_active.HasValue", "_config.CheckCurrent()"]),
+                            (review, ["++_replayRequest", "_replays.RemoveWhere", "await outsideGate(",
+                                      "request != _replayRequest", "Revision != doc.Revision", "return ConfirmReplay(",
+                                      "files?.Dispose()", "offer.Peer != peer", "offer.Grant != grant", "_replays.Add(grant)"])]:
+            offsets = [body.index(token) for token in order]
+            self.assertEqual(offsets, sorted(offsets))
+
     def test_workspace_auto_exit_requires_a_settled_batch_and_respects_drafts(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")
