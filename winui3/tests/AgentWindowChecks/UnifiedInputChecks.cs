@@ -12,6 +12,51 @@ internal static class UnifiedInputChecks
             return ValueTask.FromException(new IOException("partial fixture"));
         }
     }
+    private static async Task NavigationAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
+    {
+        const string binding = "0123456789abcdef0123456789abcdef";
+        foreach (string scenario in new[] { "revoked", "ok", "contradiction", "zero", "lost-release" })
+        {
+            var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
+            bool current = true;
+            Task<string> Send(string key) => session.NavigateOnceAsync(key, binding, 640, 360, () => current);
+            Require(await Send("alt") == "rejected");
+            var pending = Send("right");
+            var capability = agent.Expect("window_input_capabilities");
+            agent.Reply(capability, true, capability.Text);
+            var open = agent.Expect("input_open_v1");
+            Require(open.Button == "sky-r2" && open.Text == binding && await Send("left") == "rejected");
+            current = scenario != "revoked";
+            agent.Reply(open, true, "unified_input_v1");
+            if (current)
+            {
+                var batch = agent.Expect("input_batch_v1");
+                Require(batch.Key == open.Key && batch.Button == binding && batch.Delta == 1 && batch.Y == 1 &&
+                    batch.Width == 640 && batch.Height == 360 && batch.EndX == 640 && batch.EndY == 360 &&
+                    batch.Text == """[{"type":"key","keys":["right"],"ms":40}]""");
+                agent.Reply(batch, true, scenario == "zero" ? "sky_zero_v1:1:2" : JsonSerializer.Serialize(new {
+                    serial = 1, statuses = new[] { "succeeded" }, dispatched = 1, held = 0, ticks = 1,
+                    first_us = 1, elapsed_us = 40000, reason = 0, attempted = scenario == "contradiction" }));
+            }
+            string expected = scenario switch { "revoked" or "zero" => "rejected", "contradiction" => "unknown", _ => "delivered" };
+            Require(await pending == expected && await Send("right") == "rejected");
+            var end = session.EndAsync();
+            var release = agent.Expect("input_end_v1");
+            Require(release.Key == open.Key);
+            if (scenario == "lost-release")
+            {
+                agent.Reply(release, false, "");
+                agent.Reply(agent.Expect("input_idle_v1"), true, "busy");
+                Require(!await end);
+            }
+            else
+            {
+                agent.Reply(release, true, "released");
+                Require(await end);
+            }
+        }
+        Console.WriteLine("PASS reviewed navigation, concurrent duplicates, revocation, contradictory receipt, zero and unconfirmed release");
+    }
     private static async Task DispatchOrderAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
     {
         var gate = new SkySampleGate();
@@ -300,6 +345,7 @@ internal static class UnifiedInputChecks
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await evidenceEnd);
         Console.WriteLine("PASS unified input: canonical array, duplicate fences, ordered TCP batch and release");
+        await NavigationAsync(server, agent, generation, epoch, ct);
         await DispatchOrderAsync(server, agent, generation, epoch, ct);
     }
 }

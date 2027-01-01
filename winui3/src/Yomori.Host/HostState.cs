@@ -297,11 +297,13 @@ internal sealed partial class HostState : IDisposable
                     ExpireSkyReview();
                     if (c.Operation != Guid.Empty || c.Enabled != null || !Guid.TryParseExact(c.Target, "N", out var ticket) || ticket == Guid.Empty)
                         return Failure(id, "invalid", "sky", "核对编号无效。", "请重新检查目标。");
+                    if (NavigationResult(ticket, c, peer) is { } completed) return new(id, Position, ObjectId: completed);
                     if (_skyReview is not { Approved: true, Observe: true, Viewer: { } bound } progress || progress.Code != ticket ||
                         progress.Peer != peer || bound.Instance != c.Instance || bound.Lease != c.Lease || bound.Channel != c.Channel ||
                         bound.Binding != c.Binding || bound.ViewerWindow != c.ViewerWindow)
                         return new(id, Position, ObjectId: "ended");
-                    return new(id, Position, ObjectId: progress.Paused ? "paused" : "observing");
+                    return new(id, Position, ObjectId: _navigationStop != null ? _navigationStop.IsCancellationRequested ? "releasing" : "executing" :
+                        progress.Paused ? "paused" : progress.Navigation != null ? "armed" : progress.Preview ? "sharing" : "observing");
                 case "sky-review":
                     ExpireSkyReview();
                     // A stale local stop is harmless after automatic expiry or the last poll.
@@ -376,6 +378,7 @@ internal sealed partial class HostState : IDisposable
                     // The pipe epoch scopes this one-way reduction. Never wait for HTTP workers under _gate.
                     if (c.Enabled != false || c.Target is not ("write" or "all"))
                         return Failure(id, "invalid", "mcp", "只能撤销已有授权。", "请选择撤销写权限或关闭访问。");
+                    if (_skyReview?.Navigation != null || c.Target == "all") EndSkyReview("revoked");
                     if (c.Target == "all")
                     {
                         if (McpMode != "off") { McpMode = "off"; Changed("mcp-revoked", null); }
@@ -859,6 +862,7 @@ internal sealed partial class HostState : IDisposable
             if (_mcpMode != "off" && McpExpired)
             {
                 McpMode = "off";
+                EndSkyReview("expired");
                 Changed("mcp-expired", null);
                 StopMcp?.Invoke();
             }

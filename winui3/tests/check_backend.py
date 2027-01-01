@@ -11,7 +11,8 @@ import time
 import tempfile
 import uuid
 
-local_replay = sys.argv[1:2] == ["--local-replay"]
+soak = sys.argv[1:2] == ["--local-soak"]
+local_replay = soak or sys.argv[1:2] == ["--local-replay"]
 if not __debug__ or sys.platform != "win32" or (not local_replay and os.getenv("GITHUB_ACTIONS") != "true"):
     raise SystemExit("Full integration requires Windows Actions. Use --local-replay for the isolated failure fixture.")
 
@@ -663,6 +664,12 @@ def sky_checks(imported):
                 assert sky_reply("result", code) == final
                 assert ask_sky(caller, action="execute", review=code)["result"]["isError"]
                 assert ask_sky(uuid.uuid4().hex, action="result", review=code)["result"]["isError"]
+                second = metadata(**dict(navigation, request=uuid.uuid4().hex))["review"]
+                mode_epoch = call("snapshot")["Position"]["Epoch"]
+                assert call("revoke-mcp", epoch=mode_epoch, Target="write", Enabled=False)["ObjectId"] == "read"
+                assert sky_reply("result", second)["phase"] == "revoked"
+                assert not metadata(action="status")["control"]
+                assert ask_sky(caller, action="execute", review=second)["result"]["isError"]
             close()
             if allow:
                 command.remove("--allow-input")
@@ -1146,7 +1153,82 @@ def local_dispatch_checks(task):
     print("PASS Host rejected older peer, exact workspace image, negative ACK without local launch", flush=True)
 
 
+def isolated_soak(seconds):
+    # No agent, desktop login, input, executable dispatch or external access.
+    boot(False)
+    snap = call("snapshot")["Snapshot"]
+    write("complete-wizard", snap["Revision"], Name="manual", Enabled=True, Version=snap["Profile"]["Version"])
+    close()
+    path = root / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    config.setdefault("rdp", {})["channels"] = [dict(id="test", enabled=True, host="127.0.0.1", user="fixture",
+        name="soak", desktop_width=1280, desktop_height=720, agent_port=23201)]
+    path.write_text(json.dumps(config), encoding="utf-8")
+    command.append("--allow-graphics")
+    boot(False)
+    # Unconnected graphics workers intentionally expire after 60 seconds. Each cycle
+    # gets a fresh worker. Only the host, its start time and the pipe epoch must persist.
+    def surfaces():
+        return call("snapshot")["Snapshot"]["Surfaces"]
+    started = epoch = host_start = None
+    for cycle in range(-5, 51):
+        if cycle > 0:
+            due = started + seconds * cycle / 50
+            while time.perf_counter() < due:
+                if process.poll() is not None:
+                    raise RuntimeError("soak host stopped")
+                time.sleep(min(10, max(0, due - time.perf_counter())))
+        snap = call("snapshot")["Snapshot"]
+        assert not snap["Active"] and not snap["Surfaces"] and not snap["Profile"]["Policy"]["Viewers"]
+        instance = uuid.uuid4()
+        write("surface-prepare", snap["Revision"], op=instance.hex, Name="mstscax_capture", Channel="test",
+              Version=snap["Profile"]["Version"], Enabled=True)
+        view, = until(surfaces, lambda rows: rows and rows[0]["State"] == "ready", 18)
+        target = dict(Instance=str(instance), Channel="test")
+        leases = [dict(target, Lease=str(uuid.uuid4())) for _ in range(1 + cycle % 2)]
+        messages = [dict(lease, Method="surface-mount", Name="observer" if index else None)
+                    for index, lease in enumerate(leases)]
+        messages.append(dict(Method="snapshot"))
+        messages.extend(dict(lease, Method="surface-unmount") for lease in leases)
+        messages.append(dict(Method="snapshot"))
+        before = time.perf_counter_ns()
+        result = subprocess.run([str(client), workspace, "view-requests"], timeout=20, check=True,
+            input="".join(json.dumps(m) + "\n" for m in messages), encoding="utf8", stdout=subprocess.PIPE)
+        elapsed = time.perf_counter_ns() - before
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+        epoch = epoch or replies[0]["Position"]["Epoch"]
+        assert len(replies) == len(messages) and all(not r["Error"] and r["Position"]["Epoch"] == epoch for r in replies)
+        for snap, expected in zip((r["Snapshot"] for r in replies if r.get("Snapshot")), (len(leases), 0), strict=True):
+            surface, = snap["Surfaces"]
+            policy = snap["Profile"]["Policy"]
+            assert policy["HostPid"] == process.pid and policy["Viewers"] == surface["Viewers"] == expected
+            assert surface["State"] == "ready" and surface["Pid"] == view["Pid"] and not snap["Active"]
+        call("surface-close", **target, Enabled=True)
+        until(surfaces, lambda rows: not rows)
+        if cycle < 0:
+            continue
+        code = (f"if (Get-Process -Id {view['Pid']} -ErrorAction SilentlyContinue) {{throw 'orphan'}}; "
+                f"Get-Process -Id {process.pid} -ErrorAction Stop | "
+                "Select-Object Id,HandleCount,PrivateMemorySize64,WorkingSet64,"
+                "@{Name='Threads';Expression={$_.Threads.Count}},@{Name='Start';Expression={$_.StartTime.ToFileTimeUtc()}} | "
+                "ConvertTo-Json -Compress")
+        row = json.loads(subprocess.check_output(["pwsh", "-NoProfile", "-NonInteractive", "-Command", code], timeout=20))
+        host_start = host_start or row["Start"]
+        assert row["Start"] == host_start and row["Id"] == process.pid and min(row["Threads"], row["HandleCount"]) > 0
+        started = started or time.perf_counter()
+        print("SOAK_SAMPLE", json.dumps(dict(cycle=cycle, elapsed=time.perf_counter()-started, client_ns=elapsed,
+              host=row, retired=view["Pid"], viewers=len(leases), epoch=epoch)), flush=True)
+    assert time.perf_counter() - started >= seconds
+    assert not starts.exists()
+    close()
+    print("PASS isolated reopen duration_seconds", seconds, flush=True)
+
+
 try:
+    if soak:
+        assert len(sys.argv) == 4 and sys.argv[3] in ("smoke", "8h")
+        isolated_soak(1 if sys.argv[3] == "smoke" else 28800)
+        raise SystemExit(0)
     if local_replay:
         boot()
         initial = call("snapshot")["Snapshot"]

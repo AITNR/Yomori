@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Text.Json;
 using Yomori.Contracts;
 using Yomori.Services;
 
@@ -8,7 +7,7 @@ namespace Yomori.Backend.Windows;
 public sealed partial class WorkspaceAgent
 {
     public sealed record KeyOutcome(string Delivery, bool Released);
-    public static bool NavigationKey(string? key) => key is "up" or "down" or "left" or "right";
+    public static bool NavigationKey(string? key) => UnifiedInputSession.NavigationKey(key);
 
     // No caller-supplied batch. Bind a fresh hardware frame to the already reviewed window.
     public async Task<KeyOutcome> NavigateAsync(string generation, long adapter, SkyInspection target,
@@ -24,7 +23,6 @@ public sealed partial class WorkspaceAgent
         }
         string? source = null;
         UnifiedInputSession? owner = null;
-        var progress = new AgentWriteProgress(() => { });
         string delivery = "rejected";
         bool released = true;
         async Task<McpReplyFrame> Capture(McpCallFrame call)
@@ -63,18 +61,12 @@ public sealed partial class WorkspaceAgent
                 throw new InvalidOperationException();
             Check();
             owner = new(_server, generation, epoch, "sky", source, stop);
-            if (!await owner.OpenAsync().ConfigureAwait(false)) throw new InvalidOperationException();
             bool Writable() => Live() && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - confirmed.CapturedAtMs is >= 0 and < 1500;
-            if (!Writable()) throw new InvalidOperationException();
-            var result = await owner.ExecuteAsync(JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { key }, ms = 40 } }),
-                1, binding, info.Width, info.Height, info.Width, info.Height, remaining: 1, progress: progress,
-                voiceCurrent: Writable).ConfigureAwait(false);
-            delivery = result.Report is { Statuses: ["succeeded"], Dispatched: 1, Held: 0, Reason: 0 } && progress.Flushed
-                ? "delivered" : progress.Started && owner.ZeroReason == 0 ? "unknown" : "rejected";
+            delivery = await owner.NavigateOnceAsync(key, binding, info.Width, info.Height, Writable).ConfigureAwait(false);
         }
         catch (Exception error)
         {
-            delivery = progress.Started ? "unknown" : "rejected";
+            if (owner != null && delivery != "delivered") delivery = "unknown";
             FailureLog.Write("workspace.navigation", code: error.HResult, localOnly: true);
         }
         finally

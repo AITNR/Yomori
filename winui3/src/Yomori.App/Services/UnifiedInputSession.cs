@@ -199,6 +199,30 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             return (null, "INPUT_UNKNOWN");
         return (new(rows, sent, held, ticks, firstUs, elapsed, reason, attempted, handoff), "");
     }
+    // One reviewed navigation request owns one session, even if the peer loses the reply.
+    private int _navigationUsed;
+    internal static bool NavigationKey(string? key) => key is "up" or "down" or "left" or "right";
+    internal async Task<string> NavigateOnceAsync(string key, string binding, int width, int height, Func<bool> current)
+    {
+        if (scope != "sky" || LocalConsole || Evidence || !NavigationKey(key) || binding.Length != 32 ||
+            !DirectFrameLayout.SupportsSize(width, height) || Interlocked.Exchange(ref _navigationUsed, 1) != 0)
+            return "rejected";
+        var progress = new AgentWriteProgress(() => { });
+        try
+        {
+            if (!current() || !await OpenAsync().ConfigureAwait(false) || !current()) return "rejected";
+            var result = await ExecuteAsync(JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { key }, ms = 40 } }),
+                1, binding, width, height, width, height, remaining: 1, progress: progress, voiceCurrent: current).ConfigureAwait(false);
+            if (progress.Flushed && result.Report is { Held: 0 } report && report.MatchedPrefix([1]) == 1)
+                return "delivered";
+            return progress.Started && ZeroReason == 0 ? "unknown" : "rejected";
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("workspace.navigation-write", code: error.HResult, localOnly: true);
+            return progress.Started ? "unknown" : "rejected";
+        }
+    }
     internal static async Task<bool> VerifyIdleAsync(AgentSessionServer server, string generation, int epoch)
     {
         var probe = await server.CallMcpAsync(generation, new McpCallFrame { Op = "input_idle_v1" },

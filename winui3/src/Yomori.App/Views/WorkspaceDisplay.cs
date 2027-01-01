@@ -61,8 +61,10 @@ internal sealed partial class WorkspaceDisplay : Window
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
             var inspect = new Button { Content = "检查 Skydive 目标" };
-            ToolTipService.SetToolTip(inspect, "只检查副会话前台程序和窗口尺寸，不共享画面或控制权。");
+            ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张缩略图或允许一次方向键需单独确认。");
             bar.Children.Add(inspect);
+            var navigationStatus = new TextBlock { VerticalAlignment = VerticalAlignment.Center };
+            bar.Children.Add(navigationStatus);
             Guid? observation = null;
             int focus = 0;
             async Task RevokeAsync(Guid ticket)
@@ -88,7 +90,26 @@ internal sealed partial class WorkspaceDisplay : Window
                         var state = await _tiles[0].SkyProgressAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket);
                         if (_closed || observation != ticket) return;
                         if (state == "ended") break;
-                        inspect.Content = state == "paused" ? "已暂停，点击停止核对" : "停止限时核对";
+                        if (state is "delivered_released" or "rejected" or "release_unknown" or "unknown")
+                        {
+                            navigationStatus.Text = state switch
+                            {
+                                "delivered_released" => "方向键已投递，控制已释放。",
+                                "rejected" => "方向键未投递。",
+                                "release_unknown" => "释放未确认，请核对远端按键。",
+                                _ => "投递结果不明，请勿重试。"
+                            };
+                            break;
+                        }
+                        inspect.Content = state switch
+                        {
+                            "armed" => "撤销方向键授权",
+                            "executing" => "停止并释放输入",
+                            "releasing" => "等待释放回执",
+                            "sharing" => "撤销图片共享",
+                            "paused" => "已暂停，点击停止核对",
+                            _ => "停止限时核对"
+                        };
                     }
                     catch (Exception error)
                     {
@@ -160,7 +181,8 @@ internal sealed partial class WorkspaceDisplay : Window
                             if (observe && decision == ContentDialogResult.Primary)
                             {
                                 observation = ticket;
-                                inspect.Content = "停止限时核对";
+                                navigationStatus.Text = "";
+                                inspect.Content = navigation != null ? "撤销方向键授权" : preview ? "撤销图片共享" : "停止限时核对";
                             }
                             await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
                                 decision == ContentDialogResult.Primary, preview, navigation);
