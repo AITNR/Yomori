@@ -11,16 +11,18 @@ internal sealed partial class HostState
     private bool VideoAvailable() => _videoDrain == null || _videoDrain.IsCompletedSuccessfully;
     private async Task<Reply> OpenLocalLiveAsync(Guid id, Command c, int peer, CancellationToken ct)
     {
-        Reply Denied() => Failure(id, "denied", "sky", "实时窗口确认已过期或不匹配。", "请在原直传窗口重新核对目标。");
+        Reply Denied() => Failure(id, "denied", "sky", "实时画面确认已过期或不匹配。", "请在原直传窗口重新核对目标和控制模式。");
         ExpireSkyReview();
         if (_skyReview is not { LocalLive: true, Approved: false, Viewer: { } viewer } review ||
-            c.Operation != Guid.Empty || c.Enabled != true || c.Name != "confirm-live-video" || peer != review.Peer ||
-            c.Target != review.Code.ToString("N") || c.Instance != viewer.Instance || c.Lease != viewer.Lease ||
-            c.Binding != viewer.Binding || c.ViewerWindow != viewer.ViewerWindow || c.Channel != viewer.Channel ||
-            c.Version != viewer.Version || c.Version != _config.Version) return Denied();
-        if (review.Delegated && (c.Child == null || !Guid.TryParseExact(c.Child, "N", out var op) ||
-            !_delegation.Approve(op, review.Code)) || !review.Delegated && c.Child != null) return Denied();
-        var approved = _skyReview = review with { Approved = true, Started = Environment.TickCount64 };
+            peer != review.Peer || viewer.Version != _config.Version || ct.IsCancellationRequested ||
+            c != new Command("sky-live-open", Name: c.Name, Enabled: true, Target: review.Code.ToString("N"),
+                Channel: viewer.Channel, Instance: viewer.Instance, Lease: viewer.Lease, Binding: viewer.Binding,
+                ViewerWindow: viewer.ViewerWindow, Version: viewer.Version, Child: review.Delegated ? c.Child : null) ||
+            !WorkspaceDelegation.TryConfirmation(c.Name, AllowInput, _config.SkyPreferences.Control, out var mode))
+            return Denied();
+        if (review.Delegated && (!MayDelegate || !Guid.TryParseExact(c.Child, "N", out var op) ||
+            c.Child != op.ToString("N") || !_delegation.Approve(op, review.Code, mode))) return Denied();
+        var approved = _skyReview = review with { Approved = true, Started = Environment.TickCount64, ControlMode = mode };
         // A long confirmation dialog must not count as a missed live heartbeat.
         approved.BeginContact();
         var (_, failed) = await VideoStatusAsync(approved, ct);
@@ -60,23 +62,38 @@ internal sealed partial class HostState
         var stream = review.Code.ToString("N");
         if (_videoPipe != null) return (_videoPipe.Status(stream), false);
         if (_videoOpening != null) return (new { stream, phase = "opening" }, false);
-        if (review is not { Viewer: { } viewer, Generation: { } generation, Reference: { } reference, View: { } target } ||
+        if (review is not { Viewer: { } viewer, Generation: { } generation, View: { Width: > 0, Height: > 0 } target } ||
+            string.IsNullOrWhiteSpace(target.Program) ||
+            (review.Desktop ? !review.LocalLive || review.Reference != null || target.Program != "Yomori.SessionDesktop"
+                : string.IsNullOrWhiteSpace(review.Reference) ||
+                    string.Equals(target.Program.Trim(), "Yomori.SessionDesktop", StringComparison.OrdinalIgnoreCase)) ||
             _agent?.All.SingleOrDefault(a => a.Channel == viewer.Channel) is not { } agent ||
             !_gpu.TryGetValue(viewer.Channel!, out var gpu) || gpu.ActiveAdapter == 0 ||
             !_inspecting.Add(viewer.Instance)) return Denied();
-        var adapter = gpu.ActiveAdapter;
+        var adapter = review.LocalLive ? review.LiveAdapter : gpu.ActiveAdapter;
         var opening = _videoOpening = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool Current() => ReferenceEquals(Volatile.Read(ref _skyReview), review) &&
             Environment.TickCount64 - review.Started >= 0 && Environment.TickCount64 - review.Started < review.Lifetime &&
             !review.ContactLost() && !ShuttingDown &&
-            gpu.ActiveAdapter == adapter && gpu.View.Binding == viewer.Binding &&
+            (review.ControlMode == null || AllowInput && _config.SkyPreferences.Control) &&
+            (!review.Delegated || SkyConfigured && McpMode == "write" && _delegation.Running(review.Code)) &&
+            !gpu.Retiring && gpu.Lease == viewer.Lease && gpu.ActiveAdapter == adapter && gpu.View.Binding == viewer.Binding &&
             ManualInput.Focused(viewer.ViewerWindow ?? 0, review.Peer);
         WorkspaceAgent.VideoPipe? opened = null;
         _gate.Release();
         try
         {
-            opened = await agent.OpenVideoAsync(review.ReaderPid, review.ReaderStarted, generation, adapter, target,
-                reference, Current, (int)(review.Lifetime - (Environment.TickCount64 - review.Started)), ct);
+            var remaining = (int)(review.Lifetime - (Environment.TickCount64 - review.Started));
+            if (review.Delegated) remaining = Math.Min(remaining, _delegation.RemainingMilliseconds(review.Code));
+            // An expired offer must follow the normal opening cleanup without contacting the agent.
+            if (remaining > 0)
+            {
+                opened = review.Desktop
+                    ? await agent.OpenDesktopVideoAsync(review.ReaderPid, review.ReaderStarted, generation, adapter, target,
+                        Current, remaining, ct)
+                    : await agent.OpenVideoAsync(review.ReaderPid, review.ReaderStarted, generation, adapter, target,
+                        review.Reference!, Current, remaining, ct);
+            }
         }
         catch (WorkspaceAgent.VideoReleaseException error)
         {

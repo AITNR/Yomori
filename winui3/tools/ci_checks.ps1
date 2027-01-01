@@ -1,5 +1,9 @@
 # No ci-build / ci-publish / agent target inputs. Only this lane writes the test project outputs.
 $ErrorActionPreference = 'Stop'
+# The parallel publish lane owns the server/client outputs. Check only sources here.
+python -B winui3/tests/test_modular_host_delivery.py
+if ($LASTEXITCODE -ne 0) { throw '独立工作区交付前检查失败' }
+
 $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR = Join-Path $env:RUNNER_TEMP 'task-log-model-preview-20261213'
 New-Item -ItemType Directory -Force -Path $env:YOMORI_TASK_LOG_PACKAGE_TEST_DIR | Out-Null
 $release = 'https://github.com/AITNR/Yomori/releases/download/task-log-model-preview-20261213'
@@ -14,7 +18,9 @@ foreach ($name in 'yomori-minimind3-q4_0-preview-20261213.zip', 'yomori-vulkan-i
 foreach ($project in @(
     'DailyOrchestrationChecks', 'RunnerMemoryChecks', 'DiagnosticChecks', 'HomeBannerPickerChecks',
     'Yomori.LogChecks', 'DecodeChecks', 'ProcessHelperChecks', 'NotificationChecks', 'AgentWindowChecks',
-    'WorkspaceFrameReaderChecks', 'WorkspaceDelegationChecks', 'WorkspaceSkyConsoleChecks'
+    'WorkspaceFrameReaderChecks', 'WorkspaceDelegationChecks', 'WorkspaceSkyConsoleChecks',
+    'WorkspaceLiveControlChecks', 'WorkspaceLiveWindowChecks', 'WorkspaceDesktopChecks',
+    'HostLiveControlChecks', 'WorkspaceMirrorCredentialChecks'
 )) {
     Write-Host "开始回归：$project"
     $timer = [Diagnostics.Stopwatch]::StartNew()

@@ -57,6 +57,7 @@ internal static class Program
             released++;
         });
         var host = new LocalFramePipe(Environment.ProcessId, Started, pump, Stop);
+        long lastSequence = 0, lastCapturedAtMs = 0;
         string[] names = [Prefix + Id(), Prefix + Id()];
         var status = Status(host.Name, host.Secret);
         var serve = host.RunAsync(names[0], names[1]);
@@ -72,10 +73,13 @@ internal static class Program
                     Check(frame.ResourceName == names[frame.Slot] && frame.Width == 640 && frame.Height == 360 &&
                         frame.AdapterLuid == -42 && frame.CapturedAtMs <= Now && frame.Sequence > 0 && frame.Version > 0);
                     Check(!frame.ToString()!.Contains(frame.ResourceName, StringComparison.Ordinal));
+                    lastSequence = frame.Sequence;
+                    lastCapturedAtMs = frame.CapturedAtMs;
                     await Task.Delay(8, ct);
                     Check(host.Returned == i);
                 }, Stop);
-                Check(host.Returned == i + 1);
+                Check(host.Returned == i + 1 && host.HasReturned(lastSequence, lastCapturedAtMs) &&
+                    !host.HasReturned(lastSequence, lastCapturedAtMs + 1));
             }
             host.Stop();
         }

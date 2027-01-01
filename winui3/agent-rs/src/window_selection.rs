@@ -69,6 +69,8 @@ pub(super) fn pump() {
 #[derive(Clone, Debug)]
 pub(super) struct Life {
     valid: Arc<AtomicBool>,
+    // Only a private control clone carries the pipe's revocation and deadline.
+    live: Option<(Arc<AtomicBool>, Instant)>,
     explicit: bool,
     dpi: u32,
 }
@@ -96,13 +98,19 @@ impl Life {
         }
         Ok(Self {
             valid,
+            live: None,
             explicit,
             dpi,
         })
     }
+    fn live_revoked(&self) -> bool {
+        self.live.as_ref().is_some_and(|(revoked, until)| {
+            revoked.load(Ordering::Acquire) || Instant::now() >= *until || !self.valid.load(Ordering::Acquire)
+        })
+    }
     pub(super) fn check(&self, h: isize) -> Result<(), String> {
         pump();
-        if !self.valid.load(Ordering::Acquire) { return Err("WINDOW_LIFETIME_CHANGED".into()); }
+        if !self.valid.load(Ordering::Acquire) || self.live_revoked() { return Err("WINDOW_LIFETIME_CHANGED".into()); }
         let dpi = unsafe { GetDpiForWindow(h) };
         if dpi != self.dpi {
             let stage = if dpi == 0 { "window_query_dpi" } else { "window_dpi_changed" };
@@ -221,14 +229,25 @@ impl Registry {
             }
         }
         pump();
+        self.prune(Instant::now());
+        Ok(())
+    }
+    pub(super) fn prune(&mut self, now: Instant) {
         self.identities.retain(|_, (b, _, _)| b.life.as_ref().is_some_and(|l| l.valid.load(Ordering::Acquire)));
         self.refs.retain(|_, (t, b)| {
-            t.elapsed() < Duration::from_secs(30)
+            now.saturating_duration_since(*t) < Duration::from_secs(30)
                 && b.life
                     .as_ref()
                     .is_some_and(|l| l.valid.load(Ordering::Acquire))
         });
-        Ok(())
+    }
+    #[cfg(test)]
+    pub(super) fn seed_reference(&mut self, key: &str, age: Duration) -> BoundWindow {
+        let mut target = BoundWindow::fixture();
+        target.life = Some(Life { valid: Arc::new(AtomicBool::new(true)), live: None, explicit: true, dpi: 96 });
+        self.refs.insert(key.into(), (Instant::now() - age, target.clone()));
+        self.prune(Instant::now());
+        target
     }
     fn candidates(&mut self, exe: &str, explicit: bool) -> Result<Vec<BoundWindow>, String> {
         self.prepare()?;
@@ -290,6 +309,15 @@ impl Registry {
     }
 }
 impl BoundWindow {
+    pub(super) fn original_window_alive(&self) -> bool {
+        self.life.as_ref().is_some_and(|l| l.explicit && l.valid.load(Ordering::Acquire))
+    }
+    pub(super) fn bind_live_window(&mut self, revoked: Arc<AtomicBool>, until: Instant) -> Result<(), String> {
+        let life = self.life.as_mut().filter(|l| l.explicit && l.live.is_none()).ok_or("WINDOW_NOT_TRACKED")?;
+        life.live = Some((revoked, until));
+        Ok(())
+    }
+    pub(crate) fn live_revoked(&self) -> bool { self.life.as_ref().is_some_and(Life::live_revoked) }
     pub(super) fn identity(&self) -> Result<(), String> {
         self.identity_for(false)
     }
@@ -412,7 +440,7 @@ mod fullscreen;
 fn activation_preserves_only_live_selectors_without_renewal() {
     let mut frames = WindowFrames::default();
     let mut original = BoundWindow::fixture();
-    let life = || Life { valid: Arc::new(AtomicBool::new(true)), explicit: true, dpi: 96 };
+    let life = || Life { valid: Arc::new(AtomicBool::new(true)), live: None, explicit: true, dpi: 96 };
     original.life = Some(life());
     let issued = Instant::now() - Duration::from_secs(12);
     let reg = &mut frames.selection;

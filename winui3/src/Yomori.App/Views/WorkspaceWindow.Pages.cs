@@ -17,18 +17,20 @@ internal sealed partial class WorkspaceWindow
             existing.Activate();
             return Task.CompletedTask;
         }
-        var epoch = View.Position.Epoch;
-        var page = new Views.ChannelsPage(View, async command =>
+        var page = new Views.ChannelsPage(View, async (basis, command) =>
         {
-            if (_busy || !_connected || _unconfirmed.HasValue || _closed.IsCancellationRequested || epoch != View.Position.Epoch)
-                return "当前后台不可用或有待确认操作。请回工作区核对后再试。";
+            if (_busy || !_connected || _unconfirmed.HasValue || _closed.IsCancellationRequested ||
+                basis.Position.Epoch != View.Position.Epoch || basis.Revision != View.Revision || basis.Profile?.Version != View.Profile?.Version)
+                return (false, "当前后台不可用或配置已变化。请回工作区核对后再试。");
+            bool applied = false;
             await GuardAsync(async () =>
             {
                 if (command.Method == "snapshot") await RefreshAsync();
                 else await SendAsync(command);
+                applied = true;
                 _message.Text = command.Method == "snapshot" ? "已刷新通道状态。" : "已保存工作区通道设置。";
             });
-            return _message.Text;
+            return (applied, _message.Text);
         }) { RequestedTheme = ((FrameworkElement)Content).RequestedTheme };
         var window = new Window { Title = $"Yomori · 工作区 {_id:N} · 通道管理", Content = page };
         window.Closed += (_, _) => { _pages.Remove("channels"); _channelPage = null; };
@@ -202,6 +204,14 @@ internal sealed partial class WorkspaceWindow
 
     private void CloseWorkspacePages()
     {
-        foreach (var window in _pages.Values.ToArray()) window.Close();
+        foreach (var (key, window) in _pages.ToArray())
+        {
+            if (key == "channels" && !_closed.IsCancellationRequested && _channelPage?.EditingChannel == true)
+            {
+                _channelPage.SetWorkspaceWritable(false);
+                continue;
+            }
+            window.Close();
+        }
     }
 }

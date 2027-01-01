@@ -21,12 +21,19 @@ internal sealed partial class WorkspaceDelegation
         internal Guid Operation { get; } = Guid.NewGuid();
         internal Guid StartRequest { get; } = start.Key;
         internal byte[] Fingerprint { get; } = start.Fingerprint();
-        internal Target? Target { get; private set; } = target;
+        private volatile Target? _target = target;
+        internal Target? Target => _target;
         internal long Started { get; } = now;
-        internal long LastContact { get; set; } = now;
+        private long _lastContact = now;
+        internal long LastContact
+        {
+            get => Volatile.Read(ref _lastContact);
+            set => Volatile.Write(ref _lastContact, value);
+        }
         internal long Finished { get; private set; }
         internal bool Terminal { get; private set; }
-        internal string Phase { get; private set; } = Pending;
+        private volatile string _phase = Pending;
+        internal string Phase => _phase;
 
         private readonly string _strategy = start.Strategy;
         private readonly HashSet<Guid> _used = [];
@@ -40,10 +47,11 @@ internal sealed partial class WorkspaceDelegation
         internal Instruction? Preview() => Phase == Pending && _draft != null
             ? new(Operation, _request, _draft, _strategy) : null;
 
-        internal bool Approve()
+        internal bool Approve(string? controlMode)
         {
-            if (Phase != Pending) return false;
-            Phase = "running";
+            if (Phase != Pending || controlMode != null && (controlMode is not ("absolute" or "relative") ||
+                _strategy != "auto" && _strategy != controlMode)) return false;
+            _phase = "running";
             _instruction = "queued";
             _cursor++;
             return true;
@@ -97,7 +105,7 @@ internal sealed partial class WorkspaceDelegation
         {
             if (Phase != "running" && !(local && Phase == "paused" && !_localPause)) return false;
             DropDraft();
-            Phase = "paused";
+            _phase = "paused";
             _localPause = local;
             _cursor++;
             return true;
@@ -106,7 +114,7 @@ internal sealed partial class WorkspaceDelegation
         internal bool Resume(bool local)
         {
             if (Phase != "paused" || _localPause && !local) return false;
-            Phase = "running";
+            _phase = "running";
             _localPause = false;
             _cursor++;
             return true;
@@ -115,9 +123,9 @@ internal sealed partial class WorkspaceDelegation
         internal void Finish(string phase, long now)
         {
             DropDraft();
-            Target = null;
+            _target = null;
             _used.Clear();
-            Phase = phase;
+            _phase = phase;
             Terminal = true;
             Finished = now;
             _cursor++;

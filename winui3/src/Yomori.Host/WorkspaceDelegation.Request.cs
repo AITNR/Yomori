@@ -6,6 +6,8 @@ namespace Yomori.Host;
 
 internal sealed partial class WorkspaceDelegation
 {
+    internal static string[] Strategies(bool input) => input ? ["auto", "absolute", "relative"] : ["auto"];
+
     // WorkspaceMcp validates the exact lower-case caller header before passing its Guid.
     // Neither the caller nor a local binding is ever accepted from the JSON body.
     private sealed record Request(string Action, Guid Operation, Guid Key, Guid Ticket,
@@ -17,7 +19,7 @@ internal sealed partial class WorkspaceDelegation
         internal byte[] Fingerprint() => SHA256.HashData(Encoding.UTF8.GetBytes(
             string.Join('\0', Ticket.ToString("N"), Channel, Scope, Strategy, Text)));
 
-        internal static Request? Parse(JsonElement args)
+        internal static Request? Parse(JsonElement args, bool input)
         {
             if (args.ValueKind != JsonValueKind.Object) return null;
             var fields = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -42,8 +44,8 @@ internal sealed partial class WorkspaceDelegation
             {
                 "status" or "targets" => fields.Count == 1,
                 "start" => fields.Count == 7 && request.Key != Guid.Empty && request.Ticket != Guid.Empty &&
-                    request.Channel.Length is > 0 and <= 128 && request.Scope is "window" or "desktop" &&
-                    request.Strategy is "auto" or "absolute" or "relative" && request.Text.Length != 0,
+                    request.Channel.Length is > 0 and <= 64 && request.Scope is "window" or "desktop" &&
+                    Strategies(input).Contains(request.Strategy) && request.Text.Length != 0,
                 "instruct" => fields.Count == 4 && request.Operation != Guid.Empty && request.Key != Guid.Empty &&
                     request.Text.Length is > 0 and <= 256,
                 "progress" or "result" or "pause" or "resume" or "stop" or "handoff" =>

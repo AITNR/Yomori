@@ -18,8 +18,29 @@ internal sealed partial class WorkspaceDelegation(Func<long>? clock = null)
     private readonly Func<long> _clock = clock ?? (() => Environment.TickCount64);
     private readonly Dictionary<Guid, (Guid Caller, Target Target)> _tickets = [];
     private readonly List<Run> _history = [];
-    private Run? _active;
-    private bool _revoked;
+    private volatile Run? _active;
+    private volatile bool _revoked;
+
+    // Called outside the host gate. Never expire, renew or follow a replacement run.
+    // Read the caller heartbeat before sampling the clock.
+    internal bool Running(Guid review) => RemainingMilliseconds(review) > 0;
+
+    internal int RemainingMilliseconds(Guid review)
+    {
+        var run = _active;
+        if (review == Guid.Empty || run == null || run.Target?.Binding != review) return 0;
+        var remaining = RemainingMilliseconds(run.Started, run.LastContact, _clock());
+        return run.Phase == "running" && ReferenceEquals(run, _active) && !_revoked ? remaining : 0;
+    }
+
+    // Heartbeats keep the caller present but cannot extend the original start deadline.
+    private static int RemainingMilliseconds(long started, long lastContact, long now)
+    {
+        const int lifetime = 120_000;
+        var elapsed = unchecked(now - started);
+        if (unchecked(now - lastContact) is < 0 or >= 15_000 || elapsed is < 0 or >= lifetime) return 0;
+        return lifetime - (int)elapsed;
+    }
 
     internal Guid ActiveOperation => _active?.Operation ?? Guid.Empty;
     internal Target? ActiveTarget => _active?.Target;
@@ -44,16 +65,15 @@ internal sealed partial class WorkspaceDelegation(Func<long>? clock = null)
         _history.RemoveAll(run => run.Terminal && unchecked(now - run.Finished) is < 0 or >= 120_000);
         foreach (var ticket in _tickets.Where(pair => !pair.Value.Target.Fresh(now)).Select(pair => pair.Key).ToArray())
             _tickets.Remove(ticket);
-        if (_active is { } run && (unchecked(now - run.LastContact) is < 0 or >= 15_000 ||
-            unchecked(now - run.Started) is < 0 or >= 120_000 ||
+        if (_active is { } run && (RemainingMilliseconds(run.Started, run.LastContact, now) == 0 ||
             run.Phase == Pending && !run.Target!.Fresh(now))) End(run, "expired", now);
     }
 
     // targets is the trusted current set, including the active binding even when busy.
     // available gates new work only. Null means deny, with no argument or owner details.
-    internal object? Execute(Guid caller, JsonElement args, IReadOnlyList<Target> targets, bool available = true)
+    internal object? Execute(Guid caller, JsonElement args, IReadOnlyList<Target> targets, bool available = true, bool input = false)
     {
-        if (_revoked || caller == Guid.Empty || Request.Parse(args) is not { } request) return null;
+        if (_revoked || caller == Guid.Empty || Request.Parse(args, input) is not { } request) return null;
         var now = _clock();
         Expire(now);
         bool Current(Target target) => targets.Any(item => item.Binding == target.Binding &&
@@ -73,7 +93,7 @@ internal sealed partial class WorkspaceDelegation(Func<long>? clock = null)
                 foreach (var item in targets)
                 {
                     if (item.Binding == Guid.Empty || !item.Fresh(now) || item.Scope is not ("window" or "desktop") ||
-                        string.IsNullOrWhiteSpace(item.Channel) || item.Channel.Length > 128 || item.Channel.Any(char.IsControl)) continue;
+                        string.IsNullOrWhiteSpace(item.Channel) || item.Channel.Length > 64 || item.Channel.Any(char.IsControl)) continue;
                     var ticket = Guid.NewGuid();
                     _tickets.Add(ticket, (caller, item));
                     choices.Add(new { channel = item.Channel, target = ticket.ToString("N"), scope = item.Scope,

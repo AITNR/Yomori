@@ -95,7 +95,7 @@ internal sealed partial class WorkspaceWindow
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         if (!int.TryParse(minutes.Text, out var value) || value is < 1 or > 1440)
             throw new InvalidOperationException("请输入 1 至 1440 之间的整数。");
-        await ReadAsync(new("limit-mcp", Seconds: value * 60), epoch);
+        await SendSessionCommandAsync(new("limit-mcp", Seconds: value * 60), epoch);
         await RefreshAsync();
     }
     private async Task RevokeMcpAsync(bool all)
@@ -103,7 +103,7 @@ internal sealed partial class WorkspaceWindow
         var epoch = View.Position.Epoch;
         var action = all ? "关闭 MCP 访问" : "将 MCP 改为只读";
         if (!await ConfirmGraphicsAsync(action + "？", "仅影响本次启动的工作区后台，已受理任务不会停止。恢复权限需要重启后台并重新授权。")) return;
-        await ReadAsync(new("revoke-mcp", Target: all ? "all" : "write", Enabled: false), epoch);
+        await SendSessionCommandAsync(new("revoke-mcp", Target: all ? "all" : "write", Enabled: false), epoch);
         await RefreshAsync();
         _message.Text = View.Position.Epoch == epoch ? "已" + action + "。" : "后台已重启，请检查当前权限。";
     }

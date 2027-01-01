@@ -8,16 +8,18 @@ public sealed partial class WorkspaceAgent
 {
     public sealed class VideoReleaseException(Exception inner) : Exception("无法核对只读视频释放。", inner);
 
-    public sealed class VideoPipe
+    public sealed partial class VideoPipe
     {
         private readonly LocalFramePipe _pipe;
         private readonly CancellationTokenSource _stop;
         private readonly long _serverStarted;
-        internal VideoPipe(LocalFramePipe pipe, CancellationTokenSource stop, long serverStarted)
+        private readonly Action? _retireWindow;
+        internal VideoPipe(LocalFramePipe pipe, CancellationTokenSource stop, long serverStarted, Action? retireWindow = null)
         {
             _pipe = pipe;
             _stop = stop;
             _serverStarted = serverStarted;
+            _retireWindow = retireWindow;
         }
         internal async Task Serve(string first, string second)
         {
@@ -27,7 +29,12 @@ public sealed partial class WorkspaceAgent
         }
         public bool Ended => _pipe.Completion.IsCompleted;
         public Task Completion => _pipe.Completion;
-        public void Stop() => _pipe.Stop();
+        public void Stop()
+        {
+            _retireWindow?.Invoke();
+            _pipe.Stop();
+        }
+        public bool HasReturned(long sequence, long capturedAtMs) => _pipe.HasReturned(sequence, capturedAtMs);
         public SkyLivePipe LocalReader()
         {
             if (Ended || _pipe.Connected || _pipe.Origin is not { } source) throw new InvalidOperationException();
@@ -60,12 +67,14 @@ public sealed partial class WorkspaceAgent
         var stop = new CancellationTokenSource(milliseconds);
         using var opening = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, wait);
         string? binding = null;
+        WindowOrigin? origin = null;
         DirectFrameSlot? slot = null;
         DirectFrameSlot.BufferedPair? pair = null;
         WindowFrameProducer? producer = null;
         ReadOnlyFramePump? pump = null;
         async Task Release()
         {
+            if (origin != null) RetireWindow(origin);
             try { if (producer != null) await producer.DisposeAsync(); }
             finally
             {
@@ -79,20 +88,11 @@ public sealed partial class WorkspaceAgent
         }
         try
         {
-            var (info, _, videoEpoch) = await _server.CaptureGpuAsync(new McpCallFrame { Op = "gpu_video_info", Button = "observe",
-                Text = reference, ProcessExe = target.Program, Key = adapter.ToString(CultureInfo.InvariantCulture) },
-                generation, opening.Token, epoch, validateReply: r =>
-                {
-                    // CaptureGpuAsync may observe cancellation immediately after the agent reserved the source.
-                    binding = r.WindowBinding;
-                    FrameReplyValidation.CheckProbe(r, adapter, true, 0, 0);
-                }, drainObservation: true);
-            binding = info.WindowBinding;
-            bool Valid() => !stop.IsCancellationRequested && authorized() && GpuCurrent(generation) &&
-                _server.CaptureEpoch(generation) == epoch && _server.VideoEpoch(generation) == videoEpoch;
-            if (!Valid() || !info.Ok || info.DeliveryUncertain || info.Width != target.Width || info.Height != target.Height ||
-                binding is not { Length: 32 }) throw new InvalidOperationException();
-            var source = new ReadOnlyFrameBuffer.Source(Channel, generation, videoEpoch, binding, adapter, target.Width, target.Height);
+            // Record the reservation even if cancellation races the agent's reply.
+            origin = await ReserveWindowAsync(generation, epoch, adapter, target, reference, authorized, milliseconds,
+                stop, opening.Token, value => binding = value);
+            bool Valid() => ReferenceEquals(Volatile.Read(ref _windowOrigin), origin) && origin.Current();
+            var source = new ReadOnlyFrameBuffer.Source(Channel, generation, origin.VideoEpoch, origin.Binding, adapter, target.Width, target.Height);
             var key = new WindowFrameFanout.Key(source, sid, target.Program);
             slot = new DirectFrameSlot(adapter, target.Width, target.Height, _target.Account, "publisher-d3d11", null, Channel);
             pair = slot.CreatePair();
@@ -103,11 +103,7 @@ public sealed partial class WorkspaceAgent
             async Task<ReadOnlyFrameBuffer.Frame> Capture(CancellationToken ct)
             {
                 var frame = await video.NextAsync(ct);
-                if (!frame.IsIdle)
-                {
-                    var foreground = await InspectForegroundAsync(generation, ct, reference);
-                    if (!Valid() || foreground.View != target || foreground.Reference != reference) throw new InvalidOperationException();
-                }
+                await CheckWindowAsync(origin, generation, ct, authorized);
                 return frame;
             }
             producer = new WindowFrameProducer(key, TimeProvider.System, stop.Token,
@@ -118,7 +114,7 @@ public sealed partial class WorkspaceAgent
             opening.Token.ThrowIfCancellationRequested();
             if (!Valid() || CheckVideoReader(pid) != started) throw new InvalidOperationException();
             var pipe = new LocalFramePipe(pid, started, pump, stop.Token, diagnostic) { Origin = source };
-            var result = new VideoPipe(pipe, stop, serverStarted);
+            var result = new VideoPipe(pipe, stop, serverStarted, () => RetireWindow(origin));
             _ = result.Serve(first, second);
             return result;
         }

@@ -22,16 +22,16 @@ internal static class Program
         internal Target[] Targets;
         internal Guid Operation;
         internal readonly Guid Key = Guid.NewGuid();
-        internal Fixture(string scope = "window")
+        internal Fixture(string scope = "window", Func<long>? clock = null)
         {
-            State = new(() => Now);
+            State = new(clock ?? (() => Now));
             Targets = [new("test", scope, Binding, Now)];
         }
 
         internal JsonElement? Try(object input, Guid? caller = null, bool available = true)
         {
             var args = input is JsonElement json ? json : JsonSerializer.SerializeToElement(input);
-            var value = State.Execute(caller ?? Caller, args, Targets, available);
+            var value = State.Execute(caller ?? Caller, args, Targets, available, input: true);
             if (value == null) return null;
             var result = JsonSerializer.SerializeToElement(value);
             var raw = result.GetRawText();
@@ -292,6 +292,149 @@ internal static class Program
             "listener replacement must not inherit grants");
     }
 
+    private static void ControlApproval()
+    {
+        Check(WorkspaceDelegation.Strategies(false).SequenceEqual(["auto"]) &&
+            WorkspaceDelegation.Strategies(true).SequenceEqual(["auto", "absolute", "relative"]), "declared strategies");
+        foreach (var input in new[] { false, true })
+        foreach (var control in new[] { false, true })
+        {
+            Check(WorkspaceDelegation.TryConfirmation("confirm-live-video", input, control, out var readOnly) &&
+                readOnly == null, "observation cannot grant input");
+            foreach (var mode in new[] { "absolute", "relative" })
+            {
+                var ok = WorkspaceDelegation.TryConfirmation("confirm-live-" + mode, input, control, out var approved);
+                Check(ok == (input && control) && approved == (ok ? mode : null), "both input gates required");
+            }
+        }
+        foreach (var invalid in new string?[] { null, "", "confirm-live-auto", "confirm-live-Absolute", "absolute" })
+            Check(!WorkspaceDelegation.TryConfirmation(invalid, true, true, out var denied) && denied == null,
+                "unknown approvals fail closed");
+
+        foreach (var scope in new[] { "window", "desktop" })
+        foreach (var strategy in WorkspaceDelegation.Strategies(true))
+        foreach (var mode in new string?[] { null, "absolute", "relative", "auto" })
+        {
+            var f = new Fixture(scope);
+            var ticket = f.Ticket();
+            var start = f.Start(ticket, strategy);
+            if (strategy != "auto")
+                Check(f.State.Execute(f.Caller, JsonSerializer.SerializeToElement(start), f.Targets) == null,
+                    "explicit control not offered without input");
+            f.Begin(start);
+            Check(!f.State.Running(f.Binding), "pending request cannot write");
+            var match = mode == null || mode is "absolute" or "relative" && (strategy == "auto" || strategy == mode);
+            Check(f.State.Approve(f.Operation, f.Binding, mode) == match, "approval respects requested strategy");
+            if (!match) Check(!f.State.Running(f.Binding) && f.State.Approve(f.Operation, f.Binding),
+                "mismatched control keeps observation available");
+        }
+    }
+
+    private static void WriterLease()
+    {
+        var f = new Fixture();
+        f.Run();
+        var state = f.State;
+        Check(state.Running(f.Binding) && !state.Running(Other) && !state.Running(Guid.Empty), "writer binding");
+        f.Now += 14_999;
+        Check(state.Running(f.Binding), "writer before timeout");
+        f.Now++;
+        Check(!state.Running(f.Binding) && state.ActivePhase == "running" && state.ActiveOperation == f.Operation,
+            "writer neither renews nor expires the caller");
+        state.Expire();
+        Check(state.TerminalPhase(f.Operation) == "expired", "host expires after read-only callback");
+
+        f = new Fixture("desktop");
+        f.Run();
+        f.Send(f.Op("pause"));
+        Check(!f.State.Running(f.Binding), "paused writer");
+        f.Send(f.Op("resume"));
+        Check(f.State.Running(f.Binding), "resumed writer");
+        for (var i = 1; i < 12; i++)
+        {
+            f.Now += 10_000;
+            f.Send(f.Op("progress"));
+            Check(f.State.Running(f.Binding), "current caller heartbeat");
+        }
+        f.Now += 10_000;
+        Check(!f.State.Running(f.Binding) && f.State.ActivePhase == "running", "hard deadline despite heartbeat");
+
+        f = new Fixture();
+        f.Run();
+        f.Send(f.Op("stop"));
+        f.Targets = [f.Targets[0] with { Binding = Other }];
+        f.Send(f.Start(f.Ticket(), key: Guid.NewGuid()));
+        Check(f.State.Approve(f.State.ActiveOperation, Other) && f.State.Running(Other) && !f.State.Running(f.Binding),
+            "old writer cannot follow replacement");
+        f.State.Revoke();
+        Check(!f.State.Running(Other), "revoked writer");
+    }
+
+    private static void VideoLifetime()
+    {
+        var f = new Fixture();
+        f.Run();
+        Check(f.State.RemainingMilliseconds(f.Binding) == 120_000 && f.State.RemainingMilliseconds(Other) == 0,
+            "only the original review gets the full initial budget");
+        f.Now += 14_999;
+        Check(f.State.RemainingMilliseconds(f.Binding) == 105_001, "heartbeat does not cap stream duration");
+        f.Now++;
+        Check(f.State.RemainingMilliseconds(f.Binding) == 0 && f.State.ActivePhase == "running",
+            "expired heartbeat denies opening without mutating the run");
+
+        f = new Fixture("desktop");
+        f.Begin();
+        f.Now += 10_000;
+        Check(f.State.RemainingMilliseconds(f.Binding) == 0, "pending approval denies opening");
+        Check(f.State.Approve(f.Operation, f.Binding) && f.State.RemainingMilliseconds(f.Binding) == 110_000,
+            "approval time consumes the original budget");
+        f.Send(f.Op("pause"));
+        Check(f.State.RemainingMilliseconds(f.Binding) == 0, "paused delegation denies opening");
+        f.Send(f.Op("resume"));
+        for (var i = 0; i < 10; i++)
+        {
+            f.Now += 10_000;
+            f.Send(f.Op("progress"));
+        }
+        f.Now += 9_999;
+        Check(f.State.RemainingMilliseconds(f.Binding) == 1, "last millisecond of original budget");
+        f.Now++;
+        Check(f.State.RemainingMilliseconds(f.Binding) == 0 && f.State.ActivePhase == "running",
+            "no stream at exactly 120 seconds even with recent heartbeat");
+        f.Now++;
+        Check(f.State.RemainingMilliseconds(f.Binding) == 0, "no negative duration after expiry");
+    }
+
+    private static void ConcurrentWriter()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int intercept = 0;
+        var f = new Fixture(clock: () =>
+        {
+            if (Interlocked.Exchange(ref intercept, 0) == 1)
+            {
+                entered.Set();
+                if (!release.Wait(3000)) throw new TimeoutException("writer release");
+            }
+            return 100;
+        });
+        f.Run();
+        // Suspend the writer after it reads the original run. The host can revoke it
+        // and approve another request without waiting for the callback to return.
+        Interlocked.Exchange(ref intercept, 1);
+        var writer = Task.Run(() => f.State.Running(f.Binding));
+        try
+        {
+            Check(entered.Wait(3000), "writer reached authorization check");
+            f.Send(f.Op("stop"));
+            f.Begin(f.Start(f.Ticket(), key: Guid.NewGuid()));
+            Check(f.State.Approve(f.Operation, f.Binding) && f.State.Running(f.Binding), "replacement can run");
+        }
+        finally { release.Set(); }
+        Check(!writer.GetAwaiter().GetResult(), "in-flight writer cannot inherit approval on the same viewer");
+    }
+
     public static void Main()
     {
         Arguments();
@@ -301,6 +444,10 @@ internal static class Program
         Interruption();
         Deadlines();
         Revocation();
+        ControlApproval();
+        WriterLease();
+        VideoLifetime();
+        ConcurrentWriter();
         Console.WriteLine($"PASS WorkspaceDelegation {_checks} assertions");
     }
 }

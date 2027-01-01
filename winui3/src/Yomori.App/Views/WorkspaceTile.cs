@@ -110,13 +110,24 @@ internal sealed class WorkspaceTile
     internal SwapChainPanel Picture => _panel;
     internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
         (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
-    internal async Task<SkyInspection> PrepareLiveAsync(long window, string version, bool offer, CancellationToken ct)
+    internal Guid LiveBinding => CanInput && _target.Mode == "direct_gpu" ? _binding : Guid.Empty;
+    internal async Task RevokeLiveAsync(long window, Guid review, Guid originalBinding)
+    {
+        // A remount must not suppress or redirect the stop for the original review.
+        var command = Intent("sky-review") with { Enabled = false, ViewerWindow = window,
+            Target = review.ToString("N"), Binding = originalBinding };
+        var reply = await _client.SendAsync(command, Epoch);
+        if (reply.Error != null) throw new InvalidOperationException("停止请求未获确认。");
+    }
+    internal async Task<SkyInspection> PrepareLiveAsync(long window, string version, bool offer, bool desktop, CancellationToken ct)
     {
         if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("请等待单路直传画面就绪。");
-        var command = Intent("sky-live-prepare") with { Enabled = true, Name = offer ? "offer" : null, ViewerWindow = window, Version = version };
+        var command = Intent("sky-live-prepare") with { Enabled = true, Name = offer ? "offer" : null, ViewerWindow = window,
+            Scope = desktop ? "desktop" : null, Version = version };
         var reply = await _client.SendAsync(command, Epoch, ct);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
-        if (!CanInput || command.Binding != _binding || reply.Sky is not { Review: not null } view || view.ReaderPid != Environment.ProcessId)
+        if (!CanInput || command.Binding != _binding || reply.Sky is not { Review: Guid review } view || review == Guid.Empty ||
+            view.ReaderPid != Environment.ProcessId)
             throw new InvalidOperationException("前台窗口已变化，请重新检查。");
         return view;
     }
@@ -132,18 +143,37 @@ internal sealed class WorkspaceTile
         if (!CanInput || command.Binding != _binding) throw new OperationCanceledException();
         return reply.Instruction;
     }
-    internal async Task<SkyLivePipe> OpenLiveAsync(long window, string version, SkyInspection view, Guid? operation, CancellationToken ct)
+    internal async Task<SkyLivePipe> OpenLiveAsync(long window, string version, SkyInspection view, SkyInstruction? instruction,
+        WorkspaceLiveMode mode, CancellationToken ct)
     {
-        if (!CanInput || view.Review is not Guid ticket || view.ReaderPid != Environment.ProcessId)
+        if (!CanInput || view.Review is not Guid ticket || view.ReaderPid != Environment.ProcessId ||
+            !WorkspaceLiveApproval.Allowed(mode, instruction))
             throw new InvalidOperationException("请重新核对本机实时会话。");
-        var command = Intent("sky-live-open") with { Enabled = true, Name = "confirm-live-video", ViewerWindow = window,
-            Version = version, Target = ticket.ToString("N"), Child = operation?.ToString("N") };
+        var command = Intent("sky-live-open") with { Enabled = true, Name = WorkspaceLiveApproval.Confirmation(mode), ViewerWindow = window,
+            Version = version, Target = ticket.ToString("N"), Child = instruction?.Operation.ToString("N") };
         var reply = await _client.SendAsync(command, Epoch, ct);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
         if (!CanInput || command.Binding != _binding || reply.LivePipe is not { } live || live.Channel != _target.Channel ||
             live.Width != view.Width || live.Height != view.Height || live.AdapterLuid != _renderer?.AdapterLuid)
             throw new InvalidOperationException("实时画面来源已变化，请重新确认。");
         return live;
+    }
+    internal Func<Guid, ControlLiveRequest, CancellationToken, Task<ControlLiveResult>> BindLiveControl(long window, string version, Guid review)
+    {
+        // Capture the original graphical binding once. A subsequent remount must
+        // never redirect a valid request, including a queued request, to a new view.
+        var basis = Intent("control.live") with { ViewerWindow = window, Version = version, Target = review.ToString("N") };
+        bool Current() => basis.Binding != Guid.Empty && basis.Binding == LiveBinding;
+        return async (operation, payload, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Current()) throw new OperationCanceledException();
+            var reply = await _client.SendAsync(basis with { Operation = operation, LiveControl = payload }, Epoch, ct);
+            if (!Current()) throw new OperationCanceledException();
+            if (reply.Error != null || reply.LiveResult is not { } result || result.OperationId != operation)
+                throw new InvalidDataException("键鼠请求回执缺失或不匹配。");
+            return result;
+        };
     }
     internal async Task<SkyInspection> InspectSkyAsync(long window)
     {

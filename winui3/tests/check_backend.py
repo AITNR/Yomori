@@ -115,15 +115,17 @@ def boot(allow=True, mcp=None):
     assert line.startswith("ready pid="), (line, process.poll())
 
 
-def call(method, error=None, epoch=None, *, workspace_id=None, **fields):
+def call(method, error=None, epoch=None, *, workspace_id=None, redact=False, **fields):
     if "Operation" in fields:
         fields["Operation"] = str(uuid.UUID(fields["Operation"]))
     payload = json.dumps(dict(Method=method, **fields)) + "\n"
     result = subprocess.run([str(client), workspace_id or workspace, "request"] + ([epoch] if epoch else []),
-                            input=payload, encoding="utf-8", stdout=subprocess.PIPE, timeout=18)
-    assert result.returncode == (3 if error else 0), (method, result.returncode, result.stdout[:700])
+                            input=payload, encoding="utf-8", stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE if redact else None, timeout=18)
+    assert result.returncode == (3 if error else 0), (method, result.returncode, None if redact else result.stdout[:700])
     reply = json.loads(result.stdout)
-    assert (reply["Error"] or {}).get("Code") == error, (method, reply)
+    code = (reply["Error"] or {}).get("Code")
+    assert code == error, (method, code if redact else reply)
     return reply
 
 
@@ -487,6 +489,25 @@ def replay_checks(timed_task, timeout_slot, marker):
     print("PASS unapproved GUI subtask denied before parent launch and undo", flush=True)
 
 
+def check_sky_schema(tool, write, allow_input):
+    fields = tool["inputSchema"]["properties"]
+    enabled = write and allow_input
+    assert ("execute" in fields["action"]["enum"]) == enabled
+    assert {"key", "keys", "step"}.intersection(fields) == ({"key", "keys", "step"} if enabled else set())
+    assert ("foreground_sequence" in tool["description"]) == enabled
+    assert ("instruct" in fields["action"]["enum"]) == write
+    scopes = {"foreground_metadata", "foreground_preview"}
+    if enabled:
+        scopes.update(("foreground_navigation", "foreground_sequence"))
+    if write:
+        scopes.update(("window", "desktop"))
+        strategies = ["absolute", "auto", "relative"] if enabled else ["auto"]
+        assert sorted(fields["strategy"]["enum"]) == strategies
+    else:
+        assert "strategy" not in fields
+    assert sorted(fields["scope"]["enum"]) == sorted(scopes)
+
+
 def sky_checks(imported):
     sky_config = imported / "config.json"
     before_review = sky_config.read_bytes()
@@ -732,14 +753,7 @@ def sky_checks(imported):
                 assert not call("snapshot")["Snapshot"]["Surfaces"]
                 print("PASS connection invitation bound to target, caller and viewer, no automatic connection or credential exposure", flush=True)
             assert ("yomori_stop" in {t["name"] for t in tools}) == (access == "write")
-            fields = tool["inputSchema"]["properties"]
-            assert ("execute" in fields["action"]["enum"]) == enabled
-            assert {"key", "keys", "step"}.intersection(fields) == ({"key", "keys", "step"} if enabled else set())
-            scopes = {"foreground_metadata", "foreground_preview"}
-            if enabled:
-                scopes.update(("foreground_navigation", "foreground_sequence"))
-            assert set(fields["scope"]["enum"]) == scopes
-            assert ("foreground_sequence" in tool["description"]) == enabled
+            check_sky_schema(tool, access == "write", allow)
             if not enabled:
                 assert ask_sky(caller, **navigation)["result"]["isError"]
                 assert ask_sky(caller, **sequence)["result"]["isError"]
@@ -1445,6 +1459,64 @@ def isolated_soak(seconds):
     print("PASS isolated reopen duration_seconds", seconds, flush=True)
 
 
+def live_admission_checks(review):
+    # A pending reader or an arbitrary review ID confers neither a viewer lease nor input approval.
+    import hashlib
+
+    def workspace_files():
+        lock = root / ".host.lock"  # The running host holds this empty file with FileShare.None.
+        assert lock.stat().st_size == 0
+        return {p.relative_to(root): hashlib.sha256(p.read_bytes()).digest()
+                for p in root.rglob("*") if p != lock and p.is_file()}
+
+    before = call("snapshot")["Snapshot"]
+    assert not before["Surfaces"] and before["Active"] is None
+    files = workspace_files()
+    version = before["Profile"]["Version"]
+    viewer = dict(Version=version, Channel="test", Instance=str(uuid.uuid4()), Lease=str(uuid.uuid4()),
+                  Binding=str(uuid.uuid4()), ViewerWindow=1)
+    marker = "fixture-" + uuid.uuid4().hex
+
+    def reject(method, error="denied", **fields):
+        reply = call(method, error=error, redact=True, **fields)
+        assert reply.get("ObjectId") is None and reply.get("LivePipe") is None, method
+        if method == "control.live":
+            # A well-formed but unapproved batch gets an explicit no-delivery receipt.
+            assert reply["Error"] is None and reply["LiveResult"] == dict(
+                OperationId=str(uuid.UUID(fields["Operation"])), Delivery="rejected", Released=True,
+                Evidence=False, Completed=0, ReleaseTicks=0, FrameTicks=0, ReasonCode="rejected")
+        else:
+            assert not reply["Error"]["MayHaveApplied"] and reply.get("LiveResult") is None, method
+        body = json.dumps(reply)
+        assert marker not in body and "LiveControl" not in body, method
+        if "LiveControl" in fields:
+            assert str(fields["LiveControl"]["Sequence"]) not in body, method
+        if "Operation" in fields:
+            op = fields["Operation"]
+            call("operation", Operation=op, error="unknown", redact=True)
+            assert not (root / "operations" / (op + ".json")).exists(), method
+
+    current = dict(Revision=before["Revision"], Version=version)
+    reject("mirror-credential-prompt", **current)
+    reject("mirror-credential", **current, Instance=str(uuid.uuid4()), Enabled=True, MirrorCredential=marker)
+    edit = dict(Revision=before["Revision"], Name="isolated edit", Executable="HostWorker.exe")
+    reject("save-task", **edit, Operation=uuid.uuid4().hex, MirrorCredential=marker)
+
+    reject("sky-live-prepare", **viewer, Enabled=True)
+    for relative, confirmation in ((False, "confirm-live-absolute"), (True, "confirm-live-relative")):
+        reject("sky-live-open", **viewer, Enabled=True, Target=review, Name=confirmation)
+        action = dict(type="move_relative", dx=1, dy=0) if relative else dict(type="move", x=1, y=1)
+        batch = dict(Commands=json.dumps([action]), Width=1280, Height=720, Relative=relative,
+                     Sequence=time.perf_counter_ns() // 100, CapturedAtMs=time.time_ns() // 1_000_000)
+        reject("control.live", error=None, **viewer, Target=review, Operation=uuid.uuid4().hex, LiveControl=batch)
+        reject("save-task", error="invalid", **edit, Operation=uuid.uuid4().hex, LiveControl=batch)
+
+    after = call("snapshot", redact=True)["Snapshot"]
+    assert all(after[k] == before[k] for k in ("Revision", "Tasks", "Surfaces", "Active", "Profile"))
+    assert workspace_files() == files, "denied commands changed the isolated workspace"
+    print("PASS live and mirror requests denied without approval, operation records or workspace writes", flush=True)
+
+
 def isolated_catalog():
     boot(False)
     initial = call("snapshot")["Snapshot"]
@@ -1469,6 +1541,9 @@ def isolated_catalog():
         items = rpc("tools/list", **headers)["result"]["tools"]
         assert sorted(t["name"] for t in items) == sorted("yomori_" + name for name in expected)
         assert all(t["inputSchema"]["additionalProperties"] is False for t in items)
+        if "skydive" in expected:
+            tool, = (t for t in items if t["name"] == "yomori_skydive")
+            check_sky_schema(tool, "connect" in expected, "input" in expected)
 
     def connect(**args):
         result = rpc("tools/call", dict(name="yomori_connect", arguments=args), **header)["result"]
@@ -1508,10 +1583,6 @@ def isolated_catalog():
         check_tools(common | ({"stop"} if mode == "write" else set()))
         visible = read | ({"stop", "connect"} if mode == "write" else set())
         check_tools(visible | ({"input"} if allow_input else set()), **header)
-        advertised = next(t for t in rpc("tools/list", **header)["result"]["tools"] if t["name"] == "yomori_skydive")
-        schema = advertised["inputSchema"]["properties"]
-        assert ("instruct" in schema["action"]["enum"]) == (mode == "write")
-        assert ("window" in schema["scope"]["enum"]) == (mode == "write")
         fake = uuid.uuid4().hex
         for fields in [dict(action="start", scope="window", strategy="auto", channel="test", target=fake,
                             text="fixture", request=uuid.uuid4().hex),
@@ -1537,6 +1608,8 @@ def isolated_catalog():
         pending = frame_result(**subscribe)
         assert set(pending) == {"phase", "stream", "expires_in_ms"} and pending["phase"] == "pending_local_preview"
         stream = pending["stream"]
+        if allow_input:
+            live_admission_checks(stream)
         # A viewer cannot exchange MCP review codes for a local live session or use a missing surface.
         for method in ("sky-live-prepare", "sky-live-open"):
             call(method, Enabled=True, Target=stream, Name="confirm-live-video", ViewerWindow=1, error="denied")
@@ -1737,6 +1810,7 @@ try:
     assert policy["HostPid"] == process.pid and policy["WizardPending"] and policy["Mcp"] == "read"
     assert policy["Startup"] == "off" and not policy["UploadActive"] and policy["UploadChoice"] is not True
     assert not initial["AllowInput"]
+    live_admission_checks(uuid.uuid4().hex)
     fake_gesture = dict(Window=0, Issued=0, Kind="left", X=.5, Y=.5)
     call("manual-input", Operation=uuid.uuid4().hex, Gesture=fake_gesture, Enabled=True, error="denied")
     call("settings", Operation=uuid.uuid4().hex, Gesture=fake_gesture, Enabled=True, error="invalid")

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
+    <ProjectReference Include="../../src/Yomori.Contracts/Yomori.Contracts.csproj" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/LiveWindowBatch.cs" Link="LiveWindowBatch.cs" />
+    <Compile Include="../../src/Yomori.App/Services/WorkspaceLive*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../src/Yomori.App/Services/SkyLivePorts.cs" Link="SkyLivePorts.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkySampleGate.cs" Link="SkySampleGate.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkyCommandGroup.cs" Link="SkyCommandGroup.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkydiveCommands.cs" Link="SkydiveCommands.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkydiveVoice.cs" Link="SkydiveVoice.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ControlAction.cs" Link="ControlAction.cs" />
+    <Compile Include="../../src/Yomori.App/Services/InputModeResolver.cs" Link="InputModeResolver.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkyStageTimings.cs" Link="SkyStageTimings.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkyReceipt.cs" Link="SkyReceipt.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkyFramePolicy.cs" Link="SkyFramePolicy.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SkyFlow.cs" Link="SkyFlow.cs" />
+    <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="FailureLog.cs" />
+    <Compile Include="../../src/Yomori.App/Services/CodexRpc.cs" Link="CodexRpc.cs" />
+  </ItemGroup>
+</Project>

@@ -64,7 +64,7 @@ internal sealed partial class WorkspaceWindow
         else if (result == ContentDialogResult.Secondary)
         {
             if (field.Text != args.Text) throw new InvalidOperationException("请先保存修改，再核对授权。");
-            var reply = await ReadAsync(request with { Method = "grant-arguments", Name = args.Text,
+            var reply = await SendSessionCommandAsync(request with { Method = "grant-arguments", Name = args.Text,
                 Executable = args.Program, Enabled = !args.Approved }, View.Position.Epoch);
             _message.Text = reply.Arguments?.Approved == true ? "已授权本次使用此程序和参数。" : "已撤销参数授权。";
         }
@@ -351,7 +351,7 @@ internal sealed partial class WorkspaceWindow
             Content = $"{view.Program} · {(child.Locator == "uia" ? "UIA 左键控件" : child.Locator == "template" ? "模板" : "标注")} · 延时 {child.DelaySeconds} 秒\n{view.Text}\n\n回放会切换前台窗口。UIA 直接操作控件，找不到时停止。标注和模板会移动鼠标并点击。授权期间定时任务也可执行，关闭界面后仍有效。请先核对配置文件和目标。修改任务、重启后台或重连代理后需重新授权。",
             PrimaryButtonText = view.Approved ? "撤销授权" : "授权本次后台运行期间回放", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        await ReadAsync(request with { Method = "grant-replay", Instance = token, Enabled = !view.Approved }, basis.Position.Epoch);
+        await SendSessionCommandAsync(request with { Method = "grant-replay", Instance = token, Enabled = !view.Approved }, basis.Position.Epoch);
         _message.Text = view.Approved ? "已撤销此回放授权。" : "已授权所选队列的回放。";
     }
     private async Task ChildDialogAsync(bool edit)

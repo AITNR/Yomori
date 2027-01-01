@@ -165,6 +165,8 @@ internal sealed partial class HostState : IDisposable
         foreach (var path in Directory.EnumerateFiles(workspace.Operations, "*.json"))
         {
             var entry = Workspace.Load<Entry>(path);
+            RejectMirrorIntent(entry.Intent);
+            RejectLiveIntent(entry.Intent);
             if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) ||
                 entry.Intent.Operation != id || !_entries.TryAdd(id, entry)) throw new InvalidDataException("操作记录身份冲突。");
             if (entry.Intent.Method == "update-download" && entry.State is "pending" or "transferring")
@@ -211,6 +213,8 @@ internal sealed partial class HostState : IDisposable
     }
     private void Save(Entry entry)
     {
+        RejectMirrorIntent(entry.Intent);
+        RejectLiveIntent(entry.Intent);
         var id = entry.Intent.Operation;
         Workspace.Save(Path.Combine(_workspace.Operations, id.ToString("N") + ".json"), entry);
         _entries[id] = entry;
@@ -220,7 +224,9 @@ internal sealed partial class HostState : IDisposable
     private Reply Describe(Guid id, Entry entry)
     {
         bool uncertain = Unresolved(entry);
-        var error = uncertain ? new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true) : entry.Error;
+        var error = !uncertain ? entry.Error : entry.Intent.Method is "manual-input" or "sky-navigation" or "control.live"
+            ? new Fault("uncertain", "input-recovery", "键鼠投递或释放结果待核实。", "请先断开原工作区画面，核对远端按键和鼠标按钮状态，勿重复输入。", true)
+            : new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true);
         var run = uncertain && entry.Run is { } previous ? Interrupted(previous) : entry.Run;
         if (uncertain && run != null && _activity.RecoveryHold(run.Batch) is { } hold)
             error = new Fault("uncertain", "process-observation", hold, "请保留维护状态并稍后重试。", true);
@@ -275,6 +281,10 @@ internal sealed partial class HostState : IDisposable
     }
     internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait)
     {
+        // This check must precede every shortcut, including manual input and credential prompts.
+        if (request.Command is { } incoming && !ValidLiveEnvelope(incoming))
+            return Failure(request.Id, "invalid", "request", "实时控制字段与请求不匹配。", "请重新核对输入请求。");
+        if (IsMirrorRequest(request.Command)) return await MirrorCredentialAsync(request, peer, wait);
         if (request.Command?.Method == "manual-input") return await ManualAsync(request, peer, wait);
         await _gate.WaitAsync(wait);
         try
@@ -283,7 +293,7 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress" or "sky-live-prepare" or "sky-live-open" or "sky-live-instruction")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress" or "sky-live-prepare" or "sky-live-open" or "sky-live-instruction" or "control.live")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : c is { Method: "profile", Target: "sky-device" } ? 512 : 120) || (c.CleanupGeneration != null && (c.Method is not ("task-game" or "task-stall") || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
@@ -295,6 +305,7 @@ internal sealed partial class HostState : IDisposable
                 case "health": case "snapshot": return Project(id, c.Offset);
                 case "sky-live-instruction": return LocalInstruction(id, c, peer);
                 case "sky-live-open": return await OpenLocalLiveAsync(id, c, peer, wait);
+                case "control.live": return await ControlLiveAsync(id, c, peer, wait);
                 case "sky-live-prepare":
                 case "sky-inspect": return await InspectSkyAsync(id, c, peer, wait);
                 case "sky-progress":
@@ -427,7 +438,9 @@ internal sealed partial class HostState : IDisposable
                     if (!_entries.TryGetValue(c.Operation, out var prior) || c.Enabled != true ||
                         c.Target != prior.Run?.Batch || _active.HasValue || _owner.ActiveBatch != null)
                         return Failure(id, "invalid", "recovery", "记录或批次不匹配。", "请先核实原操作和进程。");
-                    if (prior.Intent.Method is "manual-input" or "sky-navigation" && _surfaces.ContainsKey(prior.Intent.Instance))
+                    if (prior.Intent.Method is "manual-input" or "sky-navigation" or "control.live" && _surfaces.ContainsKey(prior.Intent.Instance) ||
+                        prior.Intent.Method == "control.live" && (_videoPipe != null || _videoOpening != null || !VideoAvailable() ||
+                            prior.Intent.Channel is { } liveChannel && _gpu.ContainsKey(liveChannel)))
                         return Failure(id, "busy", "input", "原输入的释放结果未知。", "请先断开该工作区画面并核实远端按键状态。");
                     if (prior.State == "acknowledged") return new(id, Position, Run: prior.Run);
                     if (!Unresolved(prior)) return Failure(id, "stale", "recovery", "记录无需处置。", "请刷新。");
@@ -603,7 +616,9 @@ internal sealed partial class HostState : IDisposable
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
                 case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released": case "surface-observe":
-                    return SurfaceControl(id, c, peer);
+                    var surfaceReply = SurfaceControl(id, c, peer);
+                    if (_skyReview is { LocalLive: true } live && live.Viewer?.Instance == c.Instance) ExpireSkyReview();
+                    return surfaceReply;
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":

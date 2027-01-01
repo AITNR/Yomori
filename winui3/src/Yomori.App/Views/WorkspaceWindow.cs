@@ -157,7 +157,7 @@ internal sealed partial class WorkspaceWindow : Window
         _timer.Tick += async (_, _) => await PollAsync();
         AppWindow.Closing += async (_, e) =>
         {
-            if (_allowClose || (!_dirty && !_busy && !_unconfirmed.HasValue)) return;
+            if (_allowClose || (!_dirty && !_busy && !_unconfirmed.HasValue && _channelPage?.EditingChannel != true)) return;
             e.Cancel = true;
             if (!_busy) await GuardAsync(CloseAsync);
         };
@@ -204,6 +204,18 @@ internal sealed partial class WorkspaceWindow : Window
         button.Click += async (_, _) => await GuardAsync(action);
         return button;
     }
+    private void DisconnectWorkspace()
+    {
+        _connected = false;
+        _commands.IsEnabled = false;
+        _channelPage?.SetWorkspaceWritable(false);
+        _cancelExit.Visibility = Visibility.Collapsed;
+        _launch.Visibility = Visibility.Visible;
+        _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
+        CloseWorkspacePages();
+        _preview?.Close();
+        ReleaseDisplays();
+    }
     private async Task GuardAsync(Func<Task> action)
     {
         if (_busy || _closed.IsCancellationRequested) return;
@@ -214,14 +226,8 @@ internal sealed partial class WorkspaceWindow : Window
         catch (Exception ex) when (!_closed.IsCancellationRequested)
         {
             FailureLog.Write("workspace.command", ex, localOnly: true);
-            if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or InvalidDataException)
-            {
-                _connected = false;
-                CloseWorkspacePages();
-                _preview?.Close();
-                _state.Text = "无法确认后台连接。请核对目录、权限和版本后重新接入。";
-                _launch.Visibility = Visibility.Visible;
-            }
+            if (ex is IOException or TimeoutException or OperationCanceledException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+                DisconnectWorkspace();
             _message.Text = _acceptedAwaitingRefresh
                 ? $"后台已受理操作 {_unconfirmed}，界面刷新失败。请查询上次操作，勿重复提交。"
                 : _unconfirmed.HasValue ? $"操作 {_unconfirmed} 未确认，请先查询，勿重复提交。" : ex.Message;
@@ -237,6 +243,7 @@ internal sealed partial class WorkspaceWindow : Window
             {
                 _sessionActions.IsEnabled = _startup.IsEnabled = true;
                 _commands.IsEnabled = _connected && !_unconfirmed.HasValue;
+                _channelPage?.SetWorkspaceWritable(_commands.IsEnabled);
                 _rendering = true;
                 _automatic.IsOn = _view?.Automatic ?? false;
                 _notifications.IsOn = _view?.Settings.Notifications ?? false;
@@ -245,19 +252,33 @@ internal sealed partial class WorkspaceWindow : Window
             }
         }
     }
-    private async Task<Reply> ReadAsync(Command c, Guid epoch = default)
+    private async Task<Reply> ReadAsync(Command c, Guid epoch)
     {
         var r = await _client.SendAsync(c, epoch, _closed.Token);
+        if (r.Error?.Code is "auto-exit" or "closing" or "resync") throw new InvalidDataException("后台已退出或更换，请重新接入。");
         if (r.Error is { } f) throw new InvalidOperationException(f.Message + " " + f.Action);
         return r;
     }
+    private void RequireConnected()
+    {
+        if (!_connected || _closed.IsCancellationRequested) throw new InvalidOperationException("请先重新接入后台。");
+        if (_unconfirmed != null) throw new InvalidOperationException("请先查询上次操作。");
+    }
+    // Ephemeral grants have no durable operation ID. Never retry them or submit to a new Host.
+    private Task<Reply> SendSessionCommandAsync(Command c, Guid epoch)
+    {
+        RequireConnected();
+        if (epoch != View.Position.Epoch) throw new InvalidOperationException("后台已更换，请重新确认。");
+        return ReadAsync(c, epoch);
+    }
     private async Task CancelAutoExitAsync()
     {
-        if (View.AutoExitBatch is not { } batch) return;
+        if (!_connected || View.AutoExitBatch is not { } batch) return;
         var result = await _client.SendAsync(new("cancel-auto-exit", Target: batch), View.Position.Epoch, _closed.Token);
         _cancelExit.Visibility = Visibility.Collapsed;
         _message.Text = result.Error?.Message ?? "已取消本次自动退出。";
-        if (result.Error?.Code != "auto-exit") await RefreshAsync();
+        if (result.Error?.Code is "auto-exit" or "closing") DisconnectWorkspace();
+        else await RefreshAsync();
     }
     private async Task PollAsync()
     {
@@ -284,7 +305,11 @@ internal sealed partial class WorkspaceWindow : Window
         if (r.Error?.Code == "auto-exit")
         {
             if (CanExit()) { _allowClose = true; Close(); }
-            else _message.Text = "后台已按完成策略退出。界面仍保留，请检查草稿后重新接入。";
+            else
+            {
+                DisconnectWorkspace();
+                _message.Text = "后台已按完成策略退出。界面仍保留，请检查草稿后重新接入。";
+            }
             return;
         }
         if (r.Changes?.Any(c => c.Kind == "auto-exit-cancelled") == true)
@@ -295,7 +320,7 @@ internal sealed partial class WorkspaceWindow : Window
         {
             if (refresh) await RefreshAsync();
             if (View.AutoExitBatch != null && !CanExit()) await CancelAutoExitAsync();
-            if (_findingPending && _findingBatch == _selectedRun) await ReadFindingsAsync(0);
+            if (_connected && _findingPending && _findingBatch == _selectedRun) await ReadFindingsAsync(0);
         });
     }
     private async Task RefreshAsync()
@@ -399,7 +424,7 @@ internal sealed partial class WorkspaceWindow : Window
     };
     private async Task<Reply> SendAsync(Command c)
     {
-        if (_unconfirmed != null) throw new InvalidOperationException("请先查询上次操作。");
+        RequireConnected();
         if (c.Operation != Guid.Empty) _unconfirmed = c.Operation;
         var reply = await _client.SendAsync(c, View.Position.Epoch, _closed.Token);
         if (reply.Error is { } failure)
@@ -423,20 +448,35 @@ internal sealed partial class WorkspaceWindow : Window
         var record = await _client.SendAsync(new("operation", op), epoch, _closed.Token);
         if (record.Error?.Code != "uncertain") throw new InvalidOperationException("记录已改变，请刷新。");
         if (record.Error.Stage == "process-observation") throw new InvalidOperationException(record.Error.Message);
-        var remote = record.Run?.Channels?.Where(c => c.State == "uncertain" && c.Channel.Length != 0).ToArray() ?? [];
-        var evidence = remote.Length == 0 ? "" : "请到以下通道核对原脚本。代理重新在线不能确认上一条命令已经结束。\n" +
-            string.Join("\n", remote.Select(c => $"{ChannelName(c.Channel)} · 命令 {c.CommandId ?? "未记录"} · {c.Reason ?? "结果未知"}")) + "\n";
-        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "确认已核实工作区和原进程",
+        bool input = record.Error.Stage == "input-recovery";
+        string instructions;
+        if (input)
+        {
+            instructions = "键鼠输入可能已经生效，请勿重发。\n" +
+                "请先断开原工作区画面，再核实远端所有按键和鼠标按钮均已释放，并检查这次输入的实际效果。\n" +
+                "如无法确认，请取消并保留维护状态。确认后原结果仍记为未知，需手动结束维护。";
+        }
+        else
+        {
+            var remote = record.Run?.Channels?.Where(c => c.State == "uncertain" && c.Channel.Length != 0).ToArray() ?? [];
+            var evidence = remote.Length == 0 ? "" : "请到以下通道核对原脚本。代理重新在线不能确认上一条命令已经结束。\n" +
+                string.Join("\n", remote.Select(c => $"{ChannelName(c.Channel)} · 命令 {c.CommandId ?? "未记录"} · {c.Reason ?? "结果未知"}")) + "\n";
+            instructions = $"批次 {record.Run?.Batch ?? "未记录"}\n{evidence}请先确认原进程已退出并检查保存的数据。原结果仍记为未知，不会重新启动。核实后需手动结束维护。";
+        }
+        var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = input ? "核实远端键鼠输入" : "确认已核实工作区和原进程",
             Content = new ScrollViewer { MaxHeight = 380, Content = new TextBlock { TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
-                Text = $"操作 {op}\n批次 {record.Run?.Batch ?? "未记录"}\n{evidence}请先确认原进程已退出并检查保存的数据。原结果仍记为未知，不会重新启动。核实后需手动结束维护。" } },
-            PrimaryButtonText = "已核实且原进程已退出", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+                Text = $"操作 {op}\n{instructions}" } },
+            PrimaryButtonText = input ? "已核实键鼠释放和输入效果" : "已核实且原进程已退出",
+            CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        if (_closed.IsCancellationRequested || !_connected || View.Position.Epoch != epoch || View.Unresolved != op)
+            throw new InvalidOperationException("后台或待核实记录已改变，请重新核对。");
         var response = await _client.SendAsync(new("acknowledge-interruption", op, Target: record.Run?.Batch, Enabled: true), epoch, _closed.Token);
-        if (response.Error is { } error) throw new InvalidOperationException(error.Message);
+        if (response.Error is { } error) throw new InvalidOperationException(input ? error.Message + " " + error.Action : error.Message);
         if (_unconfirmed == op) { _unconfirmed = null; _acceptedAwaitingRefresh = false; }
         await RefreshAsync();
-        _message.Text = "已保留中断记录。请核对日历后结束维护。";
+        _message.Text = input ? "已记录键鼠核实结果，原输入结果仍未知。请勿重发，核对后手动结束维护。" : "已保留中断记录。请核对日历后结束维护。";
     }
     private async Task QueryAsync()
     {
@@ -708,7 +748,7 @@ internal sealed partial class WorkspaceWindow : Window
     }
     private async Task ReadNoticeAsync()
     {
-        var notice = (await ReadAsync(new("notices"))).Notices!.LastOrDefault(n => !n.Read);
+        var notice = (await ReadAsync(new("notices"), View.Position.Epoch)).Notices!.LastOrDefault(n => !n.Read);
         if (notice == null) return;
         _selectedRun = notice.Batch;
         _runs.SelectedIndex = Array.IndexOf(_runIds, notice.Batch);
@@ -737,7 +777,7 @@ internal sealed partial class WorkspaceWindow : Window
     }
     private async Task<bool> ConfirmAsync()
     {
-        if (!_dirty && !_unconfirmed.HasValue) return true;
+        if (!_dirty && !_unconfirmed.HasValue && _channelPage?.EditingChannel != true) return true;
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "仍有未保存的草稿或未确认的操作",
             Content = "退出会丢弃当前草稿。已受理的任务仍由后台管理。", PrimaryButtonText = "继续退出", CloseButtonText = "取消" };
         return await dialog.ShowAsync() == ContentDialogResult.Primary;

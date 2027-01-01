@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Core/Yomori.Core.csproj" />
+    <ProjectReference Include="../../src/Yomori.Contracts/Yomori.Contracts.csproj" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceAgent.LiveWindow.cs;../../src/Yomori.Infrastructure.Windows/LiveWindowBatch.cs" />
+    <Compile Include="../../src/Yomori.App/Services/AgentSessionServer.cs;../../src/Yomori.App/Services/AgentProtocol.cs;../../src/Yomori.App/Services/AgentKeyStore.cs;../../src/Yomori.App/Services/UnifiedInputSession.cs" />
+    <Compile Include="../../src/Yomori.App/Services/FrameReplyValidation.cs;../../src/Yomori.App/Services/FrameTimings.cs;../../src/Yomori.App/Services/DirectFrameLayout.cs;../../src/Yomori.App/Services/FailureLog.cs" />
+    <Compile Include="../../src/Yomori.App/Services/WindowActivation.cs;../../src/Yomori.App/Services/McpInputBatch.cs;../../src/Yomori.App/Services/RelativeMouseCoalescer.cs;../../src/Yomori.App/Services/RawLogArchive.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskStallGuard.cs;../../src/Yomori.App/Models/AgentVersionInfo.cs" />
+  </ItemGroup>
+</Project>

@@ -1,7 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Yomori.Contracts;
-using Yomori.Services;
 
 namespace Yomori;
 
@@ -88,18 +87,28 @@ internal sealed partial class WorkspaceWindow
     }
     private async Task EditMirrorAsync()
     {
-        var secret = new PasswordBox { Header = "仅在本工作区使用，保存到 Windows 凭据管理器" };
+        var basis = View;
+        var epoch = basis.Position.Epoch;
+        var version = basis.Profile?.Version ?? throw new InvalidOperationException("请先刷新工作区设置。");
+        var prompt = await SendSessionCommandAsync(new("mirror-credential-prompt", Revision: basis.Revision, Version: version), epoch);
+        if (!Guid.TryParseExact(prompt.ObjectId, "N", out var ticket) || ticket == Guid.Empty || _closed.IsCancellationRequested)
+            throw new InvalidOperationException("未取得凭据操作确认，请重新接入。");
+        var secret = new PasswordBox { Header = "仅用于本工作区。请在 60 秒内确认，将由后台保存到 Windows 凭据管理器。" };
         var dialog = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "脚本下载 CDK", Content = secret,
             PrimaryButtonText = "保存", SecondaryButtonText = "清除", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
         try
         {
             var choice = await dialog.ShowAsync();
-            if (choice == ContentDialogResult.None) return;
-            MirrorChyanUpdate.WorkspaceId = _id;
-            if (!(choice == ContentDialogResult.Secondary ? MirrorChyanUpdate.ClearCdk() :
-                !string.IsNullOrWhiteSpace(secret.Password) && MirrorChyanUpdate.SaveCdk(secret.Password)))
-                throw new InvalidOperationException("工作区凭据未更新，请核对输入和系统权限。");
-            _message.Text = "工作区脚本下载凭据已更新。";
+            if (choice == ContentDialogResult.None || _closed.IsCancellationRequested) return;
+            bool save = choice == ContentDialogResult.Primary;
+            if (save && string.IsNullOrWhiteSpace(secret.Password)) throw new InvalidOperationException("请填写凭据，或选择清除。");
+            if (save && (secret.Password.Length > 1280 || secret.Password.Any(char.IsControl)))
+                throw new InvalidOperationException("凭据过长或包含控制字符，请检查输入。");
+            if (basis.Revision != View.Revision || version != View.Profile?.Version)
+                throw new InvalidOperationException("工作区已变化，请重新确认。");
+            await SendSessionCommandAsync(new("mirror-credential", Revision: basis.Revision, Version: version, Instance: ticket,
+                Enabled: save, MirrorCredential: save ? secret.Password : null), epoch);
+            _message.Text = save ? "本工作区的 Mirror 酱凭据已保存。" : "本工作区的 Mirror 酱凭据已清除。";
         }
         finally { secret.Password = ""; }
     }

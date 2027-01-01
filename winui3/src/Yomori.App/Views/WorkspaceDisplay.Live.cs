@@ -12,10 +12,13 @@ internal sealed partial class WorkspaceDisplay
     private void AttachLiveConsole(Grid root, StackPanel bar, WorkspaceTile tile, Guid workspace)
     {
         var console = new WorkspaceSkyConsole();
+        var scope = new ComboBox { ItemsSource = new[] { "前台窗口", "整个桌面" }, SelectedIndex = 0,
+            VerticalAlignment = VerticalAlignment.Center };
         var start = new Button { Content = "实时观察" };
         var state = new TextBlock { VerticalAlignment = VerticalAlignment.Center, MaxWidth = 420,
             TextTrimming = TextTrimming.CharacterEllipsis };
         var offer = new Button { Content = "等待委派" };
+        bar.Children.Add(scope);
         bar.Children.Add(start);
         bar.Children.Add(offer);
         bar.Children.Add(state);
@@ -35,16 +38,24 @@ internal sealed partial class WorkspaceDisplay
             using var stop = new CancellationTokenSource(TimeSpan.FromMinutes(5));
             session = stop;
             var ct = stop.Token;
+            bool desktop = scope.SelectedIndex == 1;
+            scope.IsEnabled = false;
             offer.IsEnabled = false;
             start.Content = "停止观察";
             var window = WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64();
+            var binding = tile.LiveBinding;
             Guid? review = null;
+            Task? revocation = null;
+            WorkspaceLiveControl? executor = null;
+            WorkspaceLiveMode mode = WorkspaceLiveMode.Observe;
             Task? heartbeat = null;
             SkyRunControl? control = null;
             SkyInstruction? original = null;
             Guid? outstanding = null;
             Task? ack = null;
-            bool Current() => !ct.IsCancellationRequested && !_closed && ReferenceEquals(session, stop) && tile.CanInput;
+            var instructions = new HashSet<Guid>();
+            bool Current() => !ct.IsCancellationRequested && !_closed && ReferenceEquals(session, stop) &&
+                binding != Guid.Empty && tile.LiveBinding == binding;
             void Check() { if (!Current()) throw new OperationCanceledException(ct); }
             void Status(string message)
             {
@@ -52,14 +63,40 @@ internal sealed partial class WorkspaceDisplay
                 state.Text = message;
                 ToolTipService.SetToolTip(state, message);
             }
+            Task RevokeAsync()
+            {
+                if (review is not Guid ticket) return Task.CompletedTask;
+                return revocation ??= tile.RevokeLiveAsync(window, ticket, binding);
+            }
+            // Do not wait for the peer process, audio or an in-flight input RPC
+            // to finish before asking the Host to revoke the original review.
+            var ui = DispatcherQueue;
+            using var revokeOnStop = ct.Register(() =>
+            {
+                if (ui.HasThreadAccess) _ = RevokeAsync();
+                else ui.TryEnqueue(() => { _ = RevokeAsync(); });
+            });
+            async Task<ContentDialogResult> ConfirmAsync(ContentDialog dialog)
+            {
+                Check();
+                dialog.XamlRoot = root.XamlRoot;
+                dialog.CloseButtonText = "取消";
+                dialog.DefaultButton = ContentDialogButton.Close;
+                using var hide = ct.Register(() => ui.TryEnqueue(() => { if (!_closed) dialog.Hide(); }));
+                var choice = await dialog.ShowAsync();
+                Check();
+                return choice;
+            }
             async Task MonitorAsync(Guid ticket)
             {
                 try
                 {
                     while (Current())
                     {
-                        await Task.Delay(external ? 600 : 2000, ct);
-                        if (await tile.SkyProgressAsync(window, ticket) != "video") break;
+                        await Task.Delay(external || executor != null ? 600 : 2000, ct);
+                        Check();
+                        var phase = await tile.SkyProgressAsync(window, ticket);
+                        if (phase != "video" && !(executor != null && phase == "executing")) break;
                         Check();
                         console.Refresh();
                         if (original != null && outstanding == null && control is { Connected: true, MediaReady: true,
@@ -69,9 +106,10 @@ internal sealed partial class WorkspaceDisplay
                             Check();
                             if (next != null)
                             {
+                                if (next.Operation != original.Operation || next.Strategy != original.Strategy || next.Request == Guid.Empty ||
+                                    !instructions.Add(next.Request) || !control.Enqueue(next.Request.ToString("N"), next.Text))
+                                    throw new CodexFailure("委派内容或模式已变化，已停止。请重新申请。");
                                 outstanding = next.Request;
-                                if (next.Operation != original.Operation || !control.Enqueue(next.Request.ToString("N"), next.Text))
-                                    throw new InvalidOperationException();
                             }
                         }
                     }
@@ -96,6 +134,7 @@ internal sealed partial class WorkspaceDisplay
             }
             try
             {
+                if (binding == Guid.Empty) throw new CodexFailure("请等待单路直传画面就绪。");
                 Check();
                 Status("正在核对当前工作区和账号…");
                 var snapshot = await _client.SendAsync(new("snapshot"), Epoch, ct);
@@ -121,12 +160,14 @@ internal sealed partial class WorkspaceDisplay
                     catch (Exception ex) { FailureLog.Write("workspace.live-devices", code: ex.HResult, localOnly: true); }
                 }
                 Check();
-                var view = await tile.PrepareLiveAsync(window, profile.Version, external, ct);
+                var view = await tile.PrepareLiveAsync(window, profile.Version, external, desktop, ct);
                 review = view.Review!.Value;
                 Check();
+                if (!WorkspaceLiveApproval.MatchesScope(desktop, view))
+                    throw new CodexFailure("返回的共享目标和所选范围不符，已取消本轮申请。", CodexIssue.InputTarget);
                 if (external)
                 {
-                    Status("请在 27 秒内让原客户端查询 targets 并发送委派。未共享画面。");
+                    Status($"请在 27 秒内让原客户端查询 targets 并发送{(desktop ? "桌面" : "窗口")}委派。未共享画面。");
                     var started = Environment.TickCount64;
                     while (original == null && Environment.TickCount64 - started < 27000)
                     {
@@ -135,28 +176,51 @@ internal sealed partial class WorkspaceDisplay
                         Check();
                     }
                     if (original == null) throw new CodexFailure("未收到委派，请重新申请。");
+                    if (original.Operation == Guid.Empty || original.Request == Guid.Empty ||
+                        original.Strategy is not ("auto" or "absolute" or "relative"))
+                        throw new CodexFailure("委派标识或模式无效。请重新申请。");
+                    instructions.Add(original.Request);
                 }
-                var voice = device == null ? "本轮仅文字。" : $"可手动开麦：{device}。开麦后持续发送声音，直到关闭麦克风或停止观察。";
+                var voice = device == null ? "本轮仅文字，麦克风已禁用。" : $"可手动开麦：{device}。开麦后持续发送声音，直到关闭麦克风或停止观察。";
                 var duration = external ? "两分钟" : "五分钟";
-                var prompt = original == null ? "" : $"外部委派 {original.Operation:N}\n{original.Text}\n允许原客户端追加最多八条指令，不开麦。请核对完整操作编号。\n";
-                var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = "向实时服务共享前台窗口？",
-                    Content = prompt + $"{view.Program} · {view.Width} × {view.Height} · {Views.SettingsPage.MaskSkyAccount(account)} · {sky.Model}\n" +
-                         $"确认后会发送此窗口的实时画面和提交的文字，最多{duration}。仅可观察，不授权键鼠。切换到其他窗口会停止。\n" + voice,
-                    PrimaryButtonText = "共享此窗口", CloseButtonText = "取消" };
-                using (ct.Register(() => DispatcherQueue.TryEnqueue(() => { if (!_closed) dialog.Hide(); })))
-                    if (await dialog.ShowAsync() != ContentDialogResult.Primary) { Status("已取消共享。"); return; }
-                Check();
+                var target = desktop ? "整个副会话桌面" : "副会话前台窗口";
+                var strategy = original?.Strategy switch { "absolute" => "绝对定位", "relative" => "相对移动", _ => "自动（由本机选择）" };
+                var prompt = original == null ? "" : $"外部委派 {original.Operation:N}\n请求模式为{strategy}。允许原客户端追加最多八条指令。请核对完整操作编号和以下文字。\n\n{original.Text}\n";
+                var summary = $"{target} · {view.Program} · {view.Width} × {view.Height} · {Views.SettingsPage.MaskSkyAccount(account)} · {sky.Model}";
+                bool canControl = sky.Control && snapshot.Snapshot.AllowInput &&
+                    profile.Channels.SingleOrDefault(c => c.Id == tile.Target.Channel)?.InputLocked == false;
+                var details = new TextBlock { TextWrapping = TextWrapping.Wrap,
+                    Text = $"{summary}\n会发送实时画面和提交的文字，最多{duration}。切换本机窗口会停止。" +
+                        (desktop ? "其他窗口、通知及弹窗也会被分享。" : "") + $"\n{voice}\n{prompt}" };
+                var choice = await ConfirmAsync(new ContentDialog { Title = $"向实时服务共享{target}？",
+                    Content = new ScrollViewer { Content = details, MaxHeight = 360 },
+                    PrimaryButtonText = "仅观察", SecondaryButtonText = canControl ? "核对键鼠权限…" : "" });
+                if (choice == ContentDialogResult.Secondary && canControl)
+                {
+                    var selected = await ApproveLiveControlAsync(summary, duration, original, ConfirmAsync);
+                    if (selected == null) { Status("已取消共享和键鼠授权。"); return; }
+                    mode = selected.Value;
+                }
+                else if (choice != ContentDialogResult.Primary) { Status("已取消共享。"); return; }
                 await client.RequireAccountAsync(account, ct);
-                var pipe = await tile.OpenLiveAsync(window, profile.Version, view, original?.Operation, ct);
+                Check();
+                var pipe = await tile.OpenLiveAsync(window, profile.Version, view, original, mode, ct);
+                Check();
                 if (pipe.ServerPid != profile.Policy?.HostPid) throw new InvalidDataException();
                 using var source = await WorkspaceLiveSource.ConnectAsync(pipe, review.Value, Check, ct);
+                if (mode != WorkspaceLiveMode.Observe)
+                {
+                    executor = new(mode, external, Check, () => source.ReturnedFrame,
+                        tile.BindLiveControl(window, profile.Version, review.Value));
+                    start.Content = mode == WorkspaceLiveMode.Relative ? "停止共享和相对控制" : "停止共享和绝对控制";
+                }
                 if (original != null)
                 {
                     var next = await tile.InstructionAsync(window, review.Value, original.Operation, ct);
                     if (next != original) throw new InvalidOperationException("委派已变化，未发送文字。");
                     outstanding = next.Request;
                 }
-                control = new(device?.Id) { LocalConsole = !external, LineInput = device?.Line == true,
+                control = new(external ? null : device?.Id) { LocalConsole = !external, LineInput = !external && device?.Line == true,
                     QueuedDraftCurrent = Current, InstructionStatus = (_, phase) =>
                     {
                         if (Current() && original != null && outstanding is Guid pending && phase is "sent" or "unknown" or "discarded")
@@ -171,11 +235,12 @@ internal sealed partial class WorkspaceDisplay
                 using var backend = await SkydiveBackend.OpenAsync(client, account, ct);
                 Check();
                 var drive = new SkydiveLive.Drive(source, null, original?.Text ?? "", control,
-                    _ => throw SkyReceipt.Invalid(), (_, _, _) => throw SkyReceipt.Invalid(), new WorkspaceLiveObserver(Check), new());
+                    _ => throw SkyReceipt.Invalid(), (_, _, _) => throw SkyReceipt.Invalid(),
+                    executor is null ? new WorkspaceLiveObserver(Check) : executor, new());
                 await SkydiveLive.RunAsync(drive, backend, engine, Check, token => client.RequireAccountAsync(account, token), Status, ct);
-                Status("观察已结束。");
+                Status(executor == null ? "观察已结束。" : "实时控制已结束，请核对操作效果。");
             }
-            catch (OperationCanceledException) { Status("观察已停止。"); }
+            catch (OperationCanceledException) { Status(executor == null ? "观察已停止。" : "已停止共享并请求撤销控制。"); }
             catch (Exception ex)
             {
                 FailureLog.Write("workspace.live", code: ex.HResult, localOnly: true);
@@ -184,18 +249,46 @@ internal sealed partial class WorkspaceDisplay
             finally
             {
                 stop.Cancel();
+                var revoke = RevokeAsync();
                 if (!_closed) { console.Unbind(); strip.Visibility = Visibility.Collapsed; }
                 control?.Disconnect();
                 if (ack != null) await ack;
                 if (review.HasValue)
                 {
-                    try { await tile.ReviewSkyAsync(window, review.Value, false); }
+                    try
+                    {
+                        await revoke;
+                        if (executor?.Unconfirmed == true) Status("键鼠投递或释放未确认，请人工核对，勿重试。");
+                        else if (executor?.AwaitingReleasedFrame == true) Status("键鼠已释放，共享流未确认操作后的新画面。请人工核对，勿重试。");
+                    }
                     catch (Exception ex) { FailureLog.Write("workspace.live-revoke", code: ex.HResult, localOnly: true); Status("未确认后台停止，请检查连接。"); }
                 }
                 if (heartbeat != null) await heartbeat;
                 session = null;
-                if (!_closed) { start.Content = "实时观察"; offer.IsEnabled = true; }
+                if (!_closed) { start.Content = "实时观察"; offer.IsEnabled = scope.IsEnabled = true; }
             }
         }
+    }
+
+    private static async Task<WorkspaceLiveMode?> ApproveLiveControlAsync(string summary, string duration,
+        SkyInstruction? instruction, Func<ContentDialog, Task<ContentDialogResult>> confirm)
+    {
+        var options = new[] { WorkspaceLiveMode.Absolute, WorkspaceLiveMode.Relative }
+            .Where(mode => WorkspaceLiveApproval.Allowed(mode, instruction)).ToArray();
+        var modes = new ComboBox { PlaceholderText = "请选择本轮控制模式", HorizontalAlignment = HorizontalAlignment.Stretch,
+            ItemsSource = options.Select(mode => mode == WorkspaceLiveMode.Relative ? "相对移动和键盘" : "绝对定位和键盘").ToArray() };
+        var warning = instruction == null ? "模型将根据本机指令操作。" :
+            $"外部委派 {instruction.Operation:N}\n原客户端可追加最多八条指令，本次最多 60 步，麦克风禁用。";
+        var content = new StackPanel { Spacing = 12 };
+        content.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Text = $"{summary}\n{warning}\n最多{duration}。授权后可真实发送按键、文字和鼠标操作。请关闭敏感窗口。切换本机窗口或点击停止可撤销。" });
+        content.Children.Add(modes);
+        content.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap,
+            Text = "绝对定位使用共享画面的坐标。相对模式仅允许单次鼠标位移，键盘单独发送。每组结束后释放输入。" });
+        var dialog = new ContentDialog { Title = "单独授权本轮键鼠控制？", Content = content,
+            PrimaryButtonText = "共享并允许控制", IsPrimaryButtonEnabled = false };
+        modes.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = modes.SelectedIndex >= 0;
+        return await confirm(dialog) == ContentDialogResult.Primary && modes.SelectedIndex >= 0
+            ? options[modes.SelectedIndex] : null;
     }
 }

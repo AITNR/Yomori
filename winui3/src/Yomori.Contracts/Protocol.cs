@@ -2,9 +2,9 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 77, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 78, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
-    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress", "agent-replay", "task-archive", "wait-keep-game", "background-picture", "task-picture", "remove-watchdog", "sky-progress", "task-game", "agent-game", "task-stall", "sky-preview", "sky-navigation", "replace-monitor", "create-entry", "sky-sequence"];
+    public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress", "agent-replay", "task-archive", "wait-keep-game", "background-picture", "task-picture", "remove-watchdog", "sky-progress", "task-game", "agent-game", "task-stall", "sky-preview", "sky-navigation", "replace-monitor", "create-entry", "sky-sequence", "sky-live-control"];
 }
 
 public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
@@ -40,6 +40,14 @@ public sealed record SkyLivePipe(string Pipe, string Secret, int ServerPid, long
     public override string ToString() => "Skydive local video";
 }
 public sealed record SkyInspection(string Program, int Width, int Height, Guid? Review = null, bool Observe = false, bool Preview = false, string? Navigation = null, bool Frames = false, int ReaderPid = 0);
+public sealed record ControlLiveRequest(string Commands, int Width, int Height, bool Relative, long Sequence, long CapturedAtMs)
+{
+    public override string ToString() => "ControlLiveRequest";
+}
+public sealed record ControlLiveResult(Guid OperationId, string Delivery, bool Released, bool Evidence, int Completed, long ReleaseTicks, long FrameTicks, string ReasonCode)
+{
+    public override string ToString() => OperationId == Guid.Empty ? "ControlLiveResult" : $"ControlLiveResult operation={OperationId:N}";
+}
 public sealed record AgentInspection(string Channel, string Payload, string Logon, string Readiness, Guid? Confirmation = null, string? RepairTarget = null);
 public sealed record AgentInfo(string Channel, bool Online, string Readiness = "unknown", string? FinishGeneration = null, string? FinishTarget = null, string? CleanupGeneration = null, string? CleanupTarget = null);
 public sealed record ChannelRun(string Channel, string? Claim, string? CommandId, string? Generation, string State,
@@ -90,9 +98,14 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? FinishGeneration = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] LogSettings? LogOptions = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? ViewerWindow = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] PictureProgress? Picture = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] PictureProgress? Picture = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ControlLiveRequest? LiveControl = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? MirrorCredential = null)
+{
+    public override string ToString() => Operation == Guid.Empty ? "Command" : $"Command operation={Operation:N}";
+}
 public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null, SkyInspection? Sky = null, SkyLivePipe? LivePipe = null, SkyInstruction? Instruction = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null, SkyInspection? Sky = null, SkyLivePipe? LivePipe = null, SkyInstruction? Instruction = null, ControlLiveResult? LiveResult = null);

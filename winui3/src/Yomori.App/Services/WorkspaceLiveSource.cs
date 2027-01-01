@@ -12,6 +12,8 @@ internal sealed class WorkspaceLiveSource : SkyLiveSource, IDisposable
     private readonly object _gate = new();
     private DirectFrameSlot? _slot;
     private long _last;
+    // Read under the video pump's sample lease after the matching peer ACK.
+    internal WorkspaceVideoFrame ReturnedFrame { get; private set; }
     private bool _closed;
     private WorkspaceLiveSource(WorkspaceFrameReader reader, Action check, CancellationToken lifetime) =>
         (_reader, _check, _lifetime) = (reader, check, lifetime);
@@ -71,7 +73,7 @@ internal sealed class WorkspaceLiveSource : SkyLiveSource, IDisposable
 
     private async Task<long?> ReadAsync(DirectFrameSlot slot, Action<IntPtr, long> encode, CancellationToken ct)
     {
-        long stamp = 0;
+        WorkspaceVideoFrame returned = default;
         await _reader.ReadAsync((frame, token) =>
         {
             token.ThrowIfCancellationRequested();
@@ -80,14 +82,19 @@ internal sealed class WorkspaceLiveSource : SkyLiveSource, IDisposable
             {
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 if (frame.CapturedAtMs <= Volatile.Read(ref _last) || now - frame.CapturedAtMs is < 0 or >= 1500) return;
-                stamp = frame.CapturedAtMs;
-                encode(texture, stamp);
+                encode(texture, frame.CapturedAtMs);
+                returned = new(frame.Version, frame.Sequence, frame.CapturedAtMs);
             });
             return ValueTask.CompletedTask;
         }, ct).ConfigureAwait(false);
-        if (stamp == 0) return null;
-        Volatile.Write(ref _last, stamp);
-        return stamp;
+        // ReadAsync validates the returned ticket and the Host ACK before
+        // control can see this frame. A texture copy alone is insufficient.
+        ct.ThrowIfCancellationRequested();
+        _lifetime.ThrowIfCancellationRequested();
+        if (returned == default) return null;
+        ReturnedFrame = returned;
+        Volatile.Write(ref _last, returned.CapturedAtMs);
+        return returned.CapturedAtMs;
     }
     public void Dispose()
     {

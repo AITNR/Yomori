@@ -637,7 +637,7 @@ internal static class SkydiveLive
                         publishedBinding = capture.ConfirmedBinding;
                         drive.Bound?.Sent(width, height);
                         if (drive.Bound?.ObserveOnly == true && (count == 0 || capture.ForegroundChanged))
-                            drive.Control.Hint(drive.Bound is WorkspaceLiveObserver ? "仅观察窗口，本轮未授权键鼠。" :
+                            drive.Control.Hint(drive.Bound is WorkspaceLiveObserver ? "本轮仅观察，未授权键鼠。" :
                                 "当前前台归属或焦点尚未核实，仅查看，不投递操作。", false);
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
@@ -902,7 +902,8 @@ internal static class SkydiveLive
                                     {
                                         if (!Authorized(command.Received)) throw new SkyRefusal(SkyDeny.Superseded,
                                             command.Received < firstVideoAt ? 4 : !drive.Control.MediaReady ? 5 : 6);
-                                        if (command.Received > Environment.TickCount64 || (!console || batch.TargetBinding == null) && Environment.TickCount64 - command.Received >= 5000) throw new SkyRefusal(SkyDeny.Stale);
+                                        if (command.Received > Environment.TickCount64 || (!console || capture is WorkspaceLiveSource || batch.TargetBinding == null) &&
+                                            Environment.TickCount64 - command.Received >= 5000) throw new SkyRefusal(SkyDeny.Stale);
                                         if (!finish) drive.Control.ShowProgress("收到操作");
                                         if (finish)
                                         {
@@ -971,7 +972,9 @@ internal static class SkydiveLive
                                     if (Replaced(batch)) batch.ReplaceQueued();
                                     else batch.Deny(refusal.Reason);
                                     rejectedGroups++;
-                                    drive.Control.Hint(executor.ObserveOnly ? "仅可查看，等待目标就绪。" : refusal.Reason switch
+                                    drive.Control.Hint(executor is WorkspaceLiveControl live && live.PartiallyExecuted(batch) ? "本组已有操作投递，剩余操作已中止，不会重发。" :
+                                        executor is WorkspaceLiveObserver ? "本轮仅观察，未授权键鼠。" :
+                                        executor.ObserveOnly ? "仅可查看，等待目标就绪。" : refusal.Reason switch
                                     {
                                         SkyDeny.Policy => "当前桌面或控件不支持此操作，未执行。",
                                         SkyDeny.Cursor or SkyDeny.Position => "未确认指针位置或落点，未执行本步。",

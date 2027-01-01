@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceAgent.LiveDesktop.History.cs" Link="WorkspaceAgent.LiveDesktop.History.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceAgent.LiveDesktop.Evidence.cs" Link="WorkspaceAgent.LiveDesktop.Evidence.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/LiveWindowBatch.cs" Link="LiveWindowBatch.cs" />
+    <Compile Include="../../src/Yomori.App/Services/DirectFrameLayout.cs" Link="DirectFrameLayout.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ReadOnlyFrameBuffer.cs" Link="ReadOnlyFrameBuffer.cs" />
+    <Compile Include="../../src/Yomori.App/Services/WindowFrameFanout.cs" Link="WindowFrameFanout.cs" />
+    <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="FailureLog.cs" />
+  </ItemGroup>
+</Project>

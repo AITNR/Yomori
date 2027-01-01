@@ -89,12 +89,16 @@ internal sealed partial class HostState
         if (write)
         {
             verbs.Add("instruct");
-            scopes.Add("window");
+            scopes.AddRange(["window", "desktop"]);
             skyFields["target"] = skyFields["operation"] = batch;
             skyFields["channel"] = new { type = "string", maxLength = 64 };
-            skyFields["strategy"] = new { @enum = new[] { "auto" } };
+            skyFields["strategy"] = new { @enum = WorkspaceDelegation.Strategies(input) };
             skyFields["text"] = new { type = "string", maxLength = 800 };
-            description += "本机开启等待委派后，targets 返回短期窗口票据。用 channel、target、scope=window、strategy=auto、text、request 调用 start，用户核对后仅实时观察，无键鼠和麦克风。每 10 秒内用 operation 查 progress，instruct 需新 request 和最多 256 字的 text。暂停会停止共享，继续需重新核对。";
+            description += "本机开启等待委派后，targets 返回短期窗口或桌面票据。用票据中的 channel、target、scope（window 或 desktop）及 strategy、text、唯一 request 调用 start。";
+            description += input
+                ? "auto 由本机选择模式，absolute 仅申请绝对坐标控制，relative 仅申请相对移动控制。本机可改为仅观察或拒绝，申请本身不授予输入权限。"
+                : "仅支持 auto，用户确认后只能观察。";
+            description += "外部委派不能使用麦克风。每 10 秒内用 operation 查 progress，instruct 需新 request 和最多 256 字的 text。暂停会停止共享，继续需重新核对。";
         }
         const string approval = "必须带原 X-Yomori-Skydive-Client 请求头。使用独立 request 申请，在本机直传窗口核对确认码并允许。后续调用传 review，离开前台或 30 秒到期即停止。";
         var inspect = new { action = new { @enum = new[] { "start", "poll", "progress", "stop", "result" } }, request = batch, review = batch };

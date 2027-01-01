@@ -24,7 +24,7 @@ fn requested(text: &str) -> Result<Vec<&str>, String> {
 
 impl Binding {
     fn matches_activation(&self, target: &BoundWindow, epoch: u64, focus: isize) -> bool {
-        self.epoch == epoch
+        self.origin.is_none() && self.epoch == epoch
             && !self.revoked.load(Ordering::Acquire)
             && (self.observe || focus == target.window.hwnd)
             && self.target.exe.eq_ignore_ascii_case(&target.exe)
@@ -205,6 +205,7 @@ mod tests {
 
     fn binding(observe: bool) -> Binding {
         Binding {
+            origin: None,
             target: BoundWindow::fixture(),
             epoch: 8,
             observe,

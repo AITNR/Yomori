@@ -9,10 +9,12 @@ public sealed partial class ChannelsPage
 {
     // Do not start ordinary account scans, the embedded viewer or the main VM.
     private Action<Snapshot>? _renderWorkspaceChannels;
+    private Action<bool>? _setWorkspaceWritable;
+    internal void SetWorkspaceWritable(bool writable) => _setWorkspaceWritable?.Invoke(writable);
     internal bool EditingChannel { get; private set; }
     internal void UpdateWorkspace(Snapshot view) => _renderWorkspaceChannels?.Invoke(view);
 
-    internal ChannelsPage(Snapshot initial, Func<Command, Task<string>> apply)
+    internal ChannelsPage(Snapshot initial, Func<Snapshot, Command, Task<(bool Applied, string Message)>> apply)
     {
         var body = new StackPanel { Padding = new Thickness(24), Spacing = 14, MaxWidth = 950 };
         var cards = new StackPanel { Spacing = 12 };
@@ -27,25 +29,64 @@ public sealed partial class ChannelsPage
         body.Children.Add(cards);
         Content = new ScrollViewer { Content = body };
         Snapshot current = initial;
-        bool saving = false;
-        async Task SaveAsync(Command command)
+        bool saving = false, writable = true;
+        Action? checkDraft = null;
+        async Task<bool> SaveAsync(Snapshot basis, Command command)
         {
-            if (saving) return;
+            if (saving || !writable || !IsLoaded) return false;
             saving = true;
             cards.IsHitTestVisible = refresh.IsEnabled = false;
-            try { message.Text = await apply(command); }
+            try
+            {
+                var result = await apply(basis, command);
+                message.Text = result.Message;
+                return result.Applied;
+            }
             finally
             {
                 saving = false;
-                cards.IsHitTestVisible = refresh.IsEnabled = true;
+                cards.IsHitTestVisible = refresh.IsEnabled = writable;
                 Render(current);
             }
         }
-        refresh.Click += async (_, _) => await SaveAsync(new("snapshot"));
+        async Task ShowDraftAsync(ContentDialog dialog, TextBlock note, Snapshot basis, Func<Command> build)
+        {
+            // Retain the actual controls until the Host confirms the edit. A replacement Host
+            // may show fresh cards, but must never silently adopt the previous editor's target.
+            checkDraft = () =>
+            {
+                bool stale = current.Position.Epoch != basis.Position.Epoch || current.Revision != basis.Revision ||
+                    current.Profile?.Version != basis.Profile?.Version;
+                dialog.IsPrimaryButtonEnabled = writable && !stale;
+                note.Text = !writable ? "草稿已保留。请回到工作区重新接入或查询上次操作。" :
+                    stale ? "后台或配置已变化。请复制要保留的内容，取消后重新核对通道。" : "";
+            };
+            dialog.PrimaryButtonClick += async (_, args) =>
+            {
+                if (args.Cancel) return;
+                var deferral = args.GetDeferral();
+                args.Cancel = true;
+                try
+                {
+                    if (dialog.IsPrimaryButtonEnabled && await SaveAsync(basis, build())) args.Cancel = false;
+                    else if (dialog.IsPrimaryButtonEnabled) note.Text = message.Text;
+                }
+                catch (Exception error)
+                {
+                    FailureLog.Write("workspace.channel-save", error, localOnly: true);
+                    note.Text = "未确认通道修改，请回到工作区核对。";
+                }
+                finally { deferral.Complete(); }
+            };
+            checkDraft();
+            try { await dialog.ShowAsync(); }
+            finally { checkDraft = null; }
+        }
+        refresh.Click += async (_, _) => await SaveAsync(current, new("snapshot"));
         create.Click += async (_, _) => await EditTargetAsync(current, null);
         async Task EditTargetAsync(Snapshot view, ProfileChannel? original)
         {
-            if (saving || EditingChannel || view.Profile is not { } profile) return;
+            if (saving || !writable || EditingChannel || view.Profile is not { } profile) return;
             EditingChannel = true;
             try
             {
@@ -70,9 +111,8 @@ public sealed partial class ChannelsPage
                         errorText.Text = "请填写名称、主机和账户。";
                     }
                 };
-                if (await dialog.ShowAsync() == ContentDialogResult.Primary && IsLoaded)
-                    await SaveAsync(new("channel-target", Guid.NewGuid(), view.Revision, Name: name.Text.Trim(),
-                        Channel: original?.Id, Version: profile.Version, Enabled: true, Endpoint: new(host.Text.Trim(), account.Text.Trim())));
+                await ShowDraftAsync(dialog, errorText, view, () => new("channel-target", Guid.NewGuid(), view.Revision, Name: name.Text.Trim(),
+                    Channel: original?.Id, Version: profile.Version, Enabled: true, Endpoint: new(host.Text.Trim(), account.Text.Trim())));
             }
             catch (Exception error)
             {
@@ -99,8 +139,9 @@ public sealed partial class ChannelsPage
         void Render(Snapshot view)
         {
             current = view;
+            checkDraft?.Invoke();
             if (saving || view.Profile is not { } profile) return;
-            create.IsEnabled = view.Active == null && !view.Unresolved.HasValue && !view.Maintenance;
+            create.IsEnabled = writable && view.Active == null && !view.Unresolved.HasValue && !view.Maintenance;
             cards.Children.Clear();
             if (profile.Channels.Length == 0) cards.Children.Add(Note("工作区配置中没有远程通道。"));
             foreach (var channel in profile.Channels)
@@ -110,7 +151,7 @@ public sealed partial class ChannelsPage
                 var surface = view.Surfaces?.FirstOrDefault(s => s.Channel == channel.Id);
                 var enabled = new ToggleSwitch { Header = "启用通道", IsOn = channel.Enabled };
                 var edit = new Button { Content = "编辑名称和分辨率" };
-                edit.IsEnabled = enabled.IsEnabled = surface == null && view.Active == null && !view.Unresolved.HasValue && !view.Maintenance;
+                edit.IsEnabled = enabled.IsEnabled = writable && surface == null && view.Active == null && !view.Unresolved.HasValue && !view.Maintenance;
                 panel.Children.Add(new TextBlock { Text = channel.Name + " · " + channel.Id, FontSize = 18, TextWrapping = TextWrapping.Wrap });
                 panel.Children.Add(Note($"{channel.Host} · {channel.Account} · {channel.Width} × {channel.Height}"));
                 if (channel.InputLocked) panel.Children.Add(Note("输入已锁定。请选择纹理预览，原生窗口不可用。"));
@@ -124,11 +165,11 @@ public sealed partial class ChannelsPage
                 retarget.Click += async (_, _) => await EditTargetAsync(view, channel);
                 panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { edit, retarget } });
                 cards.Children.Add(new Border { Padding = new Thickness(16), Style = (Style)Application.Current.Resources["YomoriCardStyle"], Child = panel });
-                enabled.Toggled += async (_, _) => await SaveAsync(new("configure-channel", Guid.NewGuid(), view.Revision,
+                enabled.Toggled += async (_, _) => await SaveAsync(view, new("configure-channel", Guid.NewGuid(), view.Revision,
                     Channel: channel.Id, Version: profile.Version, Enabled: enabled.IsOn));
                 edit.Click += async (_, _) =>
                 {
-                    if (saving) return;
+                    if (saving || !writable || EditingChannel) return;
                     var name = new TextBox { Header = "名称", Text = channel.Name, MaxLength = 80 };
                     var width = new TextBox { Header = "宽度（640 至 4096）", Text = channel.Width.ToString(), MaxLength = 4 };
                     var height = new TextBox { Header = "高度（480 至 4096）", Text = channel.Height.ToString(), MaxLength = 4 };
@@ -152,9 +193,8 @@ public sealed partial class ChannelsPage
                     EditingChannel = true;
                     try
                     {
-                        if (await dialog.ShowAsync() == ContentDialogResult.Primary && IsLoaded)
-                            await SaveAsync(new("configure-channel", Guid.NewGuid(), view.Revision, width.Text + "x" + height.Text,
-                                name.Text, Channel: channel.Id, Version: profile.Version));
+                        await ShowDraftAsync(dialog, validation, view, () => new("configure-channel", Guid.NewGuid(), view.Revision,
+                            width.Text + "x" + height.Text, name.Text, Channel: channel.Id, Version: profile.Version));
                     }
                     catch (Exception error)
                     {
@@ -168,6 +208,13 @@ public sealed partial class ChannelsPage
                 if (!profile.Channels.Any(c => c.Id == agent.Channel)) cards.Children.Add(Note(agent.Channel + " · 独立监听 · " + Readiness(agent)));
         }
         _renderWorkspaceChannels = Render;
+        _setWorkspaceWritable = next =>
+        {
+            if (writable == next) return;
+            writable = next;
+            cards.IsHitTestVisible = refresh.IsEnabled = writable && !saving;
+            Render(current);
+        };
         Render(initial);
     }
 }
