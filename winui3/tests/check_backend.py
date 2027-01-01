@@ -544,6 +544,48 @@ def sky_checks(imported):
     assert status["phase"] == "pending_local_preview" and set(status) == {"phase", "review", "expires_in_ms"}
     assert sky_reply("cancel", token)["phase"] == "cancelled"
     assert ask_sky(caller, action="poll", review=token)["result"]["isError"]
+    def metadata(**fields):
+        response = ask_sky(caller, **fields)["result"]
+        assert not response["isError"], response
+        return json.loads(response["content"][0]["text"])
+    start = dict(action="start", request=uuid.uuid4().hex, scope="foreground_metadata")
+    assert metadata(action="status") == dict(available=True, scope="foreground_metadata", control=False, maxSamples=5)
+    for bad in [dict(start, scope="desktop"), dict(start, request="0" * 32), dict(start, text="private"),
+                dict(start, request=42), dict(start, scope=None)]:
+        assert ask_sky(caller, **bad)["error"]["code"] == -32602
+    begun = metadata(**start)
+    ticket = begun["review"]
+    assert begun["phase"] == "pending_local_preview" and begun["delivered"] == 0
+    assert not metadata(action="status")["available"]
+    assert metadata(**start)["review"] == ticket
+    assert ask_sky(uuid.uuid4().hex, **start)["result"]["isError"]
+    assert ask_sky(caller, action="observe")["result"]["isError"]
+    assert ask_sky(caller, **dict(start, request=uuid.uuid4().hex))["result"]["isError"]
+    for action in ("progress", "result", "pause", "resume", "stop", "handoff"):
+        assert ask_sky(uuid.uuid4().hex, action=action, review=ticket)["result"]["isError"]
+        assert ask_sky(caller, action=action, review=token)["result"]["isError"]
+        assert ask_sky(caller, action=action, review=ticket, extra=1)["error"]["code"] == -32602
+    for action in ("pause", "poll", "progress", "pause", "result"):
+        state = sky_reply(action, ticket)
+        assert state["phase"] == "paused" and state["expires_in_ms"] <= begun["expires_in_ms"]
+    assert sky_reply("resume", ticket)["phase"] == "pending_local_preview"
+    call("sky-review", Target=ticket, Enabled=True, error="denied")
+    call("sky-progress", Target=ticket, Enabled=True, error="invalid")
+    assert call("sky-progress", Target=ticket)["ObjectId"] == "ended"
+    terminal = sky_reply("handoff", ticket)
+    assert terminal == dict(phase="handed_off", review=ticket, scope="foreground_metadata", delivered=0, expires_in_ms=0)
+    assert metadata(**start) == terminal
+    successor = metadata(**dict(start, request=uuid.uuid4().hex))["review"]
+    assert successor != ticket
+    for action in ("progress", "result", "stop", "handoff"):
+        assert sky_reply(action, ticket) == terminal
+        assert ask_sky(uuid.uuid4().hex, action=action, review=ticket)["result"]["isError"]
+    for action in ("resume", "pause", "poll"):
+        assert ask_sky(caller, action=action, review=ticket)["result"]["isError"]
+    assert sky_reply("progress", successor)["phase"] == "pending_local_preview"
+    assert sky_reply("stop", successor)["phase"] == "cancelled"
+    assert metadata(action="status")["available"]
+    print("PASS Sky scoped start, pause, resume, handoff, receipt isolation and stale stop", flush=True)
     print("PASS Sky bounded observation separated from one-shot approval and stale local stop", flush=True)
     print("PASS Sky poll and cancellation isolated by caller and review", flush=True)
     if local_replay:
@@ -566,6 +608,14 @@ def sky_checks(imported):
             until(surfaces, lambda rows: not rows)
             call("surface-observe", **target, Enabled=True, Version=version, error="stale")
         print("PASS background observation denied on unconnected, wrong-mode and retired workers", flush=True)
+        expiring = dict(start, request=uuid.uuid4().hex)
+        code = metadata(**expiring)["review"]
+        paused = sky_reply("pause", code)
+        time.sleep(paused["expires_in_ms"] / 1000 + 0.2)
+        expired = sky_reply("result", code)
+        assert expired["phase"] == "expired" and expired["delivered"] == 0 and metadata(**expiring) == expired
+        assert ask_sky(caller, action="resume", review=code)["result"]["isError"]
+        print("PASS Sky paused deadline and expired request replay", flush=True)
     close()
     command.remove("--allow-graphics")
     sky_config.write_bytes(before_review)

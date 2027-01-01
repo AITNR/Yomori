@@ -78,7 +78,25 @@ internal sealed partial class WorkspaceDisplay : Window
             }
             async Task ResetAsync(Guid ticket)
             {
-                await Task.Delay(30000);
+                var started = Environment.TickCount64;
+                while (!_closed && observation == ticket && Environment.TickCount64 - started < 30000)
+                {
+                    await Task.Delay(1000);
+                    if (_closed || observation != ticket) return;
+                    try
+                    {
+                        var state = await _tiles[0].SkyProgressAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket);
+                        if (_closed || observation != ticket) return;
+                        if (state == "ended") break;
+                        inspect.Content = state == "paused" ? "已暂停，点击停止核对" : "停止限时核对";
+                    }
+                    catch (Exception error)
+                    {
+                        FailureLog.Write("workspace.sky-progress", code: error.HResult, localOnly: true);
+                        if (!_closed && observation == ticket) await RevokeAsync(ticket);
+                        return;
+                    }
+                }
                 if (!_closed && observation == ticket) { observation = null; inspect.Content = "检查 Skydive 目标"; }
             }
             Activated += (_, args) =>
@@ -127,13 +145,14 @@ internal sealed partial class WorkspaceDisplay : Window
                             {
                                 observation = ticket;
                                 inspect.Content = "停止限时核对";
-                                _ = ResetAsync(ticket);
                             }
                             await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket,
                                 decision == ContentDialogResult.Primary);
+                            if (!_closed && observation == ticket) _ = ResetAsync(ticket);
                         }
                         catch (InvalidOperationException error)
                         {
+                            if (!_closed && observation == ticket) await RevokeAsync(ticket);
                             FailureLog.Write("workspace.sky-review", code: error.HResult, localOnly: true);
                             if (!_closed && focus == basis && root.XamlRoot != null)
                                 await new ContentDialog { XamlRoot = root.XamlRoot, Title = "目标确认未生效", Content = error.Message, CloseButtonText = "关闭" }.ShowAsync();

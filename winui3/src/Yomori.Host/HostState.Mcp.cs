@@ -44,8 +44,9 @@ internal sealed partial class HostState
             Tool("yomori_scripts", "分页读取工作区脚本目录或当前传输状态。",
                 new { action = new { @enum = new[] { "catalog", "inspect" } }, projectId = id, limit, cursor }, true, "action")];
         if (!sky) return tools;
-        return [.. tools, Tool("yomori_skydive", "targets 申请一次，observe 申请限时核对同一目标（最多五次，间隔至少一秒，wait 时稍后再查）。30 秒内用同一客户端请求头和 review 确认码执行 poll 查询或 cancel 撤回，在本机直传窗口检查目标并核对确认码。仅返回程序名和尺寸，不共享画面或控制权。",
-            new { action = new { @enum = new[] { "targets", "observe", "poll", "cancel" } }, review = batch }, false, "action")];
+        return [.. tools, Tool("yomori_skydive", "targets 申请一次，observe 申请限时核对同一目标（最多五次，间隔至少一秒，wait 时稍后再查）。30 秒内用同一客户端请求头和 review 确认码执行 poll 查询或 cancel 撤回，在本机直传窗口检查目标并核对确认码。仅返回程序名和尺寸，不共享画面或控制权。status 查询可用性。start 需 scope=foreground_metadata 和唯一 request，返回 review。使用 review 调用 progress、pause、resume、poll、stop、handoff 或 result。交还后需本地另行开启人工输入。",
+            new { action = new { @enum = new[] { "targets", "observe", "poll", "cancel", "status", "start", "progress", "pause", "resume", "stop", "handoff", "result" } },
+                review = batch, request = batch, scope = new { @enum = new[] { "foreground_metadata" } } }, false, "action")];
     }
 
     internal async Task<(object Result, bool Failed)> McpAsync(string tool, JsonElement args, bool write, CancellationToken ct)

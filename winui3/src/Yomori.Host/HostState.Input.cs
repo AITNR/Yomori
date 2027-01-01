@@ -68,7 +68,7 @@ internal sealed partial class HostState
                         return Failure(id, "denied", "input", "相对移动需要本机目标会话的空闲 Rust 代理。", "请核对账户、端口、会话、版本及代理授权。");
                 }
                 var token = Guid.NewGuid();
-                _skyReview = null;
+                EndSkyReview("handed_off");
                 _manualGrant = new(token, peer, gesture.Window, c.Instance, c.Lease, c.Binding, Environment.TickCount64, motion);
                 return new(id, Position, ObjectId: token.ToString("N"));
             }
