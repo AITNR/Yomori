@@ -1240,13 +1240,14 @@ impl Runner {
             let token = self.start_log_tail(task);
             let outcome = self.run_one_task(task, index as i32 + 1, total, token);
             self.stop_log_tail(token);
-            if outcome == RunOutcome::ReplayFailed {
+            if matches!(outcome, RunOutcome::CleanupUnconfirmed | RunOutcome::ReplayFailed) {
+                let message = if outcome == RunOutcome::ReplayFailed {
+                    "工作区回放未完成，未启动后续任务，请核实父程序状态。"
+                } else {
+                    "画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。"
+                };
                 self.state.lock().unwrap().session_finish = finish_mode::KEEP;
-                return self.finish(false, "工作区回放未完成，未启动后续任务，请核实父程序状态。");
-            }
-            if outcome==RunOutcome::CleanupUnconfirmed {
-                self.state.lock().unwrap().session_finish=finish_mode::KEEP;
-                return self.finish(false,"画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。");
+                return self.finish(false, message);
             }
             if outcome == RunOutcome::Handoff {
                 match self.freeze_item(index as i32 + 1, total) {

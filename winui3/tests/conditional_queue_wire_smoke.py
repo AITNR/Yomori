@@ -114,7 +114,9 @@ def run(exe, stall=False, worker=None, replay=False):
                     def terminal(id_, outcome, phase, timeout=10):
                         frame = until(lambda m: m["type"] == "status" and m["id"] == id_
                                       and m["phase"] in ("done", "error", "stopped"), timeout)
-                        assert frame["terminalOutcome"] == outcome and frame["phase"] == phase
+                        assert frame["terminalOutcome"] == outcome and frame["phase"] == phase, (
+                            id_, frame.get("terminalOutcome"), frame.get("phase"),
+                            [(e.get("Kind"), e.get("Message"), e.get("IsAbnormal")) for e in frame.get("events", [])])
                         assert any(e["Kind"] == "finished" for e in frame["events"])
                         evidence["cases"].append({"case": outcome, "phase": phase, "finished_on_same_frame": True})
 
@@ -310,7 +312,8 @@ exit 7
     profile.write_text(json.dumps(dict(version=2, window=dict(process="HostWorker"),
                                        steps=[dict(kind="template", imageFile=template.name)] * 2)))
     files.insert(1, template)
-    step.update(locator="template", workspace_replay_digest=hashlib.sha256(
+    # The success fixture exits its parent immediately, after the real two-second launch confirmation.
+    step.update(locator="template", delay_seconds=4, workspace_replay_digest=hashlib.sha256(
         b"".join(hashlib.sha256(path.read_bytes()).digest() for path in files)).hexdigest().upper())
     for cmd, data in [("0f0000000022", b"changed template"), ("0f0000000023", b"fixture template")]:
         template.write_bytes(data)
