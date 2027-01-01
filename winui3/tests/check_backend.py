@@ -12,7 +12,8 @@ import tempfile
 import uuid
 
 soak = sys.argv[1:2] == ["--local-soak"]
-local_replay = soak or sys.argv[1:2] == ["--local-replay"]
+catalog = sys.argv[1:2] == ["--local-catalog"]
+local_replay = soak or catalog or sys.argv[1:2] == ["--local-replay"]
 if not __debug__ or sys.platform != "win32" or (not local_replay and os.getenv("GITHUB_ACTIONS") != "true"):
     raise SystemExit("Full integration requires Windows Actions. Use --local-replay for the isolated failure fixture.")
 
@@ -1204,12 +1205,10 @@ def disconnect_during_dispatch(remote, reader, send):
         print("PASS observer exit at", phase, "single terminal record after retry", flush=True)
 
 
-def local_dispatch_checks(task):
+def provision_local_peer():
     # Synthetic peer only. No elevation or session operations, never execute received frames.
     import base64
-    import hmac
     key = os.urandom(32)
-    encode = lambda data: base64.b64encode(data).decode("ascii")
     # RdpConfig normalizes ports outside 23200..23999. Leave 23200 for its default listener.
     import random
     with socket.socket() as reserve:
@@ -1221,13 +1220,21 @@ def local_dispatch_checks(task):
                 continue
         else:
             raise RuntimeError("No free workspace fixture port")
-    (root / "agent.key").write_text(encode(key))
+    (root / "agent.key").write_text(base64.b64encode(key).decode("ascii"))
     (root / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account="fixture", Session=42, Port=port)))
     manifest = root / "config.json"
     local_config = json.loads(manifest.read_text(encoding="utf-8-sig"))
     local_config.setdefault("rdp", {})["channels"] = [dict(id="test", enabled=True, host="127.0.0.1", user="fixture",
         name="synthetic", desktop_width=1280, desktop_height=720, agent_port=port)]
     manifest.write_text(json.dumps(local_config))
+    return port, key
+
+
+def local_dispatch_checks(task):
+    import base64
+    import hmac
+    port, key = provision_local_peer()
+    encode = lambda data: base64.b64encode(data).decode("ascii")
     shutil.copyfile(scripts / "HostWorker.exe", scripts / "WireGame.exe")
     command.extend(["--allow-agent", "--allow-agent-replay"])
     boot(False)
@@ -1426,7 +1433,65 @@ def isolated_soak(seconds):
     print("PASS isolated reopen duration_seconds", seconds, flush=True)
 
 
+def isolated_catalog():
+    boot(False)
+    initial = call("snapshot")["Snapshot"]
+    write("complete-wizard", initial["Revision"], Name="manual", Enabled=True, Version=initial["Profile"]["Version"])
+    local_edit("automatic", Enabled=False)
+    close()
+    provision_local_peer()
+    command.extend(["--allow-agent", "--allow-graphics"])
+    config = root / "config.json"
+    settings = json.loads(config.read_text(encoding="utf-8-sig"))
+    settings["skydive"] = dict(enabled=True, control_enabled=True, external_enabled=True)
+    config.write_text(json.dumps(settings))
+    header = {"X-Yomori-Skydive-Client": uuid.uuid4().hex}
+
+    def check_tools(expected, **headers):
+        items = rpc("tools/list", **headers)["result"]["tools"]
+        assert sorted(t["name"] for t in items) == sorted("yomori_" + name for name in expected)
+        assert all(t["inputSchema"]["additionalProperties"] is False for t in items)
+
+    def connect(**args):
+        result = rpc("tools/call", dict(name="yomori_connect", arguments=args), **header)["result"]
+        assert not result["isError"], result
+        return json.loads(result["content"][0]["text"])
+
+    common = {"status", "tasks", "config", "scripts"}
+    read = common | {"window", "frames", "screenshot", "skydive"}
+    for mode, allow_input in (("read", False), ("write", False), ("write", True)):
+        if allow_input:
+            command.append("--allow-input")
+        boot(False, mcp=mode)
+        check_tools(common | ({"stop"} if mode == "write" else set()))
+        visible = read | ({"stop", "connect"} if mode == "write" else set())
+        check_tools(visible | ({"input"} if allow_input else set()), **header)
+        if allow_input:
+            snap = call("snapshot")["Snapshot"]
+            invite = dict(action="request", request=uuid.uuid4().hex, channel="test", mode="mstscax_capture", disconnect=False)
+            entry = connect(**invite)
+            assert entry["phase"] == "pending_local_confirmation" and 59000 <= entry["expires_in_ms"] <= 60000
+            assert not call("snapshot")["Snapshot"]["Surfaces"]
+            time.sleep(entry["expires_in_ms"] / 1000 + 0.25)
+            expired = connect(action="status", review=entry["review"])
+            assert expired["phase"] == "expired" and connect(**invite) == expired
+            other = connect(**dict(invite, request=uuid.uuid4().hex))
+            assert other["review"] != entry["review"]
+            assert connect(action="cancel", review=entry["review"]) == expired
+            assert connect(action="status", review=other["review"])["phase"] == "pending_local_confirmation"
+            assert call("revoke-mcp", epoch=snap["Position"]["Epoch"], Target="write", Enabled=False)["ObjectId"] == "read"
+            check_tools(read, **header)
+            call("surface-invite", Revision=snap["Revision"], Channel="test", Name="mstscax_capture",
+                 Version=snap["Profile"]["Version"], Instance=str(uuid.uuid4()), error="unavailable")
+        assert not call("snapshot")["Snapshot"]["Surfaces"]
+        close()
+    print("PASS six tool lists, invitation expiry, stale cancel isolation and live revocation without connection")
+
+
 try:
+    if catalog:
+        isolated_catalog()
+        raise SystemExit(0)
     if soak:
         assert len(sys.argv) == 4 and sys.argv[3] in ("smoke", "8h")
         isolated_soak(1 if sys.argv[3] == "smoke" else 28800)
