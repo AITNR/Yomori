@@ -571,7 +571,7 @@ internal sealed partial class HostState : IDisposable
                 t.Task.WaitMode is Yomori.Models.WaitModes.WindowTitle or Yomori.Models.WaitModes.CmdlineKeyword ? t.Task.WaitProcessName : null)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
-            _maintenance, _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
+            _maintenance, RecoveryWarning ?? _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
@@ -793,6 +793,7 @@ internal sealed partial class HostState : IDisposable
                 Changed("mcp-expired", null);
                 StopMcp?.Invoke();
             }
+            TickRecovery();
             TickPackages();
             _findings.Sweep(_maintenance || _blocked);
             if (_tray?.Available is bool available && TrayInstalled != available)

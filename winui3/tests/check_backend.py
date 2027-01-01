@@ -286,6 +286,7 @@ def close():
 try:
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-agent-repair"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-auto-connect"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-auto-connect", "--allow-agent"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-mcp-write"], timeout=12).returncode == 5
@@ -1729,8 +1730,36 @@ try:
         assert recovered["Profile"]["AutoExit"] and recovered["AutoExitBatch"] is None
         assert recovered["Latest"]["Batch"] == last["Batch"] and recovered["Latest"]["State"] == "completed"
         assert len((exit_scripts / "starts.txt").read_text().splitlines()) == len(call("history")["History"]) == 3
-        close()
         print("PASS auto-exit: stop, stale batch and epoch, cancel, clean exit, restart without replay", flush=True)
+        # A real crash with the harmless worker still alive. The new host must keep
+        # watching the same identity without a client sending operation requests.
+        (exit_scripts / "finish.flag").unlink()
+        interrupted = edit("start", Target=exit_slot)["Run"]
+        observation = exiting / "logs" / (interrupted["Batch"] + ".steps.processes.json")
+        until(lambda: observation.exists() and len((exit_scripts / "starts.txt").read_text().splitlines()) == 4, bool)
+        saved = observation.read_bytes()
+        stamp, = json.loads(saved)
+        process.kill()
+        process.wait(10)
+        boot()
+        watching = until(snap, lambda v: str(stamp["Pid"]) in (v["Warning"] or ""))
+        assert watching["Active"] is None and watching["Latest"]["State"] == "uncertain"
+        proof = dict(Operation=interrupted["Operation"], Target=interrupted["Batch"], Enabled=True)
+        try:
+            observation.write_text(json.dumps([dict(stamp, StartedUtc=1)]))
+            call("acknowledge-interruption", **proof, error="busy")
+            edit("start", Target=exit_slot, error="busy")
+        finally:
+            observation.write_bytes(saved)
+            (exit_scripts / "finish.flag").touch()
+        observed = until(snap, lambda v: "未再观察到原进程" in (v["Warning"] or ""))
+        assert observed["Unresolved"] == interrupted["Operation"] and observed["AutoExitBatch"] is None
+        assert any(c["Kind"] == "process-observation" for c in call("changes", After=watching["Position"])["Changes"])
+        assert len((exit_scripts / "starts.txt").read_text().splitlines()) == len(call("history")["History"]) == 4
+        call("acknowledge-interruption", **proof)
+        assert snap()["Maintenance"] and snap()["Latest"]["State"] == "acknowledged"
+        close()
+        print("PASS live worker after host crash, changed evidence held, exit observed without replay or settlement", flush=True)
     finally:
         if process and process.poll() is None:
             process.kill()

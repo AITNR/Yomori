@@ -40,15 +40,23 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
             Workspace.Save(file, records);
         }
     }
+    // Retain every verified live identity for the lifetime of this host. Replacing or
+    // removing the on-disk evidence while the worker is running cannot clear a hold.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ProcessStamp, byte> _observed = new();
     public string? RecoveryHold(string batch)
     {
         var path = ProcessPath(batch);
         try
         {
-            if (!File.Exists(path)) return null;
-            var records = Workspace.Load<ProcessStamp[]>(path);
-            if (records.Length == 0) return "原进程记录为空，请检查工作区记录。";
-            foreach (var stamp in records)
+            ProcessStamp[] records;
+            try
+            {
+                records = Workspace.Load<ProcessStamp[]>(path);
+                if (records.Length == 0) return "原进程记录为空，请检查工作区记录。";
+            }
+            catch (FileNotFoundException) { records = []; }
+            int? live = null;
+            foreach (var stamp in records.Concat(_observed.Keys.Where(s => s.Batch == batch)).Distinct())
             {
                 if (stamp == null || stamp.Batch != batch || stamp.Pid <= 0 || stamp.StartedUtc <= 0 || stamp.Session < 0)
                     return "原进程记录不完整，请检查工作区记录。";
@@ -57,14 +65,19 @@ public sealed class ExecutionLog(Workspace workspace, TimeProvider clock)
                     using var process = System.Diagnostics.Process.GetProcessById(stamp.Pid);
                     if (!process.HasExited && process.StartTime.ToUniversalTime().Ticks == stamp.StartedUtc &&
                         process.SessionId == stamp.Session && !process.HasExited)
-                        return $"原批次的本机进程 {stamp.Pid} 仍在运行，请等待它退出后再次核实。";
+                    {
+                        _observed.TryAdd(stamp, 0);
+                        live ??= stamp.Pid;
+                        continue;
+                    }
                 }
-                catch (ArgumentException) { continue; } // PID no longer present
+                catch (ArgumentException) { /* PID no longer present */ }
+                _observed.TryRemove(stamp, out _);
             }
-            return null;
+            return live.HasValue ? $"原批次的本机进程 {live} 仍在运行，请等待它退出后再次核实。" : null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or
-            System.ComponentModel.Win32Exception or InvalidOperationException)
+            System.ComponentModel.Win32Exception or InvalidOperationException or InvalidDataException)
         {
             FailureLog.Write("workspace.recovery-observe", error, batch, localOnly: true);
             return "暂时无法核对原批次进程，请检查读取权限和记录后重试。";

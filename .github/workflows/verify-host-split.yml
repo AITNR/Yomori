@@ -26,7 +26,8 @@ jobs:
 
   backend:
     runs-on: windows-latest
-    timeout-minutes: 12
+    # Includes real calendar boundaries, three 15s observations and a host crash/restart.
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
