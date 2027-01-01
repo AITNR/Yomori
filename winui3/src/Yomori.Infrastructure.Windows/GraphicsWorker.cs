@@ -75,10 +75,10 @@ public static class GraphicsWorker
                 {
                     var command = next.GetAwaiter().GetResult();
                     next = LocalPipe.ReadAsync<GraphicsControl>(pipe, CancellationToken.None);
-                    if (command.Kind == "connect")
+                    if (command.Kind is "connect" or "connect-saved")
                     {
                         Report(new("authorizing"));
-                        desktop.Connect(root);
+                        desktop.Connect(root, command.Kind == "connect-saved");
                     }
                     else if (command.Kind == "gesture")
                     {
@@ -123,14 +123,14 @@ public static class GraphicsWorker
         private Guid _lease;
         private long _renewed, _lastPoll;
         public bool Created { get; private set; }
-        public void Connect(string root)
+        public void Connect(string root, bool savedOnly)
         {
             if (Created) throw new InvalidOperationException("该进程已有连接。");
             var path = Path.Combine(root, "config.json");
             Workspace.CheckPath(path);
             var source = LegacyQueueSource.Capture(path);
             if (source.Digest != target.Version) throw new InvalidOperationException("配置已改变，请重新核对目标。");
-            string password = ResolvePassword(target, source);
+            string password = ResolvePassword(target, source, savedOnly);
             if (!source.IsCurrent()) throw new InvalidOperationException("确认期间目标已改变，本次未连接。");
             if (target.Mode is ClientModes.Embedded or ClientModes.DirectGpu)
             {
@@ -269,11 +269,12 @@ public static class GraphicsWorker
             if (_window != IntPtr.Zero && NativeMethods.IsWindow(_window)) NativeMethods.DestroyWindow(_window);
         }
     }
-    private static string ResolvePassword(GraphicsTarget target, LegacyQueueSource source)
+    private static string ResolvePassword(GraphicsTarget target, LegacyQueueSource source, bool savedOnly)
     {
         var key = RdpCredentialStore.WorkspaceKey(target.Workspace, target.Host, target.User);
         var stored = RdpCredentialStore.ReadSecretWithStatus(key);
         if (stored.Status == CredentialReadStatus.Found && !string.IsNullOrEmpty(stored.Secret)) return stored.Secret;
+        if (savedOnly) throw new InvalidOperationException("自动连接需要已保存的工作区凭据。请在界面中手动连接一次。");
         if (stored.Status == CredentialReadStatus.Failed) throw new InvalidOperationException("无法访问工作区凭据。");
         var info = new Prompt { Size = Marshal.SizeOf<Prompt>(), Title = "Yomori 独立工作区",
             Message = $"远程桌面 {target.Host} · {target.User}。仅用于此工作区。" };

@@ -145,10 +145,10 @@ public sealed class GraphicsSession : IDisposable
             }
         }
     }
-    public void Confirm()
+    public void Confirm(bool savedOnly = false)
     {
         if (_requested || _closing || _status.State != "ready") throw new InvalidOperationException("该宿主尚未就绪或已收到连接请求。");
-        Post(new("connect"));
+        Post(new(savedOnly ? "connect-saved" : "connect"));
         _requested = true;
     }
     public void Mount(Guid lease, bool renew, bool observer = false)

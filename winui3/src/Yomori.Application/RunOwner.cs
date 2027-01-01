@@ -6,7 +6,7 @@ public sealed record Child(string Id, string Name, string File, int DelaySeconds
 public sealed record LogSource(string Encoding, string View, string[] Keywords, bool FollowTail, string Preset, string Pattern);
 public sealed record Launch(string? File, int TimeoutMinutes, int WaitSeconds, string Name, IReadOnlyList<Child> Children, string? Log = null, string Args = "", LogSource? Source = null, string TimeoutAction = "kill_and_continue", string WaitMode = "direct_process", string? MonitorPath = null);
 public sealed record Work(string Batch, string Slot, string Claim, IReadOnlyList<Launch> Steps, string Channel, string? Generation, string? Command, bool TimeoutShots = false, bool ErrorShots = false,
-    WaitGuard? Before = null, string Finish = "keep");
+    WaitGuard? Before = null, string Finish = "keep", WaitGuard? Admission = null, int AgentWaitSeconds = 0, bool AutoConnect = false);
 public sealed record WaitGuard(long Revision, DateOnly Day, string ConfigVersion);
 public sealed record Completion(string State, int? ExitCode, string? Reason);
 public interface IExecutor
@@ -32,6 +32,7 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
     private sealed record Session(Work Work, RunCommandRequest Command, CancellationTokenSource Stop)
     {
         public volatile bool ScriptOnly;
+        public string? BoundGeneration { get; set; }
     }
     private sealed class Batch(string id)
     {
@@ -41,10 +42,18 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
     }
     private Batch? _current;
     public string? ActiveBatch => _current?.Id;
+    public bool BindAgent(Work work, string generation)
+    {
+        if (_current is not { } active || active.Id != work.Batch || !active.Pending.TryGetValue(work.Channel, out var session) ||
+            !ReferenceEquals(work, session.Work) || work.Admission == null || work.Generation != null ||
+            session.BoundGeneration != null || session.Stop.IsCancellationRequested || string.IsNullOrWhiteSpace(generation)) return false;
+        session.BoundGeneration = generation;
+        return true;
+    }
     public bool StopScript(string batch, string channel, string command, Func<string, bool> supports)
     {
         if (_current is not { } active || active.Id != batch || !active.Pending.TryGetValue(channel, out var session) ||
-            session.Work.Command != command || session.Work.Generation is not { } generation || !supports(generation)) return false;
+            session.Work.Command != command || (session.Work.Generation ?? session.BoundGeneration) is not { } generation || !supports(generation)) return false;
         if (session.Stop.IsCancellationRequested) return session.ScriptOnly;
         session.ScriptOnly = true;
         session.Stop.Cancel();
@@ -75,7 +84,7 @@ public sealed class RunOwner(ICalendar calendar, IExecutor executor, TimeProvide
             foreach (var work in plans)
             {
                 var command = new RunCommandRequest(batch, work.Channel, work.Generation ?? Guid.NewGuid().ToString("N"),
-                    work.Command, work.Generation != null, work.Steps.Count);
+                    work.Command, work.Channel.Length != 0, work.Steps.Count);
                 if (work.Batch != batch || active.Pending.ContainsKey(work.Channel) || !ledger.TryRegister(command, command) ||
                     !ledger.TryReserveLaunch(command, work.Channel, command.SessionId, work.Command) ||
                     ledger.TakeWriteDirective(command, work.Channel, command.SessionId, work.Command) == null)

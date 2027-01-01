@@ -121,6 +121,18 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         {
             CredentialReadStatus.Found => "found", CredentialReadStatus.Missing => "missing", _ => "failed"
         }, c.Host, c.User, c.DesktopWidth, c.DesktopHeight, InputLocked(c), c.AgentPort)).ToArray();
+    public GraphicsTarget AutomaticTarget(string channel)
+    {
+        CheckChannel(channel);
+        var target = Target(channel, ClientModes.Embedded);
+        var endpoint = _listeners?.Require(channel);
+        if (_listeners?.AllowAutoConnect != true || string.IsNullOrWhiteSpace(endpoint?.AutoConnectHost) ||
+            !string.Equals(target.Host, endpoint.AutoConnectHost, StringComparison.OrdinalIgnoreCase) ||
+            !RdpTargets.IsLocal(target.Host) || !endpoint.SeparateSession ||
+            RdpCredentialStore.WorkspaceStatus(_id, target.Host, target.User) != CredentialReadStatus.Found)
+            throw new InvalidOperationException("自动连接需要独立会话、匹配的本机目标和已保存的工作区凭据。");
+        return target;
+    }
     public GraphicsTarget Target(string? channel, string? mode)
     {
         CheckCurrent();

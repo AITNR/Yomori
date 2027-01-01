@@ -286,6 +286,8 @@ def close():
 try:
     assert subprocess.run(command + ["--allow-input"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-shots"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-auto-connect"], timeout=12).returncode == 2
+    assert subprocess.run(command + ["--allow-auto-connect", "--allow-agent"], timeout=12).returncode == 2
     assert subprocess.run(command + ["--allow-mcp-write"], timeout=12).returncode == 5
     boot(False, "read")
     rpc("ping", Authorization="Bearer missing", status=401)
@@ -1575,18 +1577,28 @@ try:
         with socket.socket() as reserve:
             reserve.bind(("127.0.0.1", 0))
             port = reserve.getsockname()[1]
-        (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account=username, Session=session.value, Port=port)))
+        (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account=username, Session=session.value, Port=port, WaitForAgentSeconds=45)))
         sandbox = imported / "scripts"
         (sandbox / "fixture.flag").touch()
         boot(False)
+        receipt = sandbox / "starts.txt"
+        cancelled = write("start", revision, Target=remote)["Run"]
+        assert cancelled["Generation"] is None and cancelled["CommandId"] and not receipt.exists()
+        call("stop", Target=cancelled["Batch"], Channel="test")
+        until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
+        op = uuid.uuid4().hex
+        started = write("start", revision, Target=remote, op=op)["Run"]
+        assert not receipt.exists() and started["Generation"] is None and started["CommandId"] != cancelled["CommandId"]
+        assert write("start", revision, Target=remote, op=op)["Run"] == started
         child_env = {k: v for k, v in os.environ.items() if k.upper() != "PROGRAMDATA"}
         child_env["ProgramData"] = str(private_data)
         agent = subprocess.Popen([agent_program, "--agent", f"--connect:127.0.0.1:{port}"], cwd=imported, env=child_env)
         try:
             until(lambda: call("snapshot")["Snapshot"]["AgentOnline"], bool, 30)
-            op = uuid.uuid4().hex
-            started = write("start", revision, Target=remote, op=op)["Run"]
-            receipt = sandbox / "starts.txt"
+            bound = until(lambda: call("operation", Operation=op)["Run"], lambda r: r["Generation"], 20)
+            assert bound["Generation"] == bound["Channels"][0]["Generation"]
+            assert all(bound[k] == started[k] for k in ("Batch", "Claim", "CommandId"))
+            print("PASS cancel before agent, delayed Rust admission with unchanged claim and command", flush=True)
             until(lambda: call("history")["History"][0], lambda r: receipt.exists() or r["State"] != "running", 25)
             assert receipt.exists(), call("history")["History"][0]
             assert write("start", revision, Target=remote, op=op)["Run"]["Batch"] == started["Batch"]

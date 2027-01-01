@@ -5,7 +5,7 @@ using Yomori.Services;
 namespace Yomori.Backend.Windows;
 
 public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, ExecutionLog log,
-    Func<Work, CancellationToken, Task<bool>> resume) : IExecutor
+    Func<Work, CancellationToken, Task<bool>> resume, Func<Work, CancellationToken, Task<string>> admit) : IExecutor
 {
     public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, Func<bool> scriptOnly)
     {
@@ -26,6 +26,17 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             { return new("failed", null, "等待后无法核实计划或目标，请重新预检。"); }
             finally { log.Record(work, 1, state, timer.ElapsedMilliseconds); }
             if (work.Steps.Count == 1) return new("completed", 0, null);
+        }
+        if (work.Admission != null)
+        {
+            try { work = work with { Generation = await admit(work, stop) }; }
+            catch (InvalidOperationException error) { return new("failed", null, error.Message); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or System.ComponentModel.Win32Exception)
+            {
+                FailureLog.Write("workspace.agent-admission", error, work.Batch, localOnly: true);
+                return new("failed", null, "等待代理期间无法核对计划或连接目标，未派发。");
+            }
+            stop.ThrowIfCancellationRequested();
         }
         if (work.Channel.Length != 0)
             return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop, log, scriptOnly);

@@ -6,21 +6,22 @@ using Yomori.Transport;
 
 if (args is ["--task-log-model-worker", ..]) return WorkspaceLogs.RunModelWorker(args);
 if (args is ["--graphics-worker", var nonce, var parent]) return GraphicsWorker.Run(nonce, parent);
-if (args.Length is < 2 or > 11 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
-    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray" or "--allow-agent" or "--allow-desktop" or "--allow-graphics" or "--allow-mcp" or "--allow-mcp-write" or "--allow-input" or "--allow-shots" or "--allow-session-finish")) || args.Skip(2).Distinct().Count() != args.Length - 2)
+if (args.Length is < 2 or > 13 || args[0] != "--workspace" || !Guid.TryParse(args[1], out var workspaceId) ||
+    workspaceId == Guid.Empty || args.Skip(2).Any(a => a is not ("--allow-local" or "--tray" or "--allow-agent" or "--allow-desktop" or "--allow-graphics" or "--allow-mcp" or "--allow-mcp-write" or "--allow-input" or "--allow-shots" or "--allow-session-finish" or "--allow-auto-connect")) || args.Skip(2).Distinct().Count() != args.Length - 2)
 {
-    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray] [--allow-agent [--allow-shots] [--allow-session-finish]] [--allow-desktop] [--allow-graphics [--allow-input]] [--allow-mcp [--allow-mcp-write]]");
+    Console.Error.WriteLine("Yomori.Host --workspace <GUID> [--allow-local] [--tray] [--allow-agent [--allow-shots] [--allow-session-finish]] [--allow-desktop] [--allow-graphics [--allow-input] [--allow-auto-connect]] [--allow-mcp [--allow-mcp-write]]");
     return 2;
 }
 try
 {
+    if (args.Contains("--allow-auto-connect") && (!args.Contains("--allow-agent") || !args.Contains("--allow-graphics"))) return 2;
     if (args.Contains("--allow-input") && !args.Contains("--allow-graphics")) return 2;
     if (args.Contains("--allow-session-finish") && !args.Contains("--allow-agent")) return 2;
     if (args.Contains("--allow-shots") && !args.Contains("--allow-agent")) return 2;
     var access = WorkspaceMcp.Configure(args);
     using var installation = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
     using var workspace = new Workspace(workspaceId);
-    using var agent = args.Contains("--allow-agent") ? new WorkspaceAgents(workspace, args.Contains("--allow-shots"), args.Contains("--allow-session-finish")) : null;
+    using var agent = args.Contains("--allow-agent") ? new WorkspaceAgents(workspace, args.Contains("--allow-shots"), args.Contains("--allow-session-finish"), args.Contains("--allow-auto-connect")) : null;
     using var state = new HostState(workspace, args.Contains("--allow-local"), TimeProvider.System, agent, args.Contains("--allow-desktop"), args.Contains("--allow-graphics"));
     var name = LocalPipe.Name(workspaceId, AppContext.BaseDirectory);
     using var closing = new CancellationTokenSource();

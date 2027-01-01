@@ -130,7 +130,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     {
         var (doc, today, selected, queues) = SelectQueues(slot, revision, automatic, now, channel, day, rule);
         // Validate every program and agent before the first durable claim.
-        var plans = queues.Select(queue => Prepare(queue, doc, batch, slot, today)).ToArray();
+        var plans = queues.Select(queue => Prepare(queue, doc, batch, slot, today, automatic)).ToArray();
         var claims = CalendarSchedule.Claim<Work>(plans, today, selected, now, w => w.Channel,
             w => w.Steps.Select(step => step.Name), w => w.Channel.Length == 0 ? "本机" : w.Channel,
             pending => _store.TryClaimMany(pending.Select(p => p.Run).ToArray(), revision,
@@ -168,13 +168,25 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (generation != null && action != SessionFinishModes.Keep)
             _finishGrants[(slot.Id, channel)] = (action, version!, generation);
     }
-    private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot, DateOnly today = default)
+    private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot, DateOnly today = default, bool automatic = false)
     {
         var channel = queue.ChannelId;
         config.CheckChannel(channel);
         if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
-        string? generation = channel.Length == 0 ? null : _agents?.Require(channel).Check(channel)
-            ?? throw new InvalidOperationException("独立通道未启用。");
+        string? generation = null;
+        int waitSeconds = 0;
+        bool connect = false;
+        if (channel.Length > 0)
+        {
+            var endpoint = _agents?.Require(channel) ?? throw new InvalidOperationException("独立通道未启用。");
+            if (endpoint.WaitForAgentSeconds > 0 && endpoint.Readiness() == "offline" && queue.Finish == SessionFinishModes.Keep)
+            {
+                waitSeconds = endpoint.WaitForAgentSeconds;
+                connect = automatic && _agents.AllowAutoConnect && endpoint.AutoConnectHost != null;
+                if (connect) _ = config.AutomaticTarget(channel);
+            }
+            else generation = endpoint.Check(channel);
+        }
         if (queue.Finish != SessionFinishModes.Keep &&
             (channel.Length == 0 || _agents?.AllowFinish != true ||
              !_finishGrants.TryGetValue((slot, channel), out var grant) || grant.Action != queue.Finish ||
@@ -237,19 +249,20 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                     task.ExternalLogFollowTail, task.LaunchPresetId, task.ExternalLogPattern), task.TimeoutAction, task.WaitMode, monitor));
         }
         if (steps.Count == 0) throw new InvalidOperationException("没有启用的任务。");
-        return new(batch, slot, "", steps, channel, generation, generation == null ? null : Guid.NewGuid().ToString("N"),
-            generation != null && _agents?.AllowShots == true && config.TimeoutShots,
-            generation != null && _agents?.AllowShots == true && config.ErrorShots,
+        return new(batch, slot, "", steps, channel, generation, channel.Length == 0 ? null : Guid.NewGuid().ToString("N"),
+            channel.Length != 0 && _agents?.AllowShots == true && config.TimeoutShots,
+            channel.Length != 0 && _agents?.AllowShots == true && config.ErrorShots,
             CalendarEntryRules.IsBeforeConnectWait(queue.Entries.First(x => x.Enabled))
-                ? new WaitGuard(doc.Revision, today, config.Version) : null, queue.Finish);
+                ? new WaitGuard(doc.Revision, today, config.Version) : null, queue.Finish,
+            waitSeconds > 0 ? new WaitGuard(doc.Revision, today, config.Version) : null, waitSeconds, connect);
     }
     public bool CanResume(Work work, DateOnly today)
     {
-        if (work.Before is not { } guard || guard.Day != today || config.Version != guard.ConfigVersion) return false;
+        if ((work.Admission ?? work.Before) is not { } guard || guard.Day != today || config.Version != guard.ConfigVersion) return false;
         config.CheckCurrent();
         config.CheckChannel(work.Channel);
         return CalendarCoordinator.CanContinueClaim(Read(), guard.Revision, work.Claim, today, work.Slot, work.Channel, work.Batch)
-            && (work.Channel.Length == 0 || _agents?.Require(work.Channel).Check(work.Channel) == work.Generation);
+            && (work.Channel.Length == 0 || work.Admission != null || _agents?.Require(work.Channel).Check(work.Channel) == work.Generation);
     }
     public void Bind(Work work)
     {

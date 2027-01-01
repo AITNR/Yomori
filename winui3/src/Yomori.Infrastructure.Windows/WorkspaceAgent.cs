@@ -7,7 +7,8 @@ namespace Yomori.Backend.Windows;
 // This opt-in listener never deploys an agent, opens a desktop, or reads the ordinary installation's keys.
 public sealed partial class WorkspaceAgent : IDisposable
 {
-    internal sealed record Target(string Channel, string Account, int Session, int Port);
+    internal sealed record Target(string Channel, string Account, int Session, int Port, int WaitForAgentSeconds = 0,
+        string? AutoConnectHost = null);
     private readonly Target _target;
     private readonly string _alternateManifest;
     private bool ConflictingTarget => File.Exists(_alternateManifest) || Directory.Exists(_alternateManifest);
@@ -22,15 +23,18 @@ public sealed partial class WorkspaceAgent : IDisposable
     public string Channel => _target.Channel;
     internal int Port => _target.Port;
     public bool Online => _server.IsOnline;
-    public string? FinishGeneration
+    public int WaitForAgentSeconds => _target.WaitForAgentSeconds;
+    public string? AutoConnectHost => _target.AutoConnectHost;
+    public string ReadinessForDispatch => Readiness();
+    public bool SeparateSession
     {
         get
         {
             using var host = Process.GetCurrentProcess();
-            return _target.Session == host.SessionId || string.Equals(_target.Account, Environment.UserName, StringComparison.OrdinalIgnoreCase)
-                ? null : _server.CurrentGeneration;
+            return _target.Session != host.SessionId && !string.Equals(_target.Account, Environment.UserName, StringComparison.OrdinalIgnoreCase);
         }
     }
+    public string? FinishGeneration => SeparateSession ? _server.CurrentGeneration : null;
     public string FinishTarget => $"{_target.Account} · 会话 {_target.Session}";
     internal bool Matches(RdpChannel config) => config.Id == Channel && RdpTargets.IsLocal(config.Host) &&
         config.AgentPort == _target.Port && string.Equals(config.User, _target.Account, StringComparison.OrdinalIgnoreCase);
@@ -41,6 +45,8 @@ public sealed partial class WorkspaceAgent : IDisposable
         _alternateManifest = Path.Combine(workspace.Root, multiple ? "agent-target.json" : "agent-targets.json");
         if (string.IsNullOrWhiteSpace(Channel) || Channel.Length > 64 || Channel.Equals("local", StringComparison.OrdinalIgnoreCase) ||
             Channel.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')) || _target.Session <= 0 ||
+            _target.WaitForAgentSeconds is < 0 or > 300 ||
+            (_target.AutoConnectHost != null && (_target.WaitForAgentSeconds == 0 || string.IsNullOrWhiteSpace(_target.AutoConnectHost) || !RdpTargets.IsLocal(_target.AutoConnectHost))) ||
             _target.Port is < 1024 or > 65535 || string.IsNullOrWhiteSpace(_target.Account))
             throw new InvalidDataException("独立通道配置不完整。");
         var key = Path.Combine(workspace.Root, multiple ? $"agent-{Channel}.key" : "agent.key");

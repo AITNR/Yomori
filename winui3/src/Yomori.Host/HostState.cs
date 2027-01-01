@@ -153,7 +153,7 @@ internal sealed partial class HostState : IDisposable
         _calendar = new(workspace, allowLocal, agent, _config);
         _activity = new(workspace, clock);
         _findings = new(workspace);
-        _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity, ResumeAsync), clock);
+        _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity, ResumeAsync, AdmitAgentAsync), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
         _holdPath = Path.Combine(workspace.Root, "recovery-hold.json");
