@@ -10,7 +10,21 @@ internal sealed partial class HostState
     // persist a decision, or turn a preview into an input or media grant.
     private sealed record SkyReview(Guid Caller, Guid Code, long Started, bool Observe, int Remaining = 5, long Last = 0, Command? Viewer = null,
         int Peer = 0, string? Generation = null, string? Reference = null, SkyInspection? View = null, bool Approved = false,
-        Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null, NavigationSequence? Sequence = null);
+        Guid Request = default, bool Paused = false, bool Preview = false, string? Navigation = null, NavigationSequence? Sequence = null)
+    {
+        // Keep the review identity stable while a write awaits an agent response.
+        // Only the matching caller's progress/result requests refresh this deadline.
+        private long _lastContact = Started;
+        internal bool ContactLost()
+        {
+            var last = Volatile.Read(ref _lastContact);
+            return Navigation != null && (Environment.TickCount64 - last is < 0 or >= 15000);
+        }
+        internal void Touch(long now)
+        {
+            if (!ContactLost()) Volatile.Write(ref _lastContact, now);
+        }
+    }
     // Compare the original bounded scope in memory only. Never persist or echo the direction,
     // and never retain a viewer, target, frame or program in a receipt.
     private sealed record SkyReceipt(Guid Caller, Guid Request, Guid Code, string Phase, int Delivered, long Finished, bool Preview, string? Navigation);
@@ -52,6 +66,11 @@ internal sealed partial class HostState
         if (_navigationStop != null)
         {
             if (!NavigationCurrent(review)) _navigationStop.Cancel();
+            return;
+        }
+        if (review.ContactLost())
+        {
+            EndSkyReview("expired");
             return;
         }
         if (review.Navigation != null && !NavigationAllowed || !SkyAvailable || Environment.TickCount64 - review.Started >= 30000 ||
@@ -125,6 +144,9 @@ internal sealed partial class HostState
                     (request != Guid.Empty ? item.Request == request : item.Code == code));
                 if (prior != null) return verb == "start" && (prior.Preview != preview || prior.Navigation != navigation) ? Denied() : (SkyStatus(prior), false);
             }
+            if (verb is "progress" or "result" && _skyReview is { Navigation: not null } live &&
+                live.Caller == caller && live.Code == code && _navigationStop?.IsCancellationRequested != true)
+                live.Touch(Environment.TickCount64);
             if (_navigationStop != null)
             {
                 if (_skyReview is not { } active || active.Caller != caller || active.Code != code) return Denied();

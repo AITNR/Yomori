@@ -60,7 +60,7 @@ internal sealed partial class HostState
             skyFields["key"] = direction;
             skyFields["keys"] = new { type = "array", items = direction, minItems = 2, maxItems = 5 };
             skyFields["step"] = batch;
-            description += "写入和输入均启用时可用 foreground_navigation 及 key 单独申请一次方向键，本机确认后使用 execute 和 review 投递。foreground_sequence 使用 keys 申请固定的 2 至 5 个方向，本机确认完整顺序后，每步 execute 都要带 review 和最新 step，暂停恢复后重新查询 progress。每步确认释放后才能继续，超时、失焦或交还即结束。状态未知不得重试。";
+            description += "方向键申请期间每 10 秒用原客户端查询 progress 或 result，15 秒失联自动结束，总时限仍为 30 秒。写入和输入均启用时可用 foreground_navigation 及 key 单独申请一次方向键，本机确认后使用 execute 和 review 投递。foreground_sequence 使用 keys 申请固定的 2 至 5 个方向，本机确认完整顺序后，每步 execute 都要带 review 和最新 step，暂停恢复后重新查询 progress。每步确认释放后才能继续，超时、失焦或交还即结束。状态未知不得重试。";
         }
         return [.. tools, Tool("yomori_skydive", description, skyFields, false, "action")];
     }

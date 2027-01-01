@@ -30,7 +30,7 @@ internal sealed partial class HostState
         if (!ReferenceEquals(_skyReview, review) || !NavigationAllowed || review.Viewer is not { } c ||
             !review.Approved || review.Paused || _active != null || _owner.ActiveBatch != null || _manualGrant != null ||
             _repairOperation != null || _packages.Busy || ShuttingDown || _blocked || _maintenance || _config.WizardPending ||
-            Environment.TickCount64 - review.Started is < 0 or >= 30000 || !ManualInput.Focused(c.ViewerWindow ?? 0, review.Peer) ||
+            review.ContactLost() || Environment.TickCount64 - review.Started is < 0 or >= 30000 || !ManualInput.Focused(c.ViewerWindow ?? 0, review.Peer) ||
             _viewers.GetValueOrDefault(c.Instance) != review.Peer || !_surfaces.TryGetValue(c.Instance, out var session) ||
             !InputSurfaceReady(session, c.Lease, c.Binding) || session.Target.Version != _config.Version ||
             _agent?.All.SingleOrDefault(a => a.Channel == c.Channel) is not { } endpoint ||
@@ -55,7 +55,8 @@ internal sealed partial class HostState
         Save(entry);
         _inputOperation = operation;
         _navigationStop = cancel;
-        bool Current() => !cancel.IsCancellationRequested && ManualInput.Focused(viewer.ViewerWindow ?? 0, review.Peer) &&
+        bool Current() => !cancel.IsCancellationRequested && !review.ContactLost() &&
+            ManualInput.Focused(viewer.ViewerWindow ?? 0, review.Peer) &&
             stream.ActiveAdapter == adapter && stream.View.Binding == viewer.Binding && McpMode == "write";
         WorkspaceAgent.KeyOutcome outcome = new("unknown", false);
         _gate.Release();

@@ -700,6 +700,20 @@ def sky_checks(imported):
                 assert metadata(**sequence) == ended and ask_sky(caller, **changed)["result"]["isError"]
                 assert ask_sky(caller, action="execute", review=code, step=uuid.uuid4().hex)["result"]["isError"]
                 print("PASS sequence bounds, ordering, missing focus, pause, handoff and stale step rejection", flush=True)
+                orphan = dict(sequence, request=uuid.uuid4().hex)
+                orphan_id = metadata(**orphan)["review"]
+                assert sky_reply("pause", orphan_id)["phase"] == "paused"
+                time.sleep(8)
+                assert sky_reply("progress", orphan_id)["phase"] == "paused"
+                time.sleep(8)
+                assert ask_sky(uuid.uuid4().hex, action="progress", review=orphan_id)["result"]["isError"]
+                assert metadata(**orphan)["phase"] == "paused"
+                time.sleep(7.3)
+                expired = sky_reply("progress", orphan_id)
+                assert expired["phase"] == "expired" and expired["delivered"] == 0
+                assert metadata(**orphan) == expired
+                assert ask_sky(caller, action="resume", review=orphan_id)["result"]["isError"]
+                print("PASS navigation expires after lost caller, no renewal by stranger, duplicate start or late progress", flush=True)
                 second = metadata(**dict(navigation, request=uuid.uuid4().hex))["review"]
                 mode_epoch = call("snapshot")["Position"]["Epoch"]
                 assert call("revoke-mcp", epoch=mode_epoch, Target="write", Enabled=False)["ObjectId"] == "read"
