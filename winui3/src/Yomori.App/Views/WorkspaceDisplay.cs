@@ -20,7 +20,7 @@ internal sealed partial class WorkspaceDisplay : Window
     internal Guid Epoch { get; }
     internal bool Has(Guid id) => _tiles.Any(t => t.Target.Instance == id);
     internal int Count => _tiles.Count;
-    internal WorkspaceDisplay(HostClient client, Guid epoch, SurfaceView target, bool multi = false, bool allowInput = false)
+    internal WorkspaceDisplay(HostClient client, Guid epoch, SurfaceView target, bool multi = false, bool allowInput = false, Guid workspace = default)
     {
         (_client, Epoch, _multi) = (client, epoch, multi);
         var root = new Grid();
@@ -61,6 +61,7 @@ internal sealed partial class WorkspaceDisplay : Window
             ToolTipService.SetToolTip(visual, "此窗口每 5 秒抽查直传画面。持续 60 秒基本未变时同步提醒到工作区通道列表。仅上报帧序号、时间和稳定区域数量，不保存画面、不停止任务。");
             visual.Toggled += (_, _) => { if (!_closed && _tiles.Count == 1) _tiles[0].MonitorPicture(visual.IsOn); };
             bar.Children.Add(visual);
+            if (workspace != Guid.Empty) AttachLiveConsole(root, bar, _tiles[0], workspace);
             var inspect = new Button { Content = "检查 Skydive 目标" };
             ToolTipService.SetToolTip(inspect, "先检查副会话前台程序和窗口尺寸。共享一张或最多五张缩略图、连续视频、单次鼠标操作、单次按键或固定顺序的多步方向键均需单独确认。");
             bar.Children.Add(inspect);

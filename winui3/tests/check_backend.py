@@ -1508,6 +1508,19 @@ def isolated_catalog():
         check_tools(common | ({"stop"} if mode == "write" else set()))
         visible = read | ({"stop", "connect"} if mode == "write" else set())
         check_tools(visible | ({"input"} if allow_input else set()), **header)
+        advertised = next(t for t in rpc("tools/list", **header)["result"]["tools"] if t["name"] == "yomori_skydive")
+        schema = advertised["inputSchema"]["properties"]
+        assert ("instruct" in schema["action"]["enum"]) == (mode == "write")
+        assert ("window" in schema["scope"]["enum"]) == (mode == "write")
+        fake = uuid.uuid4().hex
+        for fields in [dict(action="start", scope="window", strategy="auto", channel="test", target=fake,
+                            text="fixture", request=uuid.uuid4().hex),
+                       dict(action="instruct", operation=fake, request=uuid.uuid4().hex, text="fixture"),
+                       dict(action="progress", operation=fake)]:
+            denied = rpc("tools/call", dict(name="yomori_skydive", arguments=fields), **header)
+            assert denied["result"]["isError"] and "fixture" not in str(denied)
+        call("sky-live-instruction", Target=fake, ViewerWindow=1, Name="preview", error="denied")
+        print("PASS delegated operation needs an offered window, live viewer and matching ticket", flush=True)
         def video(who=header, **args):
             return rpc("tools/call", dict(name="yomori_frames", arguments=args), **who)
 
@@ -1524,6 +1537,10 @@ def isolated_catalog():
         pending = frame_result(**subscribe)
         assert set(pending) == {"phase", "stream", "expires_in_ms"} and pending["phase"] == "pending_local_preview"
         stream = pending["stream"]
+        # A viewer cannot exchange MCP review codes for a local live session or use a missing surface.
+        for method in ("sky-live-prepare", "sky-live-open"):
+            call(method, Enabled=True, Target=stream, Name="confirm-live-video", ViewerWindow=1, error="denied")
+        call("sky-review", Enabled=True, Target=stream, Name="confirm-live-video", error="denied")
         assert frame_result(**subscribe)["stream"] == stream
         assert video(**dict(subscribe, client_pid=process.pid))["result"]["isError"]
         assert video(action="open", request=subscribe["request"])["result"]["isError"]

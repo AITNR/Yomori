@@ -235,7 +235,7 @@ internal sealed partial class WorkspaceWindow
         if (surface.Mode == "direct_gpu" && _board?.Has(surface.Instance) == true) { _board.Activate(); return; }
         if (!_displays.TryGetValue(surface.Instance, out var window))
         {
-            window = new WorkspaceDisplay(_client, View.Position.Epoch, surface, allowInput: View.AllowInput &&
+            window = new WorkspaceDisplay(_client, View.Position.Epoch, surface, workspace: _id, allowInput: View.AllowInput &&
                 View.Profile?.Channels.SingleOrDefault(c => c.Id == surface.Channel)?.InputLocked == false);
             _displays.Add(surface.Instance, window);
             window.Closed += (_, _) =>

@@ -110,6 +110,41 @@ internal sealed class WorkspaceTile
     internal SwapChainPanel Picture => _panel;
     internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
         (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
+    internal async Task<SkyInspection> PrepareLiveAsync(long window, string version, bool offer, CancellationToken ct)
+    {
+        if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("请等待单路直传画面就绪。");
+        var command = Intent("sky-live-prepare") with { Enabled = true, Name = offer ? "offer" : null, ViewerWindow = window, Version = version };
+        var reply = await _client.SendAsync(command, Epoch, ct);
+        if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
+        if (!CanInput || command.Binding != _binding || reply.Sky is not { Review: not null } view || view.ReaderPid != Environment.ProcessId)
+            throw new InvalidOperationException("前台窗口已变化，请重新检查。");
+        return view;
+    }
+    internal async Task<SkyInstruction?> InstructionAsync(long window, Guid ticket, Guid? op, CancellationToken ct,
+        Guid? ack = null, bool? sent = null)
+    {
+        if (!CanInput) throw new OperationCanceledException();
+        var command = Intent("sky-live-instruction") with { ViewerWindow = window, Target = ticket.ToString("N"),
+            Child = op?.ToString("N"), Name = op == null ? "preview" : ack == null ? "take" : "ack",
+            FromChannel = ack?.ToString("N"), Enabled = sent };
+        var reply = await _client.SendAsync(command, Epoch, ct);
+        if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
+        if (!CanInput || command.Binding != _binding) throw new OperationCanceledException();
+        return reply.Instruction;
+    }
+    internal async Task<SkyLivePipe> OpenLiveAsync(long window, string version, SkyInspection view, Guid? operation, CancellationToken ct)
+    {
+        if (!CanInput || view.Review is not Guid ticket || view.ReaderPid != Environment.ProcessId)
+            throw new InvalidOperationException("请重新核对本机实时会话。");
+        var command = Intent("sky-live-open") with { Enabled = true, Name = "confirm-live-video", ViewerWindow = window,
+            Version = version, Target = ticket.ToString("N"), Child = operation?.ToString("N") };
+        var reply = await _client.SendAsync(command, Epoch, ct);
+        if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
+        if (!CanInput || command.Binding != _binding || reply.LivePipe is not { } live || live.Channel != _target.Channel ||
+            live.Width != view.Width || live.Height != view.Height || live.AdapterLuid != _renderer?.AdapterLuid)
+            throw new InvalidOperationException("实时画面来源已变化，请重新确认。");
+        return live;
+    }
     internal async Task<SkyInspection> InspectSkyAsync(long window)
     {
         if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("请等待直传画面就绪。");

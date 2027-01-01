@@ -1,4 +1,5 @@
 using Yomori.Backend.Windows;
+using Yomori.Contracts;
 
 namespace Yomori.Host;
 
@@ -8,6 +9,29 @@ internal sealed partial class HostState
     private TaskCompletionSource? _videoOpening;
     private Task? _videoDrain;
     private bool VideoAvailable() => _videoDrain == null || _videoDrain.IsCompletedSuccessfully;
+    private async Task<Reply> OpenLocalLiveAsync(Guid id, Command c, int peer, CancellationToken ct)
+    {
+        Reply Denied() => Failure(id, "denied", "sky", "实时窗口确认已过期或不匹配。", "请在原直传窗口重新核对目标。");
+        ExpireSkyReview();
+        if (_skyReview is not { LocalLive: true, Approved: false, Viewer: { } viewer } review ||
+            c.Operation != Guid.Empty || c.Enabled != true || c.Name != "confirm-live-video" || peer != review.Peer ||
+            c.Target != review.Code.ToString("N") || c.Instance != viewer.Instance || c.Lease != viewer.Lease ||
+            c.Binding != viewer.Binding || c.ViewerWindow != viewer.ViewerWindow || c.Channel != viewer.Channel ||
+            c.Version != viewer.Version || c.Version != _config.Version) return Denied();
+        if (review.Delegated && (c.Child == null || !Guid.TryParseExact(c.Child, "N", out var op) ||
+            !_delegation.Approve(op, review.Code)) || !review.Delegated && c.Child != null) return Denied();
+        var approved = _skyReview = review with { Approved = true, Started = Environment.TickCount64 };
+        // A long confirmation dialog must not count as a missed live heartbeat.
+        approved.BeginContact();
+        var (_, failed) = await VideoStatusAsync(approved, ct);
+        if (!failed && ReferenceEquals(_skyReview, approved) && _videoPipe is { } pipe)
+        {
+            try { return new(id, Position, LivePipe: pipe.LocalReader()); }
+            catch (InvalidOperationException) { }
+        }
+        if (ReferenceEquals(_skyReview, approved)) EndSkyReview("revoked");
+        return Denied();
+    }
     private Task? StopVideoPipe()
     {
         var pipe = _videoPipe;
@@ -43,7 +67,8 @@ internal sealed partial class HostState
         var adapter = gpu.ActiveAdapter;
         var opening = _videoOpening = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool Current() => ReferenceEquals(Volatile.Read(ref _skyReview), review) &&
-            Environment.TickCount64 - review.Started is >= 0 and < 30000 && !ShuttingDown &&
+            Environment.TickCount64 - review.Started >= 0 && Environment.TickCount64 - review.Started < review.Lifetime &&
+            !review.ContactLost() && !ShuttingDown &&
             gpu.ActiveAdapter == adapter && gpu.View.Binding == viewer.Binding &&
             ManualInput.Focused(viewer.ViewerWindow ?? 0, review.Peer);
         WorkspaceAgent.VideoPipe? opened = null;
@@ -51,7 +76,7 @@ internal sealed partial class HostState
         try
         {
             opened = await agent.OpenVideoAsync(review.ReaderPid, review.ReaderStarted, generation, adapter, target,
-                reference, Current, (int)(30000 - (Environment.TickCount64 - review.Started)), ct);
+                reference, Current, (int)(review.Lifetime - (Environment.TickCount64 - review.Started)), ct);
         }
         catch (WorkspaceAgent.VideoReleaseException error)
         {

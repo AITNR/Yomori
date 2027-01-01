@@ -28,6 +28,12 @@ public sealed partial class WorkspaceAgent
         public bool Ended => _pipe.Completion.IsCompleted;
         public Task Completion => _pipe.Completion;
         public void Stop() => _pipe.Stop();
+        public SkyLivePipe LocalReader()
+        {
+            if (Ended || _pipe.Connected || _pipe.Origin is not { } source) throw new InvalidOperationException();
+            return new(_pipe.Name, _pipe.Secret, Environment.ProcessId, _serverStarted, source.AdapterLuid,
+                source.Width, source.Height, source.Channel, source.Generation);
+        }
         public object Status(string stream)
         {
             var source = _pipe.Origin!;

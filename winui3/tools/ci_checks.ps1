@@ -13,7 +13,8 @@ foreach ($name in 'yomori-minimind3-q4_0-preview-20261213.zip', 'yomori-vulkan-i
 
 foreach ($project in @(
     'DailyOrchestrationChecks', 'RunnerMemoryChecks', 'DiagnosticChecks', 'HomeBannerPickerChecks',
-    'Yomori.LogChecks', 'DecodeChecks', 'ProcessHelperChecks', 'NotificationChecks', 'AgentWindowChecks'
+    'Yomori.LogChecks', 'DecodeChecks', 'ProcessHelperChecks', 'NotificationChecks', 'AgentWindowChecks',
+    'WorkspaceFrameReaderChecks', 'WorkspaceDelegationChecks', 'WorkspaceSkyConsoleChecks'
 )) {
     Write-Host "开始回归：$project"
     $timer = [Diagnostics.Stopwatch]::StartNew()

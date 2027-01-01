@@ -2,7 +2,7 @@ namespace Yomori.Contracts;
 
 public static class Protocol
 {
-    public const int Major = 1, Minor = 76, MaxBytes = 1024 * 1024;
+    public const int Major = 1, Minor = 77, MaxBytes = 1024 * 1024;
     public const int PageSize = 50;
     public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress", "agent-replay", "task-archive", "wait-keep-game", "background-picture", "task-picture", "remove-watchdog", "sky-progress", "task-game", "agent-game", "task-stall", "sky-preview", "sky-navigation", "replace-monitor", "create-entry", "sky-sequence"];
 }
@@ -29,6 +29,16 @@ public sealed record QueueCheck(string Channel, int Steps, string? Problem, int 
 public sealed record QueueInfo(string Channel, bool Enabled, string[] Tasks, int[]? Waits = null, bool[]? EnabledEntries = null, bool[]? BeforeConnect = null, string Finish = "keep");
 public sealed record SlotInfo(string Id, string? Time, string[] Tasks, string[] Channels, QueueInfo[]? Queues = null);
 public sealed record CalendarView(string Scope, bool Defined, long Revision, SlotInfo[] Slots);
+// Sent only in the response to the original viewer. Never include this in a snapshot or journal.
+public sealed record SkyInstruction(Guid Operation, Guid Request, string Text, string Strategy)
+{
+    public override string ToString() => "Skydive instruction";
+}
+public sealed record SkyLivePipe(string Pipe, string Secret, int ServerPid, long ServerStarted, long AdapterLuid,
+    int Width, int Height, string Channel, string Generation)
+{
+    public override string ToString() => "Skydive local video";
+}
 public sealed record SkyInspection(string Program, int Width, int Height, Guid? Review = null, bool Observe = false, bool Preview = false, string? Navigation = null, bool Frames = false, int ReaderPid = 0);
 public sealed record AgentInspection(string Channel, string Payload, string Logon, string Readiness, Guid? Confirmation = null, string? RepairTarget = null);
 public sealed record AgentInfo(string Channel, bool Online, string Readiness = "unknown", string? FinishGeneration = null, string? FinishTarget = null, string? CleanupGeneration = null, string? CleanupTarget = null);
@@ -85,4 +95,4 @@ public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null, SkyInspection? Sky = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null, SkyInspection? Sky = null, SkyLivePipe? LivePipe = null, SkyInstruction? Instruction = null);

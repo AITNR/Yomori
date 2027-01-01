@@ -35,13 +35,6 @@ internal sealed class CodexAppServerClient : IDisposable
         const string vendor = @"vendor\x86_64-pc-windows-msvc\bin\codex.exe";
         string[] candidates = [Path.Combine(npm, "node_modules", "@openai", "codex-win32-x64", vendor),
             Path.Combine(npm, vendor), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "Codex", "codex.exe")];
-        Directory.CreateDirectory(home);
-        foreach (var name in new[] { "config.toml", "AGENTS.md", "hooks.json", "plugins", "rules" })
-            if (Path.Exists(Path.Combine(home, name))) throw IsolationError();
-        string skills = Path.Combine(home, "skills");
-        if (Directory.Exists(skills) && Directory.EnumerateFileSystemEntries(skills).Any(p => Path.GetFileName(p) != ".system"))
-            throw IsolationError();
-        Directory.CreateDirectory(cwd);
         foreach (var exe in candidates)
         {
             if (!File.Exists(exe)) continue;
@@ -71,35 +64,76 @@ internal sealed class CodexAppServerClient : IDisposable
     internal static Task<CodexAppServerClient> StartWorkspaceAsync(Guid workspace, CancellationToken ct) =>
         StartCoreAsync(workspace, ct);
 
-    internal static string LoginRoot(Guid? workspace)
+    // Inspect the entry itself, including dangling links. Only a missing leaf is optional.
+    private static FileAttributes? EntryAttributes(string path)
     {
-        string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Yomori", "Codex");
-        if (workspace is not Guid id) return root;
-        if (id == Guid.Empty) throw IsolationError();
-        return Path.Combine(root, "workspaces", id.ToString("N"));
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0) throw IsolationError();
+            return attributes;
+        }
+        catch (FileNotFoundException) { return null; }
+    }
+
+    private static string LoginDirectory(string parent, string name, bool requireNew = false)
+    {
+        var path = Path.Combine(parent, name);
+        var attributes = EntryAttributes(path);
+        if (attributes == null)
+        {
+            Directory.CreateDirectory(path);
+            attributes = EntryAttributes(path);
+        }
+        else if (requireNew) throw IsolationError();
+        if ((attributes & FileAttributes.Directory) != FileAttributes.Directory) throw IsolationError();
+        return path;
+    }
+
+    internal static (string Home, string Cwd) PrepareLogin(string localAppData, Guid? workspace, Guid operation)
+    {
+        if (workspace == Guid.Empty || operation == Guid.Empty || !Path.IsPathFullyQualified(localAppData))
+            throw IsolationError();
+        try
+        {
+            // Validate each parent before creating anything beneath it. Only StartAsync requests the legacy root.
+            if ((EntryAttributes(localAppData) & FileAttributes.Directory) != FileAttributes.Directory) throw IsolationError();
+            var root = LoginDirectory(LoginDirectory(localAppData, "Yomori"), "Codex");
+            if (workspace is Guid id)
+                root = LoginDirectory(LoginDirectory(root, "workspaces"), id.ToString("N"));
+            var home = LoginDirectory(root, "home");
+            if (EntryAttributes(Path.Combine(home, "auth.json")) is { } auth && (auth & FileAttributes.Directory) != 0)
+                throw IsolationError();
+            foreach (var name in new[] { "config.toml", "AGENTS.md", "hooks.json", "plugins", "rules" })
+                if (EntryAttributes(Path.Combine(home, name)) != null) throw IsolationError();
+            var skills = Path.Combine(home, "skills");
+            if (EntryAttributes(skills) is { } flags)
+            {
+                if ((flags & FileAttributes.Directory) == 0) throw IsolationError();
+                foreach (var entry in Directory.EnumerateFileSystemEntries(skills))
+                    if (Path.GetFileName(entry) != ".system" || (EntryAttributes(entry) & FileAttributes.Directory) != FileAttributes.Directory)
+                        throw IsolationError();
+            }
+            var work = LoginDirectory(root, "work");
+            return (home, LoginDirectory(work, operation.ToString("N"), requireNew: true));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException
+            or ArgumentException or NotSupportedException)
+        {
+            throw IsolationError();
+        }
     }
 
     private static async Task<CodexAppServerClient> StartCoreAsync(Guid? workspace, CancellationToken ct)
     {
-        string root = LoginRoot(workspace);
-        string home = Path.Combine(root, "home"), cwd = Path.Combine(root, "work", Guid.NewGuid().ToString("N"));
+        string? cwd = null;
         CodexAppServerClient? client = null;
         try
         {
-            var process = await Task.Run(() =>
-            {
-                if (workspace.HasValue)
-                {
-                    foreach (var folder in new[] { Path.GetDirectoryName(root)!, root, home, Path.GetDirectoryName(cwd)! })
-                    {
-                        if ((Directory.CreateDirectory(folder).Attributes & FileAttributes.ReparsePoint) != 0) throw IsolationError();
-                    }
-                    var auth = Path.Combine(home, "auth.json");
-                    if (new FileInfo(auth).LinkTarget != null) throw IsolationError();
-                }
-                ct.ThrowIfCancellationRequested();
-                return Launch(home, cwd);
-            }, ct);
+            string home;
+            (home, cwd) = await Task.Run(() => PrepareLogin(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), workspace, Guid.NewGuid()), ct);
+            var process = await Task.Run(() => Launch(home, cwd), ct);
             client = new CodexAppServerClient(new CodexRpc(process), cwd);
             var hello = await client.Rpc.RequestAsync("initialize", new { clientInfo = new { name = "yomori", title = "Yomori", version = "1.0.0" },
                 capabilities = new { experimentalApi = true } }, ct);
@@ -111,7 +145,7 @@ internal sealed class CodexAppServerClient : IDisposable
         catch
         {
             if (!ct.IsCancellationRequested) FailureLog.Write("codex.start-or-config");
-            if (client != null) client.Dispose(); else RemoveEmpty(cwd);
+            if (client != null) client.Dispose(); else if (cwd != null) RemoveEmpty(cwd);
             throw;
         }
     }

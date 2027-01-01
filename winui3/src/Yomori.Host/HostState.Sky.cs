@@ -16,13 +16,17 @@ internal sealed partial class HostState
     {
         // Keep the review identity stable while a write awaits an agent response.
         // Only the matching caller's progress/result requests refresh this deadline.
+        internal bool Delegated => LocalLive && Viewer?.Name == "offer";
+        internal bool LocalLive => Tool == "local_live";
+        internal int Lifetime => LocalLive && Approved ? 300000 : 30000;
         internal bool Frames => Tool == "yomori_frames";
         private long _lastContact = Started;
         internal bool ContactLost()
         {
             var last = Volatile.Read(ref _lastContact);
-            return Navigation != null && (Environment.TickCount64 - last is < 0 or >= 15000);
+            return (Navigation != null || LocalLive && Approved) && (Environment.TickCount64 - last is < 0 or >= 15000);
         }
+        internal void BeginContact() => Volatile.Write(ref _lastContact, Started);
         internal void Touch(long now)
         {
             if (!ContactLost()) Volatile.Write(ref _lastContact, now);
@@ -39,6 +43,15 @@ internal sealed partial class HostState
         if (_skyReview is { Request: var request } active && request != Guid.Empty)
         {
             var drain = active.ReaderPid != 0 ? StopVideoPipe() : null;
+            if (active.LocalLive)
+            {
+                if (active.Delegated) _delegation.Finish(_delegation.ActiveOperation, active.Code, phase switch
+                {
+                    "declined" => "rejected", "expired" => "expired", "handed_off" => "handed_off", _ => "revoked"
+                });
+                _skyReview = null;
+                return;
+            }
             RememberNavigation(active, phase);
             _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation, active.Tool, active.ReaderPid, drain));
         }
@@ -72,11 +85,20 @@ internal sealed partial class HostState
         delivered = receipt.Delivered, expires_in_ms = 0
     };
     private SkyReview? _skyReview;
-    private bool SkyAvailable => McpMode != "off" && SkyConfigured && !ShuttingDown && !_blocked && !_maintenance &&
+    private bool SkyAvailable => McpMode != "off" && SkyConfigured && SkyIdle;
+    private bool LocalLiveAvailable => _allowGraphics && _agent != null && _config.SkyPreferences.Enabled &&
+        _connectionRequest == null && !_packages.Busy && SkyIdle;
+    private bool SkyIdle => !ShuttingDown && !_blocked && !_maintenance &&
         !_config.WizardPending && _active == null && _manualGrant == null && _inputOperation == null && _repairOperation == null;
     private void ExpireSkyReview()
     {
+        _delegation.Expire();
         if (_skyReview is not { } review) return;
+        if (review.Delegated && (!MayDelegate || review.Approved && _delegation.ActivePhase != "running"))
+        {
+            EndSkyReview("revoked");
+            return;
+        }
         if (_navigationStop != null)
         {
             if (!NavigationCurrent(review)) _navigationStop.Cancel();
@@ -92,17 +114,21 @@ internal sealed partial class HostState
             EndSkyReview("expired");
             return;
         }
-        if (review.Navigation != null && !NavigationAllowed || !SkyAvailable || Environment.TickCount64 - review.Started >= 30000 ||
+        if (review.Navigation != null && !NavigationAllowed || (review.LocalLive ? !LocalLiveAvailable : !SkyAvailable) ||
+            Environment.TickCount64 - review.Started >= review.Lifetime ||
             review.Viewer is { } c && (!ManualInput.Focused(c.ViewerWindow ?? 0, review.Peer) ||
                 _viewers.GetValueOrDefault(c.Instance) != review.Peer || !_surfaces.TryGetValue(c.Instance, out var session) ||
                 !InputSurfaceReady(session, c.Lease, c.Binding) || session.Target.Version != _config.Version ||
                 review.Generation == null || _agent?.All.FirstOrDefault(a => a.Channel == session.Target.Channel)?.InspectionGeneration(session.Target) != review.Generation))
-            EndSkyReview(Environment.TickCount64 - review.Started >= 30000 ? "expired" : "revoked");
+            EndSkyReview(Environment.TickCount64 - review.Started >= review.Lifetime ? "expired" : "revoked");
     }
     internal async Task<(object Result, bool Failed)> SkyTargetsAsync(Guid caller, JsonElement args, bool write, CancellationToken ct, string route, bool writeOnly = false)
     {
         if (caller == Guid.Empty || !SkyConfigured || !args.TryGetProperty("action", out var action) ||
             action.ValueKind != JsonValueKind.String) throw new ArgumentException();
+        if (route == "yomori_skydive" && (args.TryGetProperty("operation", out _) || args.TryGetProperty("target", out _) ||
+            action.ValueEquals("instruct") || action.ValueEquals("targets") && _skyReview?.Delegated == true))
+            return await DelegateAsync(caller, args, write, ct);
         var count = args.EnumerateObject().Count();
         var code = Guid.Empty;
         var verb = action.GetString();
@@ -338,6 +364,12 @@ internal sealed partial class HostState
         if (!Current() || !_inspecting.Add(c.Instance)) return Denied();
         ExpireSkyReview();
         var pending = _skyReview;
+        bool local = c.Method == "sky-live-prepare";
+        if (local && (c.Name is not (null or "offer") || c.Name == "offer" && !MayDelegate || pending != null || !LocalLiveAvailable || !VideoAvailable() || c.Version != _config.Version))
+        {
+            _inspecting.Remove(c.Instance);
+            return Denied();
+        }
         SkyInspection result;
         string? reference = null;
         var started = Environment.TickCount64;
@@ -376,6 +408,18 @@ internal sealed partial class HostState
                 if (frame == null || _gpu.GetValueOrDefault(session.Target.Channel)?.ActiveAdapter != adapter) return Denied();
                 image?.Invoke(frame);
             }
+        }
+        else if (local)
+        {
+            if (_skyReview != null || !LocalLiveAvailable || c.Name == "offer" && !MayDelegate || !VideoAvailable() || c.Version != _config.Version ||
+                adapter == 0 || _gpu.GetValueOrDefault(session.Target.Channel)?.ActiveAdapter != adapter) return Denied();
+            long readerStarted;
+            try { readerStarted = WorkspaceAgent.CheckVideoReader(peer); }
+            catch (Exception) { return Denied(); }
+            var code = Guid.NewGuid();
+            _skyReview = new(Guid.Empty, code, Environment.TickCount64, true, Viewer: c, Peer: peer, Generation: generation,
+                Reference: reference, View: result, Request: Guid.NewGuid(), Tool: "local_live", ReaderPid: peer, ReaderStarted: readerStarted);
+            result = result with { Review = code, Observe = true, ReaderPid = peer };
         }
         else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
         {

@@ -86,6 +86,16 @@ internal sealed partial class HostState
             skyFields["step"] = batch;
             description += "方向键申请期间每 10 秒用原客户端查询 progress 或 result，15 秒失联自动结束，总时限仍为 30 秒。写入和输入均启用时可用 foreground_navigation 及 key 单独申请一次方向键，本机确认后使用 execute 和 review 投递。foreground_sequence 使用 keys 申请固定的 2 至 5 个方向，本机确认完整顺序后，每步 execute 都要带 review 和最新 step，暂停恢复后重新查询 progress。每步确认释放后才能继续，超时、失焦或交还即结束。状态未知不得重试。";
         }
+        if (write)
+        {
+            verbs.Add("instruct");
+            scopes.Add("window");
+            skyFields["target"] = skyFields["operation"] = batch;
+            skyFields["channel"] = new { type = "string", maxLength = 64 };
+            skyFields["strategy"] = new { @enum = new[] { "auto" } };
+            skyFields["text"] = new { type = "string", maxLength = 800 };
+            description += "本机开启等待委派后，targets 返回短期窗口票据。用 channel、target、scope=window、strategy=auto、text、request 调用 start，用户核对后仅实时观察，无键鼠和麦克风。每 10 秒内用 operation 查 progress，instruct 需新 request 和最多 256 字的 text。暂停会停止共享，继续需重新核对。";
+        }
         const string approval = "必须带原 X-Yomori-Skydive-Client 请求头。使用独立 request 申请，在本机直传窗口核对确认码并允许。后续调用传 review，离开前台或 30 秒到期即停止。";
         var inspect = new { action = new { @enum = new[] { "start", "poll", "progress", "stop", "result" } }, request = batch, review = batch };
         tools = [.. tools, Tool("yomori_skydive", description, skyFields, false, "action"),

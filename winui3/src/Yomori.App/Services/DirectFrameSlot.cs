@@ -202,6 +202,25 @@ internal sealed class DirectFrameSlot : IDisposable
         return true;
     }
 
+    // For a local subscriber, never expose the producer's writable texture to the encoder.
+    // Hold the reader key until the synchronous encoder has finished using the resource.
+    internal void ConsumeReadOnly(string resource, Action<IntPtr> encode)
+    {
+        const string prefix = @"Local\YomoriRead_";
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (!_buffered || _input != null || !resource.StartsWith(prefix, StringComparison.Ordinal) ||
+            !Guid.TryParseExact(resource.AsSpan(prefix.Length), "N", out var id) || id == Guid.Empty ||
+            resource != prefix + id.ToString("N")) throw new InvalidDataException();
+        using var device = _device.QueryInterface<ID3D11Device1>();
+        using var texture = device.OpenSharedResourceByName<ID3D11Texture2D>(resource, Vortice.Direct3D11.SharedResourceFlags.Read);
+        var desc = texture.Description;
+        if (desc.Width != _description.Width || desc.Height != _description.Height || desc.Format != _description.Format ||
+            desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDescription.Count != 1 ||
+            !desc.MiscFlags.HasFlag(ResourceOptionFlags.SharedKeyedMutex)) throw new InvalidDataException();
+        using var mutex = texture.QueryInterface<IDXGIKeyedMutex>();
+        Transfer("frame-slot.read-only-video", mutex, 1, 0, () => encode(texture.NativePointer));
+    }
+
     private int _publishingThread;
     internal void WithInput(Action publish)
     {

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Yomori.App/Services/WorkspaceFrameReader*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../src/Yomori.App/Services/LocalFramePipe.cs" Link="LocalFramePipe.cs" />
+    <Compile Include="../../src/Yomori.App/Services/DirectFrameLayout.cs" Link="DirectFrameLayout.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ReadOnlyFrameBuffer.cs" Link="ReadOnlyFrameBuffer.cs" />
+    <Compile Include="../../src/Yomori.App/Services/ReadOnlyFramePump.cs" Link="ReadOnlyFramePump.cs" />
+    <Compile Include="../../src/Yomori.App/Services/WindowFrameFanout.cs" Link="WindowFrameFanout.cs" />
+    <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="FailureLog.cs" />
+  </ItemGroup>
+</Project>

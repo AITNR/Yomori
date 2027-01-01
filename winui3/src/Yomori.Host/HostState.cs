@@ -283,7 +283,7 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress" or "sky-live-prepare" or "sky-live-open" or "sky-live-instruction")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
                 c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : c is { Method: "profile", Target: "sky-device" } ? 512 : 120) || (c.CleanupGeneration != null && (c.Method is not ("task-game" or "task-stall") || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
@@ -293,6 +293,9 @@ internal sealed partial class HostState : IDisposable
             switch (c.Method)
             {
                 case "health": case "snapshot": return Project(id, c.Offset);
+                case "sky-live-instruction": return LocalInstruction(id, c, peer);
+                case "sky-live-open": return await OpenLocalLiveAsync(id, c, peer, wait);
+                case "sky-live-prepare":
                 case "sky-inspect": return await InspectSkyAsync(id, c, peer, wait);
                 case "sky-progress":
                     ExpireSkyReview();
@@ -303,6 +306,7 @@ internal sealed partial class HostState : IDisposable
                         progress.Peer != peer || bound.Instance != c.Instance || bound.Lease != c.Lease || bound.Channel != c.Channel ||
                         bound.Binding != c.Binding || bound.ViewerWindow != c.ViewerWindow)
                         return new(id, Position, ObjectId: "ended");
+                    if (progress.LocalLive) progress.Touch(Environment.TickCount64);
                     return new(id, Position, ObjectId: _navigationStop != null ? _navigationStop.IsCancellationRequested ? "releasing" : "executing" :
                         progress.Paused ? "paused" : progress.Sequence is { } sequence ? $"armed:{sequence.Delivered}/{sequence.Count}" : progress.Navigation != null ? "armed" : progress.ReaderPid != 0 ? "video" : progress.Frames ? $"frames:{5 - progress.Remaining}/5" : progress.Preview ? "sharing" : "observing");
                 case "sky-review":
@@ -310,7 +314,7 @@ internal sealed partial class HostState : IDisposable
                     // A stale local stop is harmless after automatic expiry or the last poll.
                     if (c.Enabled == false && c.Operation == Guid.Empty && Guid.TryParseExact(c.Target, "N", out var stopCode) &&
                         stopCode != Guid.Empty && _skyReview?.Code != stopCode) return new(id, Position);
-                    if (_skyReview is not { Viewer: { } viewer } review || review.Peer != peer || (review.Approved && c.Enabled != false) ||
+                    if (_skyReview is not { Viewer: { } viewer } review || review.Peer != peer || ((review.LocalLive || review.Approved) && c.Enabled != false) ||
                         (c.Enabled == true && (review.Paused || (review.ReaderPid != 0 ? c.Name != $"confirm-video-{review.ReaderPid}" : review.Navigation != null ? c.Name != ReviewedPointer.Confirmation(review.Navigation) : review.Frames ? c.Name != "confirm-five-previews" : review.Preview ? c.Name != "confirm-window-preview" : c.Name != null))) ||
                         c.Operation != Guid.Empty || c.Enabled == null || c.Target != review.Code.ToString("N") ||
                         viewer.Instance != c.Instance || viewer.Lease != c.Lease || viewer.Channel != c.Channel ||
@@ -388,7 +392,8 @@ internal sealed partial class HostState : IDisposable
                     if (c.Enabled != false || c.Target is not ("write" or "all"))
                         return Failure(id, "invalid", "mcp", "只能撤销已有授权。", "请选择撤销写权限或关闭访问。");
                     FinishConnectionRequest("revoked");
-                    if (_skyReview?.Navigation != null || c.Target == "all") EndSkyReview("revoked");
+                    RevokeDelegation();
+                    if (_skyReview?.Navigation != null || c.Target == "all" && _skyReview?.LocalLive != true) EndSkyReview("revoked");
                     if (c.Target == "all")
                     {
                         if (McpMode != "off") { McpMode = "off"; Changed("mcp-revoked", null); }
@@ -768,6 +773,7 @@ internal sealed partial class HostState : IDisposable
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
                     if (c.Target?.StartsWith("sky-", StringComparison.Ordinal) == true)
                     {
+                        if (!MayDelegate) RevokeDelegation();
                         ExpireSkyReview();
                         CheckInvitation();
                     }
@@ -883,7 +889,8 @@ internal sealed partial class HostState : IDisposable
             if (_mcpMode != "off" && McpExpired)
             {
                 McpMode = "off";
-                EndSkyReview("expired");
+                RevokeDelegation();
+                if (_skyReview?.LocalLive != true) EndSkyReview("expired");
                 Changed("mcp-expired", null);
                 StopMcp?.Invoke();
             }
