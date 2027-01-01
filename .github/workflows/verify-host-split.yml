@@ -52,6 +52,11 @@ jobs:
           if ($LASTEXITCODE) { throw '无害测试进程构建失败' }
           cargo build --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$env:RUNNER_TEMP/ci-agent"
           if ($LASTEXITCODE) { throw '独立测试代理构建失败' }
+      - name: Rust 代理半帧断开、忙碌拒收和重连接管检查
+        shell: pwsh
+        run: |
+          python -X utf8 winui3/tests/conditional_queue_wire_smoke.py "$env:RUNNER_TEMP/ci-agent/debug/yomori-agent.exe" "$env:RUNNER_TEMP/backend/agent-wire.json"
+          if ($LASTEXITCODE) { throw '代理指令边界测试失败' }
       - name: 临时脚本包中断、取消、锁定回滚和重试
         shell: pwsh
         run: |

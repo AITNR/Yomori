@@ -412,6 +412,21 @@ class HostSplitChecks(unittest.TestCase):
         rollback = (TESTS / "check_workspace_rollback.py").read_text("utf8")
         self.assertLess(rollback.index("uninstall blocked with locked host"), rollback.index("restore-ancestor"))
 
+    def test_agent_prewrite_refusal_is_not_an_unknown_delivery(self):
+        src = WINUI / "src"
+        server = (src / "Yomori.App/Services/AgentSessionServer.cs").read_text("utf8")
+        command = server.split("public bool SendCommand(CommandFrame command, out string error", 1)[1]
+        before, after = command.split("session.Send(command);", 1)
+        self.assertIn("return false;", before)
+        self.assertIn("throw;", after.split("return true;", 1)[0])
+        self.assertNotIn("return false;", after.split("return true;", 1)[0])
+        adapter = (src / "Yomori.Infrastructure.Windows/WorkspaceAgent.cs").read_text("utf8")
+        dispatch = adapter.split("private async Task<Completion> DispatchAsync", 1)[1]
+        self.assertEqual(dispatch.count("_server.SendCommand("), 1)
+        refusal, exception = dispatch.split("if (!_server.SendCommand(", 1)[1].split("catch (Exception error)", 1)
+        self.assertIn('return new("failed"', refusal)
+        self.assertIn('return Unknown(', exception.split("var sent =", 1)[0])
+
     def test_manual_grant_is_ephemeral_and_tasks_take_priority(self):
         src = WINUI / "src"
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8")

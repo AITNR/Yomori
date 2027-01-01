@@ -255,7 +255,19 @@ public sealed partial class WorkspaceAgent : IDisposable
     {
         var id = command.Id;
         if (Readiness(generation) != "ready") return new("failed", null, "派发前代理状态已改变，未发送命令。");
-        if (!_server.SendCommand(command, out _, generation)) return Unknown("代理写入未确认。");
+        // SendCommand returns false only before session.Send. Once writing begins,
+        // a transport exception cannot prove how much the peer received.
+        stop.ThrowIfCancellationRequested();
+        try
+        {
+            if (!_server.SendCommand(command, out _, generation))
+                return new("failed", null, "代理连接或能力发生变化，命令未发送。请重新预检。");
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("workspace.agent-write", error, id, localOnly: true);
+            return Unknown("代理写入中断，无法确认接收情况。");
+        }
         var sent = Stopwatch.GetTimestamp();
         long? stopped = null;
         bool sentScriptOnly = false;

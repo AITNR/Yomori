@@ -149,13 +149,38 @@ def run(exe, stall=False):
                     conn, _ = server.accept()
                     with conn:
                         received = queue.Queue()
-                        threading.Thread(target=reader, args=(conn, received), daemon=True).start()
+                        partial_reader = threading.Thread(target=reader, args=(conn, received), daemon=True)
+                        partial_reader.start()
                         hello = handshake()
                         assert not hello.get("activeCommandId")
                         assert (hello["lastCommandId"], hello["lastPhase"]) == ("0f0000000004", "stopped")
                         evidence["cases"].append({"case": "active_reconnect_stop", "active_id_matched": True,
                                                   "historic_id_distinct": True, "agent_stopped": True,
                                                   "controller_receipt_verified": False})
+                        # A complete JSON value without a terminator remains an incomplete frame.
+                        partial_id = "0f0000000005"
+                        partial = dict(type="command", id=partial_id, tasks=[dict(enabled=True, name="incomplete",
+                                       task_kind="wait", wait_timing="after_connect", wait_seconds=30)])
+                        conn.sendall(json.dumps(partial).encode("utf8"))
+                        time.sleep(1.5)  # Cross the one-second socket read timeout.
+                        conn.shutdown(socket.SHUT_WR)
+                        last_inbox = received
+                    server.settimeout(15)
+                    conn, _ = server.accept()
+                    with conn:
+                        received = queue.Queue()
+                        threading.Thread(target=reader, args=(conn, received), daemon=True).start()
+                        resumed = handshake()
+                        assert not resumed.get("activeCommandId") and resumed["lastCommandId"] == "0f0000000004"
+                        partial_reader.join(timeout=5)
+                        assert not partial_reader.is_alive()
+                        while not last_inbox.empty():
+                            assert last_inbox.get_nowait().get("id") != partial_id
+                        command("0f0000000006", 1)
+                        assert ack("0f0000000006") is True
+                        terminal("0f0000000006", "completed", "done")
+                        assert not any(m.get("id") == partial_id for m in history)
+                        evidence["cases"].append({"case": "unterminated_command", "no_active_or_last_id": True})
             finally:
                 if proc.poll() is None:
                     proc.terminate()
