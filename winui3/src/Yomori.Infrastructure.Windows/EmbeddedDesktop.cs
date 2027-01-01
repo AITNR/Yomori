@@ -63,6 +63,14 @@ internal sealed class EmbeddedDesktop : IDisposable
         if (!_direct && !_client.Avc444DirectRequested) throw new InvalidOperationException("原生组件未提供 AVC444 GPU 直显能力，未切换为软件复制。");
     }
     private void OnFrame(object? sender, RdpFrameEventArgs args) => Interlocked.Increment(ref _arrived);
+    private readonly BackgroundPictureMonitor _monitor = new();
+    private byte[]? _luma;
+    internal void Observe(GraphicsControl message)
+    {
+        if (_direct) return;
+        if (message.Kind == "observe") _monitor.Apply(message.Lease, message.Issued, Environment.TickCount64);
+        else _monitor.Stop(message.Lease);
+    }
     public GraphicsStatus Pump(Guid lease)
     {
         var state = _client.State;
@@ -70,22 +78,29 @@ internal sealed class EmbeddedDesktop : IDisposable
             throw new InvalidOperationException("FreeRDP 连接已结束，请核对凭据、证书和远程服务。");
         // A base connection is never frame evidence for a direct publisher.
         if (_direct) return new(state == RdpClientState.Connected ? "connected" : "connecting");
-        if (_lease != lease)
+        var observing = _monitor.Advance(Environment.TickCount64);
+        if (!observing) _luma = null;
+        if (_lease != lease || (_consumer && lease == Guid.Empty && !observing))
         {
-            StopViewing();
+            StopViewing(keepDecoder: observing);
             _lease = lease;
             _displayError = null;
-            if (lease != Guid.Empty)
-            {
-                _presented = Interlocked.Read(ref _arrived);
-                _client.AddFrameConsumer();
-                _consumer = true;
-            }
         }
         if (_displayError != null) return new("display-error", Error: _displayError, DisplayLease: lease);
         if (state != RdpClientState.Connected) return new("connecting");
-        if (!_consumer) return new("connected");
-        try { return Present(); }
+        if (lease == Guid.Empty && !observing) return new("connected");
+        if (!_consumer)
+        {
+            _presented = Interlocked.Read(ref _arrived);
+            _client.AddFrameConsumer();
+            _consumer = true;
+        }
+        try
+        {
+            // With no viewer only pump the GPU during a sampling request. Never create a window.
+            var status = lease == Guid.Empty && _monitor.Ticket == 0 ? new GraphicsStatus("connected") : Present();
+            return status with { Observation = _monitor.Token, Sampled = _monitor.Sampled, Quiet = _monitor.Quiet };
+        }
         catch (Exception error)
         {
             FailureLog.Write("workspace.embedded-present", error, localOnly: true);
@@ -102,24 +117,41 @@ internal sealed class EmbeddedDesktop : IDisposable
         if (!active && _window != null) throw new InvalidOperationException("AVC444 直显已中断，连接保留。");
         if (sequence != _presented && active)
         {
-            var result = _client.PresentAvc444(ref _presenter, out var chain, out uint width, out uint height);
+            var ticket = _monitor.Ticket;
+            long sampled = 0;
+            var result = ticket == 0
+                ? _client.PresentAvc444(ref _presenter, out var chain, out uint width, out uint height)
+                : _client.PresentAvc444WithSample(ref _presenter, out chain, out width, out height, ticket,
+                    _monitor.Requested, _luma ??= new byte[PreviewStallDetector.Side * PreviewStallDetector.Side], out sampled);
             if (result < 0 || (result == 0 && _window != null)) throw new InvalidOperationException("AVC444 GPU 直显发生中断。");
             if (result == 1)
             {
-                _window ??= new CompositionWindow(checked((int)width), checked((int)height));
-                _window.Bind(chain, width, height);
+                if (_lease != Guid.Empty)
+                {
+                    _window ??= new CompositionWindow(checked((int)width), checked((int)height));
+                    _window.Bind(chain, width, height);
+                }
+                if (sampled > 0 && _luma != null)
+                    _monitor.Accept(ticket, sampled, Environment.TickCount64, checked((int)width), checked((int)height), _luma);
                 (_width, _height) = (width, height);
                 _presented = sequence;
             }
         }
+        if (_lease == Guid.Empty) return new("connected");
         if (_window == null && Environment.TickCount64 - _waitingSince > 20000)
             throw new InvalidOperationException("20 秒内未收到 AVC444 直显首帧，请核对协商编码和硬解支持。");
         return new(_window == null ? "waiting-frame" : "presenting", _window?.Window.ToInt64(), DisplayLease: _lease);
     }
-    private void StopViewing()
+    private void StopViewing(bool keepDecoder = false)
     {
-        if (_consumer) _client.RemoveFrameConsumer();
-        _consumer = false;
+        _monitor.Reset();
+        _luma = null;
+        if (_consumer && !keepDecoder)
+        {
+            _client.RemoveFrameConsumer();
+            _consumer = false;
+        }
+        _presented = Interlocked.Read(ref _arrived);
         _waitingSince = 0;
         _window?.Dispose();
         _window = null;

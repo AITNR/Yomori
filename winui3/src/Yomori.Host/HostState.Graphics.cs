@@ -11,7 +11,8 @@ internal sealed partial class HostState
     private readonly Dictionary<Guid, int> _viewers = new();
     private readonly Dictionary<string, WorkspaceGpu> _gpu = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, Yomori.Services.WorkspacePictureProgress> _pictures = new();
-    private SurfaceView PictureView(GraphicsSession session) => session.View with
+    private SurfaceView PictureView(GraphicsSession session) => session.Target.Mode == "embedded"
+        ? session.WithObservation(session.View) : session.View with
     {
         PictureQuiet = _pictures.TryGetValue(session.Instance, out var progress) && progress.Quiet && progress.Current(Environment.TickCount64)
     };
@@ -94,7 +95,21 @@ internal sealed partial class HostState
             if (!session.View.Mounted) RetireGpu(session);
             if (!direct && (c.Adapter != 0 || c.Binding != Guid.Empty))
                 throw new InvalidOperationException("当前画面不接受直传绑定。");
-            if (c.Method == "surface-close")
+            if (c.Method == "surface-observe")
+            {
+                if (c.Enabled == null || c.Operation != Guid.Empty || session.Target.Mode != "embedded" || peer <= 0)
+                    throw new InvalidOperationException("请在已连接的 FreeRDP AVC444 通道上设置后台提醒。");
+                if (c.Enabled == true)
+                {
+                    if (_maintenance || _blocked || ShuttingDown || !_allowGraphics || _config.WizardPending) return Busy(id);
+                    _config.CheckCurrent();
+                    if (c.Version != _config.Version || session.Target.Version != c.Version ||
+                        session.View.State is not ("connected" or "presenting") || session.View.Error != null)
+                        throw new InvalidOperationException("目标或连接已变化，未开启后台提醒。");
+                }
+                session.Observe(c.Enabled.Value);
+            }
+            else if (c.Method == "surface-close")
             {
                 if (c.Enabled != true || _active.HasValue) return Busy(id);
                 RetireGpu(session);
@@ -154,10 +169,23 @@ internal sealed partial class HostState
     private void TickSurfaces()
     {
         CollectGpu();
+        bool? configurationCurrent = null;
         foreach (var (id, session) in _surfaces.ToArray())
         {
             session.Expire();
             var current = session.View;
+            if (session.Observing)
+            {
+                bool allowed = !_maintenance && !_blocked && !ShuttingDown && _config.Version == session.Target.Version &&
+                    current.Error == null && current.State is "connected" or "presenting" or "waiting-frame";
+                if (allowed && configurationCurrent == null)
+                {
+                    try { _config.CheckCurrent(); configurationCurrent = true; }
+                    catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException)
+                    { configurationCurrent = false; }
+                }
+                session.RenewObservation(allowed && configurationCurrent == true);
+            }
             if (!current.Mounted) _viewers.Remove(id);
             if (!current.Mounted || current.State != "connected" || _maintenance || _blocked) RetireGpu(session);
             if (_pictures.TryGetValue(id, out var picture) && (!picture.Current(Environment.TickCount64) ||

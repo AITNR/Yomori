@@ -572,7 +572,7 @@ internal sealed partial class HostState : IDisposable
                         return Failure(id, "stale", "stop", "该批次或通道未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
-                case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released":
+                case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released": case "surface-observe":
                     return SurfaceControl(id, c, peer);
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":

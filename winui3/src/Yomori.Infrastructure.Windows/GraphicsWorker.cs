@@ -248,6 +248,11 @@ public static class GraphicsWorker
         }
         public void Apply(GraphicsControl message)
         {
+            if (message.Kind is "observe" or "stop-observing")
+            {
+                _embedded?.Observe(message);
+                return;
+            }
             if (message.Lease == Guid.Empty) return;
             if (message.Kind != "unmount" && Environment.TickCount64 - message.Issued >= 6000) return;
             if (message.Kind is "mount" or "renew" && _lease == Guid.Empty) _lease = message.Lease;

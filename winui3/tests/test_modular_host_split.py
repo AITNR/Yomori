@@ -444,6 +444,22 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('return new("failed"', refusal)
         self.assertIn('return Unknown(', exception.split("var sent =", 1)[0])
 
+    def test_background_picture_observation_never_grants_input_or_uses_the_direct_base(self):
+        src = WINUI / "src"
+        read = lambda path: (src / path).read_text("utf8")
+        desktop = read("Yomori.Infrastructure.Windows/EmbeddedDesktop.cs")
+        self.assertLess(desktop.index("if (_direct) return new"), desktop.index("_monitor.Advance"))
+        self.assertLess(desktop.index("if (lease == Guid.Empty && !observing)"), desktop.index("_client.AddFrameConsumer"))
+        self.assertIn("if (_lease != Guid.Empty)", desktop.split("private GraphicsStatus Present()", 1)[1].split("new CompositionWindow", 1)[0])
+        host = read("Yomori.Host/HostState.Graphics.cs").split('if (c.Method == "surface-observe")', 1)[1].split('else if (c.Method', 1)[0]
+        for guard in ('session.Target.Mode != "embedded"', '_config.CheckCurrent()', 'session.Target.Version != c.Version', 'session.Observe(c.Enabled.Value)'):
+            self.assertIn(guard, host)
+        for forbidden in (".Mount(", "_viewers[", "DispatchGesture", "StartSurface", "_owner."):
+            self.assertNotIn(forbidden, host)
+        session = read("Yomori.Infrastructure.Windows/GraphicsSession.cs")
+        self.assertIn("status.DisplayLease == _lease && status.Observation == _observation", session)
+        self.assertNotIn("surface-observe", read("Yomori.Host/HostState.Mcp.cs"))
+
     def test_workspace_grants_expire_on_surface_loss_or_agent_replacement(self):
         src = WINUI / "src"
         gate = (src / "Yomori.Host/HostState.Input.cs").read_text("utf8")

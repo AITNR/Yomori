@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Threading.Channels;
 using Yomori.Contracts;
+using Yomori.Services;
 using Yomori.Transport;
 
 namespace Yomori.Backend.Windows;
@@ -11,7 +12,7 @@ internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
 internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0,
     Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null);
 internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default,
-    Guid Receipt = default, string? Delivery = null);
+    Guid Receipt = default, string? Delivery = null, Guid Observation = default, long Sampled = 0, bool Quiet = false);
 
 // One process and one private pipe per connection. The ordered host is the only lease writer.
 // Neither a UI lease expiry nor a request timeout may initiate a second connection.
@@ -181,6 +182,42 @@ public sealed class GraphicsSession : IDisposable
         }
         _windows.Remove(lease);
     }
+    private Guid _observation;
+    private long _renewedObservation;
+    public bool Observing => _observation != Guid.Empty;
+    public void Observe(bool enabled)
+    {
+        if (enabled == Observing) return;
+        if (enabled)
+        {
+            var token = Guid.NewGuid();
+            var now = Environment.TickCount64;
+            Post(new("observe", token, now));
+            _observation = token;
+            _renewedObservation = now;
+        }
+        else
+        {
+            _send.Writer.TryWrite(new("stop-observing", _observation));
+            _observation = Guid.Empty;
+        }
+    }
+    public void RenewObservation(bool allowed)
+    {
+        if (!Observing) return;
+        var now = Environment.TickCount64;
+        if (!allowed || _closing || now - _renewedObservation >= BackgroundPictureMonitor.LeaseMs ||
+            !_send.Writer.TryWrite(new("observe", _observation, now))) Observe(false);
+        else _renewedObservation = now;
+    }
+    public SurfaceView WithObservation(SurfaceView view)
+    {
+        var status = _status;
+        bool fresh = Observing && status.DisplayLease == _lease && status.Observation == _observation && status.Sampled > 0 &&
+            Environment.TickCount64 - _renewedObservation < BackgroundPictureMonitor.LeaseMs &&
+            Environment.TickCount64 - status.Sampled is >= 0 and <= 8000 && status.Error == null;
+        return view with { BackgroundPicture = Observing, PictureFresh = fresh, PictureQuiet = fresh && status.Quiet };
+    }
     public void Expire()
     {
         if (_windows.Count == 0) return;
@@ -197,6 +234,7 @@ public sealed class GraphicsSession : IDisposable
     }
     public void Close()
     {
+        Observe(false);
         _closing = true;
         _windows.Clear();
         _lease = Guid.Empty;

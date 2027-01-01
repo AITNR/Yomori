@@ -546,6 +546,26 @@ def sky_checks(imported):
     assert ask_sky(caller, action="poll", review=token)["result"]["isError"]
     print("PASS Sky bounded observation separated from one-shot approval and stale local stop", flush=True)
     print("PASS Sky poll and cancellation isolated by caller and review", flush=True)
+    if local_replay:
+        for mode in ("embedded", "mstscax_capture"):
+            snapshot = call("snapshot")["Snapshot"]
+            version = snapshot["Profile"]["Version"]
+            instance = uuid.uuid4()
+            write("surface-prepare", snapshot["Revision"], op=instance.hex, Name=mode, Channel="test", Version=version, Enabled=True)
+            def surfaces():
+                return call("snapshot")["Snapshot"]["Surfaces"]
+            ready, = until(surfaces, lambda rows: rows and rows[0]["State"] == "ready", 18)
+            assert not ready["BackgroundPicture"] and not ready["PictureFresh"] and not ready["PictureQuiet"]
+            target = dict(Instance=str(instance), Channel="test")
+            call("surface-observe", **target, Enabled=True, Version=version, error="stale")
+            call("surface-observe", **target, Enabled=True, Version="stale", error="stale")
+            if mode == "embedded":
+                assert not call("surface-observe", **target, Enabled=False)["Surface"]["BackgroundPicture"]
+            assert surfaces() == [ready]
+            call("surface-close", **target, Enabled=True)
+            until(surfaces, lambda rows: not rows)
+            call("surface-observe", **target, Enabled=True, Version=version, error="stale")
+        print("PASS background observation denied on unconnected, wrong-mode and retired workers", flush=True)
     close()
     command.remove("--allow-graphics")
     sky_config.write_bytes(before_review)

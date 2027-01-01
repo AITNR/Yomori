@@ -18,6 +18,46 @@ var visibleWindows = SkyWindowMetadata.Read(System.Text.Json.JsonSerializer.Seri
     skyTarget with { client_bounds = new[] { 0, 0, 9999, 100 } }, skyTarget with { process_exe = "../Sample.exe" } } })).ToArray();
 if (visibleWindows is not [{ Exe: "Sample.exe", Width: 640, Height: 360, Foreground: true }])
     throw new InvalidDataException("sky foreground metadata");
+{
+    var monitor = new BackgroundPictureMonitor();
+    var token = Guid.NewGuid();
+    if (monitor.Advance(1000)) throw new InvalidDataException("observation must be opt-in");
+    byte[] buffer = new byte[PreviewStallDetector.Side * PreviewStallDetector.Side];
+    Array.Fill(buffer, (byte)90);
+    for (int i = 0; i <= 12; ++i)
+    {
+        long now = 1000 + 5000 * i;
+        monitor.Apply(token, now, now);
+        if (!monitor.Advance(now) || monitor.Ticket == 0) throw new InvalidDataException("missing request");
+        monitor.Accept(monitor.Ticket, now + 1, now + 10, 1280, 720, buffer);
+        if (monitor.Quiet != (i == 12) || monitor.Sampled != now + 1) throw new InvalidDataException("observation threshold");
+    }
+    monitor.Apply(token, 66000, 66000);
+    monitor.Advance(66000);
+    Array.Fill(buffer, (byte)180);
+    monitor.Accept(monitor.Ticket, 66001, 66010, 1280, 720, buffer);
+    if (monitor.Quiet) throw new InvalidDataException("mutable baseline");
+    monitor.Apply(token, 71000, 71000);
+    monitor.Advance(71000);
+    monitor.Accept(monitor.Ticket, 71001, 71010, 1280, 720, new byte[buffer.Length]);
+    if (monitor.Sampled != 0) throw new InvalidDataException("black frame");
+    monitor.Apply(token, 76000, 76000);
+    monitor.Advance(76000);
+    long staleTicket = monitor.Ticket;
+    monitor.Reset();
+    monitor.Advance(76200);
+    monitor.Accept(staleTicket, 76201, 76250, 1280, 720, buffer);
+    if (monitor.Sampled != 0 || monitor.Ticket == staleTicket) throw new InvalidDataException("previous viewer");
+    monitor.Advance(79200);
+    if (monitor.Ticket != 0 || monitor.Quiet || monitor.Advance(82000)) throw new InvalidDataException("request or lease timeout");
+    var newer = Guid.NewGuid();
+    monitor.Apply(newer, 83000, 83000);
+    monitor.Stop(token);
+    if (!monitor.Advance(83000)) throw new InvalidDataException("stale stop");
+    monitor.Stop(newer);
+    if (monitor.Advance(83001)) throw new InvalidDataException("explicit stop");
+    Console.WriteLine("PASS background AVC444 sample demand, duration, black, viewer reset, stale result, expiry and stop");
+}
 var picture = new WorkspacePictureProgress();
 for (int n = 0; n <= 12; n++)
 {

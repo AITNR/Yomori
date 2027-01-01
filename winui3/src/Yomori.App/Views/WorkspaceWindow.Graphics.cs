@@ -11,6 +11,32 @@ internal sealed partial class WorkspaceWindow
     private readonly ToggleSwitch _graphics = new() { Header = "允许工作区图形宿主" };
     private readonly ComboBox _displayChannel = new() { Header = "远程画面通道", Width = 250 };
     private readonly ComboBox _mode = new() { Header = "显示方式", Width = 240 };
+    private readonly ToggleSwitch _observePicture = new() { Header = "后台画面静止提醒（FreeRDP AVC444）", IsEnabled = false };
+    private bool _syncObservation;
+    private SurfaceView? ObservationSurface => _view?.Surfaces?.FirstOrDefault(s => s.Mode == "embedded" &&
+        s.Channel == _displayTargets.ElementAtOrDefault(_displayChannel.SelectedIndex)?.Id);
+    private void SyncObservation()
+    {
+        var surface = ObservationSurface;
+        _syncObservation = true;
+        try
+        {
+            _observePicture.IsOn = surface?.BackgroundPicture == true;
+            _observePicture.IsEnabled = _observePicture.IsOn || surface is { State: "connected" or "presenting", Error: null };
+        }
+        finally { _syncObservation = false; }
+    }
+    private async Task ChangeObservationAsync(bool enabled)
+    {
+        var surface = ObservationSurface ?? throw new InvalidOperationException("请先选择已连接的 FreeRDP AVC444 通道。");
+        var epoch = View.Position.Epoch;
+        var version = View.Profile?.Version;
+        if (enabled && !await ConfirmGraphicsAsync("允许后台继续解码并检查画面？",
+            $"通道 {surface.Channel}。隐藏画面或仅退出界面后仍会采样，增加 GPU 和网络占用。关闭开关或断开连接后结束。")) return;
+        if (epoch != View.Position.Epoch || ObservationSurface?.Instance != surface.Instance)
+            throw new InvalidOperationException("后台或所选通道已改变，请重新核对。");
+        await SendAsync(new("surface-observe", Channel: surface.Channel, Instance: surface.Instance, Version: version, Enabled: enabled));
+    }
     private readonly TextBlock _displayState = Text(14);
     private readonly Dictionary<Guid, WorkspaceDisplay> _displays = new();
     private WorkspaceDisplay? _board;
@@ -26,6 +52,16 @@ internal sealed partial class WorkspaceWindow
             ButtonFor("隐藏画面", HideGraphicsAsync), ButtonFor("断开连接", DisconnectGraphicsAsync)));
         _online.Children.Add(Row(ButtonFor("加入多画面", JoinBoardAsync), ButtonFor("弹出单路", PopOutAsync)));
         _online.Children.Add(Text(13, "多画面最多四路，点击小画面切换主画面。ActiveX 纹理和 FreeRDP 可同时在多画面和单路显示。显存直传切换前会先释放原显示。"));
+        _displayChannel.SelectionChanged += (_, _) => SyncObservation();
+        _observePicture.Toggled += async (_, _) =>
+        {
+            if (_syncObservation || _rendering) return;
+            var enabled = _observePicture.IsOn;
+            try { await GuardAsync(() => ChangeObservationAsync(enabled)); }
+            finally { SyncObservation(); }
+        };
+        _online.Children.Add(_observePicture);
+        _online.Children.Add(Text(13, "仅限当前连接。关闭界面后继续解码，每 5 秒检查局部亮度。连续 60 秒基本不变时提示，不保存截图、不停止任务。"));
         _online.Children.Add(_displayState);
     }
     private void RenderGraphics(Snapshot view)
@@ -34,6 +70,7 @@ internal sealed partial class WorkspaceWindow
         _displayTargets = (view.Profile?.Channels ?? []).Where(c => c.Enabled).ToArray();
         _displayChannel.ItemsSource = _displayTargets.Select(c => c.Name + " · " + c.Id).ToArray();
         _displayChannel.SelectedIndex = Array.FindIndex(_displayTargets, c => c.Id == old);
+        SyncObservation();
         var surfaces = view.Surfaces ?? [];
         if (_board is { } board)
         {
@@ -42,7 +79,7 @@ internal sealed partial class WorkspaceWindow
         foreach (var (id, display) in _displays.ToArray())
             if (surfaces.All(s => s.Instance != id) || display.Epoch != view.Position.Epoch) display.Close();
         _displayState.Text = !view.AllowGraphics ? "图形宿主未授权" : surfaces.Length == 0 ? "暂无图形连接" :
-            string.Join(Environment.NewLine, surfaces.Select(s => $"{s.Channel} · PID {s.Pid} · {s.Viewers} 个视图 · {SurfaceLabel(s)}{(s.PictureQuiet ? " · 画面至少 60 秒基本未变，请核对任务" : "")}"));
+            string.Join(Environment.NewLine, surfaces.Select(s => $"{s.Channel} · PID {s.Pid} · {s.Viewers} 个视图 · {SurfaceLabel(s)}{(s.BackgroundPicture ? s.PictureFresh ? " · 后台监测中" : " · 后台等待有效样本" : "")}{(s.PictureQuiet ? " · 画面至少 60 秒基本未变，请核对任务" : "")}"));
     }
     internal static string SurfaceLabel(SurfaceView surface) => surface.Error ?? (surface.State switch
     {
