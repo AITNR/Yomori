@@ -14,6 +14,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\RawLogArchive.cs" Link="Production\RawLogArchive.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RelativeMouseCoalescer.cs" Link="Production\RelativeMouseCoalescer.cs" />
     <Compile Include="../../src/Yomori.App/Services/McpInputBatch.cs" Link="Production/McpInputBatch.cs" />
+    <Compile Include="../../src/Yomori.App/Views/SkyStop.cs" Link="Production/SkyStop.cs" />
     <Compile Include="../../src/Yomori.App/Services/UnifiedInputSession.cs" Link="Production/UnifiedInputSession.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\WindowActivation.cs" Link="Production\WindowActivation.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\RdpResizePolicy.cs" Link="Production\RdpResizePolicy.cs" />

@@ -345,6 +345,16 @@ internal static class UnifiedInputChecks
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await evidenceEnd);
         Console.WriteLine("PASS unified input: canonical array, duplicate fences, ordered TCP batch and release");
+        foreach (var final in new[] { "ended", "delivered_released", "rejected", "unknown", "release_unknown" })
+        {
+            var states = new Queue<string>(new[] { "executing", "releasing", final });
+            Require(await Yomori.SkyStop.WaitAsync(() => Task.FromResult(states.Dequeue()), () => true, () => Task.CompletedTask) == final);
+            Require(Yomori.SkyStop.Message(final).Contains("控制已释放") == (final == "delivered_released"));
+        }
+        int reads = 0;
+        Task<string> Pending() { reads++; return Task.FromResult("releasing"); }
+        Require(await Yomori.SkyStop.WaitAsync(Pending, () => true, () => Task.CompletedTask) == "timeout" && reads == 48);
+        Require(await Yomori.SkyStop.WaitAsync(Pending, () => false, () => Task.CompletedTask) == "timeout" && reads == 48);
         await NavigationAsync(server, agent, generation, epoch, ct);
         await DispatchOrderAsync(server, agent, generation, epoch, ct);
     }

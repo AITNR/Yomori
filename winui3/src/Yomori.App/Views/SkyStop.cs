@@ -1,0 +1,28 @@
+namespace Yomori;
+
+// Revocation only requests cancellation. Never send input while waiting for the final receipt.
+internal static class SkyStop
+{
+    internal static bool Terminal(string state) => state is "ended" or "delivered_released" or "rejected" or "release_unknown" or "unknown";
+    internal static string Message(string state) => state switch
+    {
+        "ended" => "核对已结束。",
+        "delivered_released" => "方向键已投递，控制已释放。",
+        "rejected" => "方向键未投递。",
+        "release_unknown" => "释放未确认，请核对远端按键。",
+        "unknown" => "投递结果不明，请勿重试。",
+        _ => "停止结果未确认，请核对远端状态。"
+    };
+
+    internal static async Task<string> WaitAsync(Func<Task<string>> read, Func<bool> current, Func<Task> delay)
+    {
+        for (int attempt = 0; attempt < 48 && current(); attempt++)
+        {
+            var state = await read();
+            if (!current()) break;
+            if (Terminal(state)) return state;
+            if (attempt < 47) await delay();
+        }
+        return "timeout";
+    }
+}

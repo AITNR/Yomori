@@ -67,15 +67,36 @@ internal sealed partial class WorkspaceDisplay : Window
             bar.Children.Add(navigationStatus);
             Guid? observation = null;
             int focus = 0;
+            Guid? revoking = null;
             async Task RevokeAsync(Guid ticket)
             {
-                try { await _tiles[0].ReviewSkyAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket, false); }
+                if (_closed || observation != ticket || revoking == ticket) return;
+                revoking = ticket;
+                inspect.Content = "正在撤回授权";
+                try
+                {
+                    var window = WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64();
+                    var tile = _tiles[0];
+                    await tile.ReviewSkyAsync(window, ticket, false);
+                    if (_closed || observation != ticket) return;
+                    inspect.Content = "等待停止回执";
+                    var state = await SkyStop.WaitAsync(() => tile.SkyProgressAsync(window, ticket),
+                        () => !_closed && observation == ticket, () => Task.Delay(250));
+                    if (_closed || observation != ticket) return;
+                    navigationStatus.Text = SkyStop.Message(state);
+                    if (state == "timeout") { inspect.Content = "重新核对停止结果"; return; }
+                }
                 catch (Exception error)
                 {
                     FailureLog.Write("workspace.sky-revoke", code: error.HResult, localOnly: true);
-                    if (!_closed && observation == ticket) inspect.Content = "重试停止核对";
+                    if (!_closed && observation == ticket)
+                    {
+                        inspect.Content = "重试停止核对";
+                        navigationStatus.Text = "停止结果未确认，请核对远端状态。";
+                    }
                     return;
                 }
+                finally { if (revoking == ticket) revoking = null; }
                 if (!_closed && observation == ticket) { observation = null; inspect.Content = "检查 Skydive 目标"; }
             }
             async Task ResetAsync(Guid ticket)
@@ -84,22 +105,17 @@ internal sealed partial class WorkspaceDisplay : Window
                 while (!_closed && observation == ticket && Environment.TickCount64 - started < 30000)
                 {
                     await Task.Delay(1000);
-                    if (_closed || observation != ticket) return;
+                    if (_closed || observation != ticket || revoking == ticket) return;
                     try
                     {
                         var state = await _tiles[0].SkyProgressAsync(WinRT.Interop.WindowNative.GetWindowHandle(this).ToInt64(), ticket);
-                        if (_closed || observation != ticket) return;
-                        if (state == "ended") break;
-                        if (state is "delivered_released" or "rejected" or "release_unknown" or "unknown")
+                        if (_closed || observation != ticket || revoking == ticket) return;
+                        if (SkyStop.Terminal(state))
                         {
-                            navigationStatus.Text = state switch
-                            {
-                                "delivered_released" => "方向键已投递，控制已释放。",
-                                "rejected" => "方向键未投递。",
-                                "release_unknown" => "释放未确认，请核对远端按键。",
-                                _ => "投递结果不明，请勿重试。"
-                            };
-                            break;
+                            navigationStatus.Text = SkyStop.Message(state);
+                            observation = null;
+                            inspect.Content = "检查 Skydive 目标";
+                            return;
                         }
                         inspect.Content = state switch
                         {
@@ -118,7 +134,7 @@ internal sealed partial class WorkspaceDisplay : Window
                         return;
                     }
                 }
-                if (!_closed && observation == ticket) { observation = null; inspect.Content = "检查 Skydive 目标"; }
+                await RevokeAsync(ticket);
             }
             Activated += (_, args) =>
             {
