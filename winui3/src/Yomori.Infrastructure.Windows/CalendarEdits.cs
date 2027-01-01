@@ -80,6 +80,14 @@ public sealed partial class LocalCalendar
             case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-log": case "arguments":
                 EditStep(revision, method, target, child, name, executable, seconds, enabled, destination, logOptions);
                 break;
+            case "archive-task":
+                var archive = new TaskLibrarySession(_store);
+                if (archive.Document.Revision != revision || enabled == null ||
+                    !archive.Document.Library.Any(t => t.Id == target && t.Archived != enabled.Value))
+                    throw new InvalidOperationException("任务已改变或归档状态相同，请刷新任务库。");
+                archive.Archive(target!, enabled.Value);
+                _scheduler.AdvanceCalendarGeneration(reload: true);
+                break;
             case "delete-task":
                 var library = new TaskLibrarySession(_store);
                 if (library.Document.Revision != revision) throw new InvalidOperationException("任务库已改变。");
@@ -124,7 +132,7 @@ public sealed partial class LocalCalendar
         if (method is "undo" or "import-calendar") _replays.Clear();
         else _replays.RemoveWhere(g => g.Task == target);
         if (method is "undo" or "import-calendar") _grants.Clear();
-        else if (method is "arguments" or "save-task" or "delete-task" or "save-child" or "save-replay" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "task-log")
+        else if (method is "arguments" or "save-task" or "archive-task" or "delete-task" or "save-child" or "save-replay" or "delete-child" or "move-child" or "task-paths" or "timeout" or "wait-mode" or "task-log")
             _grants.RemoveWhere(g => g.Task == target);
         // If interrupted here, a mismatched stack cannot overwrite the newer calendar.
         Workspace.Save(UndoPath, new UndoState(checked(revision + 1), undo.Steps));

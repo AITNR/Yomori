@@ -24,7 +24,8 @@ internal sealed partial class WorkspaceWindow
     private string TargetChannel => _channels.ElementAtOrDefault(_channel.SelectedIndex)
         ?? throw new InvalidOperationException("请重新选择目标通道。");
     private static string ChannelName(string id) => id.Length == 0 ? "本机" : id;
-    private string TaskName(string id) => View.Tasks.FirstOrDefault(t => t.Id == id)?.Name ?? id;
+    private string TaskName(string id) => View.Tasks.FirstOrDefault(t => t.Id == id)?.Name ??
+        (View.Archived?.FirstOrDefault(t => t.Id == id) is { } task ? task.Name + "（已归档，跳过）" : id);
     private string SlotLabel(SlotInfo slot) => (slot.Time ?? "手动") + " · " + string.Join(" / ",
         (slot.Queues ?? []).Select(q => ChannelName(q.Channel) + (q.Enabled ? " " : "（禁用）") + string.Join("、", q.Tasks.Select((id, i) => EntryName(id, q.Waits?[i] ?? 0, q.BeforeConnect?[i] == true)))));
 

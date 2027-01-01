@@ -131,6 +131,24 @@ internal sealed partial class WorkspaceWindow
             });
             return;
         }
+        if (action is "archive" or "restore")
+        {
+            var archive = action == "archive";
+            var name = archive ? basis.Tasks.Single(t => t.Id == id).Name : basis.Archived!.Single(t => t.Id == id).Name;
+            var page = _taskPage ?? throw new InvalidOperationException("请重新打开任务库。");
+            await GuardAsync(async () =>
+            {
+                var prompt = new ContentDialog { XamlRoot = page.XamlRoot, Title = (archive ? "归档 · " : "恢复 · ") + name,
+                    Content = archive ? "保留原有安排，所有排期跳过此任务。可以从已归档列表恢复。" : "恢复后，启用的排期将再次执行此任务。请核对原有安排和授权。",
+                    PrimaryButtonText = archive ? "归档" : "恢复", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+                if (await prompt.ShowAsync() != ContentDialogResult.Primary || page != _taskPage || _closed.IsCancellationRequested) return;
+                RequireClean();
+                if (View.Position.Epoch != basis.Position.Epoch || View.Revision != basis.Revision)
+                    throw new InvalidOperationException("任务已变化，请重新选择。");
+                await SendAsync(new("archive-task", Guid.NewGuid(), basis.Revision, id, Enabled: archive));
+            });
+            return;
+        }
         int index = Array.FindIndex(View.Tasks, t => t.Id == id);
         if (index < 0 || action is not ("copy" or "edit")) throw new InvalidOperationException("请重新选择任务。");
         Activate();

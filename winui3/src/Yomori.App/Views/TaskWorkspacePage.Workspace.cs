@@ -17,6 +17,7 @@ public sealed partial class TaskWorkspacePage
     private HostSnapshot? _workspaceView;
     private string? _workspaceSelection;
     private bool _showToday;
+    private readonly ComboBox? _workspaceFilter;
 
     internal TaskWorkspacePage(HostSnapshot view, bool today, Func<HostSnapshot, string, string, string?, Task> action, Func<HostSnapshot, HostCommand, Task> editDay)
     {
@@ -27,6 +28,9 @@ public sealed partial class TaskWorkspacePage
         LocalNavigation.IsEnabled = LocalFilter.IsEnabled = LocalImport.IsEnabled = false;
         Actions.Children.Add(Command("工作区任务库", () => ShowWorkspaceTab(false)));
         Actions.Children.Add(Command("今日安排", () => ShowWorkspaceTab(true)));
+        _workspaceFilter = new ComboBox { ItemsSource = new[] { "全部任务", "今日已安排", "今日未安排", "含子任务", "已归档" }, SelectedIndex = 0 };
+        _workspaceFilter.SelectionChanged += (_, _) => { if (_workspaceView != null && !_showToday) RenderWorkspaceList(); };
+        Actions.Children.Add(_workspaceFilter);
         _showToday = today;
         UpdateWorkspace(view);
     }
@@ -46,6 +50,7 @@ public sealed partial class TaskWorkspacePage
         _dayDrag = null;
         _showToday = today;
         Heading.Text = today ? $"今日安排 · {_workspaceView!.TodayKey}" : "任务设置";
+        _workspaceFilter!.Visibility = Show(!today);
         LibraryArea.Visibility = Show(!today);
         CalendarArea.Visibility = Show(today);
         if (today) RenderWorkspaceDay(); else RenderWorkspaceList();
@@ -55,8 +60,24 @@ public sealed partial class TaskWorkspacePage
     {
         var view = _workspaceView!;
         var keyword = Search.Text.Trim();
-        var matches = view.Tasks.Where(t => t.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
-            t.Executable?.Contains(keyword, StringComparison.OrdinalIgnoreCase) == true).ToArray();
+        if (_workspaceFilter?.SelectedIndex == 4)
+        {
+            var archived = view.Archived ?? [];
+            var found = archived.Where(t => t.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase)).ToArray();
+            TaskCount.Text = $"已归档 · {found.Length}/{archived.Length}";
+            LibraryItems.Children.Clear();
+            foreach (var item in found)
+                LibraryItems.Children.Add(Command(item.Name, () => ShowArchived(view, item), subtle: true));
+            ShowArchived(view, found.FirstOrDefault(t => t.Id == _workspaceSelection) ?? found.FirstOrDefault());
+            return;
+        }
+        var planned = view.Today.SelectMany(s => s.Queues ?? []).SelectMany(q => q.Tasks).ToHashSet();
+        var matches = view.Tasks.Where(t => _workspaceFilter?.SelectedIndex switch
+        {
+            1 => planned.Contains(t.Id), 2 => !planned.Contains(t.Id), 3 => t.Children is { Length: > 0 }, _ => true
+        }).Where(t => t.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase) ||
+            t.Executable?.Contains(keyword, StringComparison.OrdinalIgnoreCase) == true ||
+            t.Children?.Any(c => c.Name.Contains(keyword, StringComparison.OrdinalIgnoreCase)) == true).ToArray();
         TaskCount.Text = $"任务库 · {matches.Length}/{view.Tasks.Length}";
         LibraryItems.Children.Clear();
         foreach (var task in matches)
@@ -67,6 +88,18 @@ public sealed partial class TaskWorkspacePage
             LibraryItems.Children.Add(item);
         }
         ShowWorkspaceTask(view, matches.FirstOrDefault(t => t.Id == _workspaceSelection) ?? matches.FirstOrDefault());
+    }
+
+    private void ShowArchived(HostSnapshot view, Yomori.Contracts.ArchivedTask? item)
+    {
+        Identity.Children.Clear();
+        Overview.Children.Clear();
+        LibraryFooter.Children.Clear();
+        if (item == null) { Identity.Children.Add(Label("没有匹配的归档任务")); return; }
+        _workspaceSelection = item.Id;
+        Identity.Children.Add(Label(item.Name, 20, bold: true));
+        Overview.Children.Add(Label("已归档 · 所有排期跳过此任务。恢复后保留原有安排，参数和回放需要重新授权。", muted: true));
+        LibraryFooter.Children.Add(ActionButton("恢复到任务库", () => _workspaceAction!(view, "restore", item.Id, null), primary: true));
     }
 
     private void ShowWorkspaceTask(HostSnapshot view, HostTask? task)
@@ -96,6 +129,7 @@ public sealed partial class TaskWorkspacePage
                     Overview.Children.Add(Label($"{slot.Time ?? "手动"} · {WorkspaceChannel(view, queue.Channel)}{(queue.Enabled ? "" : "（队列停用）")}"));
                 }
         if (references == 0) Overview.Children.Add(Label("今天没有安排", muted: true));
+        LibraryFooter.Children.Add(ActionButton("归档", () => _workspaceAction!(view, "archive", task.Id, null)));
         LibraryFooter.Children.Add(ActionButton("在工作区编辑", () => _workspaceAction!(view, "edit", task.Id, null), primary: true));
         LibraryFooter.Children.Add(ActionButton("复制到任务库", () => _workspaceAction!(view, "copy", task.Id, null)));
     }
@@ -134,6 +168,7 @@ public sealed partial class TaskWorkspacePage
         if (view.Today.Length > 0)
             Board.Children.Add(Label($"修改范围 · {scope}。拖动步骤到同一时段的另一行前，或拖到通道标题放在末尾。", muted: true));
         var names = view.Tasks.ToDictionary(t => t.Id, t => t.Name);
+        foreach (var item in view.Archived ?? []) names[item.Id] = item.Name + "（已归档，跳过）";
         foreach (var slot in view.Today)
         {
             var rows = new StackPanel { Spacing = 10 };

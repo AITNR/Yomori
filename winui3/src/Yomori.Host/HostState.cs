@@ -578,7 +578,7 @@ internal sealed partial class HostState : IDisposable
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
-                case "undo": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
+                case "undo": case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
                     return Write(id, c, false, peer);
                 default: return Failure(id, "unsupported", "request", "不支持此操作。", "请检查后端能力。");
@@ -599,6 +599,7 @@ internal sealed partial class HostState : IDisposable
         var agents = _agent?.All.Select(InspectAgent).ToArray() ?? [];
         var first = agents.FirstOrDefault();
         var tasks = doc.Library.Where(t => !t.Archived).ToList();
+        var archived = doc.Library.Where(t => t.Archived).ToList();
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, _workspace.ProgramKey(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
@@ -622,8 +623,9 @@ internal sealed partial class HostState : IDisposable
                     _workspace.AllowReplay, _agent?.AllowRepair == true, _agent?.AllowAutoConnect == true,
                     _agent?.AllowFinish == true, _agent?.AllowShots == true, _workspace.AllowAgentReplay), _config.AnalyzeHistory, _config.AutoExit),
             _surfaces.Values.Select(PictureView).ToArray(), _allowGraphics, _packages.View, AllowInput,
-            _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)));
-        return new(id, Position, Snapshot: view, More: Math.Max(tasks.Count, slots.Count) - offset > Protocol.PageSize);
+            _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)),
+            archived.Skip(offset).Take(Protocol.PageSize).Select(t => new ArchivedTask(t.Id, t.Task.Name)).ToArray());
+        return new(id, Position, Snapshot: view, More: Math.Max(archived.Count, Math.Max(tasks.Count, slots.Count)) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
     private Reply Write(Guid id, Command c, bool automatic, int peer = 0)
@@ -711,7 +713,7 @@ internal sealed partial class HostState : IDisposable
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
-                case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
+                case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
                         c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration);
                     break;

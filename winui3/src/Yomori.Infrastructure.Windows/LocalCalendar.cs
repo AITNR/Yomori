@@ -86,6 +86,10 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         if (document.Revision != revision || !_store.Save(document, revision)) throw new InvalidOperationException("日历已改变，请刷新。");
         _scheduler.AdvanceCalendarGeneration(reload: true);
     }
+    // Keep references for restore, but never connect or run finish actions for an archived-only queue.
+    private static bool OnlyArchived(CalendarQueue queue, HashSet<string> archived) =>
+        queue.Entries.Any(e => e.Enabled && archived.Contains(e.TaskId)) &&
+        !queue.Entries.Any(e => e.Enabled && e.TaskId.Length != 0 && !archived.Contains(e.TaskId));
     private (CalendarDocument Document, DateOnly Day, CalendarSlot Slot, List<CalendarQueue> Queues) SelectQueues(
         string slot, long revision, bool automatic, DateTimeOffset now, string? channel, string? day, string? rule)
     {
@@ -104,7 +108,9 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         var error = CalendarCoordinator.ValidateCalendarStart(doc, today, slot, revision, automatic, now,
             scope, out var selected);
         if (error != null || selected == null) throw new InvalidOperationException(error ?? "时段无效。");
-        var queues = selected.Queues.Where(q => q.Enabled && (channel == null || q.ChannelId == channel)).ToList();
+        var archived = doc.Library.Where(t => t.Archived).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        var queues = selected.Queues.Where(q => q.Enabled && (channel == null || q.ChannelId == channel) &&
+            !OnlyArchived(q, archived)).ToList();
         if (queues.Count == 0 ||
             queues.Select(q => q.ChannelId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != queues.Count)
             throw new InvalidOperationException("请启用至少一条队列，核对重复通道。");
@@ -204,7 +210,8 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
                 steps.Add(new(null, 0, entry.WaitSeconds, $"{prefix} {entry.WaitSeconds} 秒", []));
                 continue;
             }
-            var item = doc.Library.SingleOrDefault(t => t.Id == entry.TaskId && !t.Archived);
+            var item = doc.Library.SingleOrDefault(t => t.Id == entry.TaskId);
+            if (item?.Archived == true) continue;
             if (item == null) throw new InvalidOperationException("缺少任务定义。");
             item = ResolvePaths(doc, item, channel);
             var task = item.Task;

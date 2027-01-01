@@ -2746,7 +2746,7 @@ class RemoteStallLifecycle(unittest.TestCase):
 
     def test_unconfirmed_cleanup_keeps_session_and_exits_before_next_task_or_shutdown(self):
         queue = method(self.runner, "run_inner")
-        guard = "outcome == RunOutcome::CleanupUnconfirmed"
+        guard = "matches!(outcome, RunOutcome::CleanupUnconfirmed | RunOutcome::ReplayFailed)"
         ordered(branch(queue, guard), "session_finish = finish_mode::KEEP;", "return self.finish(")
         self.assertEqual(queue.count("schedule_shutdown("), 1)
         ordered(queue, "let outcome = self.run_one_task(", "if " + guard, "index += 1;",

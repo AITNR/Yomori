@@ -48,6 +48,7 @@ public sealed class HostClient(Guid workspace, string serverDirectory)
             var basis = reply.Snapshot ?? throw new InvalidDataException(reply.Error?.Message ?? "缺少快照。");
             if (!reply.More) return basis;
             var tasks = new List<TaskInfo>(basis.Tasks);
+            var archived = new List<ArchivedTask>(basis.Archived ?? []);
             var slots = new List<SlotInfo>(basis.Today);
             for (int offset = Protocol.PageSize; ; offset = checked(offset + Protocol.PageSize))
             {
@@ -55,10 +56,11 @@ public sealed class HostClient(Guid workspace, string serverDirectory)
                 var page = reply.Snapshot ?? throw new InvalidDataException(reply.Error?.Message ?? "缺少快照分页。");
                 if (page.Revision != basis.Revision || page.TodayKey != basis.TodayKey ||
                     page.TodayScope != basis.TodayScope || page.Profile?.Version != basis.Profile?.Version) break;
-                if (page.Tasks.Length == 0 && page.Today.Length == 0) throw new InvalidDataException("快照分页没有数据。");
+                if (page.Tasks.Length == 0 && page.Today.Length == 0 && page.Archived is not { Length: > 0 }) throw new InvalidDataException("快照分页没有数据。");
                 tasks.AddRange(page.Tasks);
+                archived.AddRange(page.Archived ?? []);
                 slots.AddRange(page.Today);
-                if (!reply.More) return basis with { Tasks = tasks.ToArray(), Today = slots.ToArray() };
+                if (!reply.More) return basis with { Tasks = tasks.ToArray(), Archived = archived.ToArray(), Today = slots.ToArray() };
             }
         }
         throw new InvalidDataException("读取时日历多次改变，请重新接入。");

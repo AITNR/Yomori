@@ -536,6 +536,32 @@ def sky_checks(imported):
     print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
 
 
+def archive_checks(task, slot):
+    before = call("snapshot")["Snapshot"]
+    op = uuid.uuid4().hex
+    local_edit("archive-task", Target=task, Enabled=True, op=op)
+    write("archive-task", before["Revision"], Target=task, Enabled=True, op=op)
+    archived = call("snapshot")["Snapshot"]
+    assert not archived["Tasks"] and archived["Archived"] == [dict(Id=task, Name="replay fixture")]
+    assert archived["Today"][0]["Queues"][0]["Tasks"] == [task]
+    local_edit("start", Target=slot, error="rejected")
+    local_edit("archive-task", Target=task, Enabled=True, error="rejected")
+    write("archive-task", before["Revision"], Target=task, Enabled=False, error="revision")
+    local_edit("undo", Target=op)
+    restored = call("snapshot")["Snapshot"]
+    assert restored["Tasks"][0]["Id"] == task and not restored["Archived"]
+    second = local_edit("save-task", Name="second", Executable="HostWorker.exe")["ObjectId"]
+    local_edit("append-entry", Target=slot, Name=second)
+    for state, steps in [(True, 1), (False, 2)]:
+        local_edit("archive-task", Target=second, Enabled=state)
+        view = call("snapshot")["Snapshot"]
+        check, = call("preflight", Target=slot, Revision=view["Revision"], Version=view["Profile"]["Version"],
+                      Scope=view["TodayKey"])["Checks"]
+        assert not check["Problem"] and check["Steps"] == steps, check
+    assert not count()
+    print("PASS archive, duplicate, stale, undo, preserved references and mixed queue restoration", flush=True)
+
+
 def local_dispatch_checks(task):
     # Synthetic peer only. No elevation or session operations, never execute received frames.
     import base64
@@ -638,6 +664,7 @@ try:
         local_edit("automatic", Enabled=False)
         task = local_edit("save-task", Name="replay fixture", Executable="HostWorker.exe")["ObjectId"]
         slot = local_edit("save-slot", Name=task)["ObjectId"]
+        archive_checks(task, slot)
         close()
         replay_checks(task, slot, scripts / "ui-lifecycle.flag")
         close()
