@@ -5,6 +5,8 @@ namespace Yomori.Backend.Windows;
 
 public sealed partial class LocalCalendar
 {
+    private static bool LegacyMonitor(TaskConfig task) => task.ProcessKeywords.Count != 0 || task.WindowKeywords.Count != 0 ||
+        task.WindowProcessKeyword != null;
     private static string MonitorKeyword(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > 100 || value.Any(char.IsControl))
@@ -62,9 +64,19 @@ public sealed partial class LocalCalendar
                 parent.ExternalLogFollowTail = logOptions.FollowTail;
             }
         }
-        else if (method is "wait-mode" or "wait-keep-game")
+        else if (method is "wait-mode" or "wait-keep-game" or "replace-monitor" or "replace-monitor-keep")
         {
-            if (method == "wait-keep-game")
+            if (method is "replace-monitor" or "replace-monitor-keep")
+            {
+                if (!LegacyMonitor(parent) || enabled != true || child != null || name == WaitModes.FireAndContinue ||
+                    (method == "replace-monitor-keep") != (name == WaitModes.DirectProcess && parent.CloseGameOnScriptExit) ||
+                    name == WaitModes.DirectProcess && executable != null)
+                    throw new InvalidOperationException("请确认旧版监控的替换范围。原任务要求退出清理时，请另行确认是否保留游戏。");
+                parent.WindowKeywords = [];
+                parent.ProcessKeywords = [];
+                parent.WindowProcessKeyword = null;
+            }
+            if (method is "wait-keep-game" or "replace-monitor-keep")
             {
                 if (!parent.CloseGameOnScriptExit || enabled != true || name != WaitModes.DirectProcess || executable != null)
                     throw new InvalidOperationException("请确认等待脚本退出并保留游戏，或刷新任务设置。");
@@ -72,7 +84,7 @@ public sealed partial class LocalCalendar
             }
             if (name is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
                 parent.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
-                parent.ProcessKeywords.Count != 0 || parent.WindowKeywords.Count != 0 || parent.WindowProcessKeyword != null)
+                LegacyMonitor(parent))
                 throw new InvalidOperationException("请保留已有的目标监控方式，在原任务编辑器中调整。");
             if (name == WaitModes.FireAndContinue && (enabled != true || parent.HasEnabledSubtasks))
                 throw new InvalidOperationException("请停用子任务，并确认启动后不再跟踪脚本。");

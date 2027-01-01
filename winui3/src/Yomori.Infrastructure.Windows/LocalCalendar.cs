@@ -229,10 +229,11 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             var task = item.Task;
             if (!task.Enabled || !task.IsScriptTask || task.IsLegacyMasTask ||
                 task.WaitMode is not (WaitModes.DirectProcess or WaitModes.FireAndContinue or WaitModes.ProcessName or WaitModes.WindowTitle or WaitModes.CmdlineKeyword) ||
-                task.ProcessKeywords.Count != 0 || task.WindowKeywords.Count != 0 || task.WindowProcessKeyword != null ||
                 (task.WaitMode == WaitModes.FireAndContinue && task.HasEnabledSubtasks) ||
                 task.TimeoutMinutes is < 0 or > 10080)
                 throw new InvalidOperationException("此任务需要尚未接入的执行能力，未启动。");
+            if (LegacyMonitor(task))
+                throw new InvalidOperationException("存在旧版目标监控。请在「设置脚本等待方式」中核对并转换，或保留原配置使用原入口。");
             if (task.EnableWatchdog)
                 throw new InvalidOperationException("此任务保留了旧版看门狗设置。工作区不执行该监控，请核对后选择「移除旧版看门狗」或保留原配置。");
             GraphicsSession? monitorSession = null;

@@ -682,6 +682,55 @@ def sky_checks(imported):
     print("PASS private Sky target review, caller isolation, no approval without foreground lease", flush=True)
 
 
+def legacy_monitor_checks(task, slot):
+    close()
+    calendar = root / "daily_orchestration.v2.json"
+    doc = json.loads(calendar.read_text(encoding="utf-8-sig"))
+    item = next(t for t in doc["Library"] if t["Id"] == task)
+    item["Task"].update(process_keywords=["one", "two"], window_keywords=["old window"],
+                        window_process_keyword="ok", wait_mode="window_title", wait_process_name="old")
+    calendar.write_text(json.dumps(doc), encoding="utf8")
+    boot()
+    def monitor():
+        view = call("snapshot")["Snapshot"]
+        return next(t for t in view["Tasks"] if t["Id"] == task)
+    original = monitor()
+    assert original["LegacyOk"] and original["LegacyProcesses"] == 2 and original["LegacyWindows"] == 1
+    view = call("snapshot")["Snapshot"]
+    queue, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"],
+                  Version=view["Profile"]["Version"])["Checks"]
+    assert "旧版目标监控" in queue["Problem"], queue
+    local_edit("wait-mode", Target=task, Name="direct_process", Enabled=True, error="rejected")
+    for mode, value, consent in [("window_title", "", True), ("direct_process", None, False),
+                                 ("fire_and_continue", None, True), ("process_name", "../HostWorker.exe", True)]:
+        local_edit("replace-monitor", Target=task, Name=mode, Executable=value, Enabled=consent, error="rejected")
+    assert monitor() == original
+    change = uuid.uuid4().hex
+    local_edit("replace-monitor", Target=task, Name="window_title", Executable="new", Enabled=True, op=change)
+    saved = monitor()
+    assert saved["MonitorKeyword"] == "new" and not (saved["LegacyOk"] or saved["LegacyWindows"] or saved["LegacyProcesses"])
+    local_edit("replace-monitor", Target=task, Name="direct_process", Enabled=True, error="rejected")
+    local_edit("undo", Target=change)
+    close()
+    boot()
+    restored = monitor()
+    assert restored["LegacyOk"] and restored["LegacyWindows"] == 1 and restored["LegacyProcesses"] == 2
+    raw = next(t for t in json.loads(calendar.read_text(encoding="utf-8-sig"))["Library"] if t["Id"] == task)["Task"]
+    assert raw["process_keywords"] == ["one", "two"] and raw["window_keywords"] == ["old window"]
+    local_edit("replace-monitor-keep", Target=task, Name="direct_process", Enabled=True, error="rejected")
+    close()
+    doc = json.loads(calendar.read_text(encoding="utf-8-sig"))
+    next(t for t in doc["Library"] if t["Id"] == task)["Task"]["close_game_on_script_exit"] = True
+    calendar.write_text(json.dumps(doc), encoding="utf8")
+    boot()
+    local_edit("replace-monitor", Target=task, Name="direct_process", Enabled=True, error="rejected")
+    local_edit("replace-monitor-keep", Target=task, Name="window_title", Executable="new", Enabled=True, error="rejected")
+    assert monitor()["CloseGameOnScriptExit"] and monitor()["LegacyOk"]
+    local_edit("replace-monitor-keep", Target=task, Name="direct_process", Enabled=True)
+    assert monitor()["WaitMode"] == "direct_process" and not monitor()["CloseGameOnScriptExit"]
+    print("PASS legacy monitor preflight, explicit conversion, rejection, undo and restart", flush=True)
+
+
 def legacy_cleanup_checks(task, slot):
     close()
     calendar = root / "daily_orchestration.v2.json"
@@ -1237,6 +1286,7 @@ try:
         task = local_edit("save-task", Name="replay fixture", Executable="HostWorker.exe")["ObjectId"]
         slot = local_edit("save-slot", Name=task)["ObjectId"]
         archive_checks(task, slot)
+        legacy_monitor_checks(task, slot)
         legacy_cleanup_checks(task, slot)
         undo_head_check()
         concurrent_control_checks()

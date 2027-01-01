@@ -202,9 +202,12 @@ internal sealed partial class WorkspaceWindow
         if (task.WaitMode is not ("direct_process" or "fire_and_continue" or "process_name" or "window_title" or "cmdline_keyword"))
             throw new InvalidOperationException("此任务使用目标监控，请在原任务编辑器中调整。");
         var revision = View.Revision;
-        var detach = new ToggleSwitch { Header = "确认启动后立即继续", IsOn = task.WaitMode == "fire_and_continue" };
+        bool convert = task.LegacyOk || task.LegacyProcesses > 0 || task.LegacyWindows > 0;
+        var detach = new ToggleSwitch { Header = "确认启动后立即继续", IsOn = !convert && task.WaitMode == "fire_and_continue", IsEnabled = !convert };
         var content = new StackPanel { Spacing = 8 };
-        content.Children.Add(detach);
+        if (convert)
+            content.Children.Add(Text(13, $"旧版监控包含 {task.LegacyWindows} 个窗口关键词、{task.LegacyProcesses} 个进程关键词{(task.LegacyOk ? "和 OK 脚本窗口规则" : "")}。请选择新的等待目标。转换前不会启动。"));
+        else content.Children.Add(detach);
         var programs = new List<string> { "不额外监控" };
         if (_scripts.ItemsSource is IEnumerable<string> scripts)
             programs.AddRange(scripts.Where(s => System.IO.Path.GetFileName(s) == s));
@@ -240,6 +243,23 @@ internal sealed partial class WorkspaceWindow
             1 => "window_title", 2 => "cmdline_keyword", _ => program != null ? "process_name" : "direct_process"
         };
         if (mode is "window_title" or "cmdline_keyword") program = keyword.Text.Trim();
+        if (convert)
+        {
+            bool preserve = mode == "direct_process" && task.CloseGameOnScriptExit;
+            var description = mode switch
+            {
+                "process_name" => $"等待工作区程序 {program}",
+                "window_title" => $"仅检查本次脚本的窗口标题，关键词为 {program}",
+                "cmdline_keyword" => $"仅检查本次脚本的启动命令，关键词为 {program}",
+                _ => preserve ? "仅等待本次脚本退出，移除原有退出清理并保留游戏" : "仅等待本次脚本进程退出"
+            };
+            var confirm = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "替换旧版目标监控？",
+                Content = $"{task.Name} 将改为{description}。此操作会清除旧窗口、进程关键词和 OK 规则，影响所有引用该任务的通道，可能改变结束时间。可以撤销。取消会保留全部原设置。",
+                PrimaryButtonText = preserve ? "替换并保留游戏" : "确认替换监控", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
+            if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+                await SendAsync(new(preserve ? "replace-monitor-keep" : "replace-monitor", Guid.NewGuid(), revision, task.Id, mode, Executable: program, Enabled: true));
+            return;
+        }
         if (mode == "direct_process" && task.CloseGameOnScriptExit)
         {
             var keep = new ContentDialog { XamlRoot = Content.XamlRoot, Title = "脚本退出后保留游戏？",

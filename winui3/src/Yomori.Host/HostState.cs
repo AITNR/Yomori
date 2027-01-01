@@ -592,7 +592,7 @@ internal sealed partial class HostState : IDisposable
                 case "surface-prepare": case "surface-connect":
                 case "complete-wizard": case "profile": case "configure-channel": case "channel-target": case "remove-channel": case "open-desktop":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "replace-monitor-keep": case "replace-monitor": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "undo": case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                 case "save-task": case "save-slot": case "automatic": case "settings": case "read-notice": case "start":
@@ -628,7 +628,8 @@ internal sealed partial class HostState : IDisposable
                 t.Task.WaitMode == Yomori.Models.WaitModes.ProcessName ? Path.GetFileName(t.Task.WaitProcessName) : null,
                 t.Task.WaitMode is Yomori.Models.WaitModes.WindowTitle or Yomori.Models.WaitModes.CmdlineKeyword ? t.Task.WaitProcessName : null,
                 t.Task.CloseGameOnScriptExit, t.Task.PreviewStallEnabled, t.Task.PreviewStallForceStop,
-                t.Task.PreviewStallSeconds, t.Task.EnableWatchdog)).ToArray(),
+                t.Task.PreviewStallSeconds, t.Task.EnableWatchdog, t.Task.WindowKeywords.Count, t.Task.ProcessKeywords.Count,
+                t.Task.WindowProcessKeyword != null)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
             _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
             _maintenance, RecoveryWarning ?? _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
@@ -729,7 +730,7 @@ internal sealed partial class HostState : IDisposable
                     return Describe(id, entry);
                 case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
-                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
+                case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "replace-monitor-keep": case "replace-monitor": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
                 case "rest-day": case "reset-rule": case "append-entry": case "move-entry": case "remove-entry": case "toggle-queue": case "queue-finish":
                 case "archive-task": case "delete-task": case "delete-slot": case "import-calendar": case "retime-slot": case "move-slot":
                     if (c.Method == "task-stall" && (string.IsNullOrEmpty(c.Channel) || c.Binding == Guid.Empty ||
