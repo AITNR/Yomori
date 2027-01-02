@@ -96,16 +96,41 @@ internal static partial class Checks
     {
         Directory.CreateDirectory(root);
         string file = Path.Combine(root, image);
-        File.Copy(Path.Combine(AppContext.BaseDirectory, source + ".exe"), file);
+        CopyFixtureFile(Path.Combine(AppContext.BaseDirectory, source + ".exe"), file);
         foreach (var pattern in new[] { "*.dll", source + ".*.json" })
             foreach (var dep in Directory.EnumerateFiles(AppContext.BaseDirectory, pattern))
-                File.Copy(dep, Path.Combine(root, Path.GetFileName(dep)));
+                CopyFixtureFile(dep, Path.Combine(root, Path.GetFileName(dep)));
         return file;
+    }
+
+    private static void CopyFixtureFile(string source, string destination)
+    {
+        File.Copy(source, destination);
+        // Windows copies the source attributes too; only normalize our private copy.
+        var attrs = File.GetAttributes(destination);
+        if ((attrs & FileAttributes.ReadOnly) != 0)
+            File.SetAttributes(destination, attrs & ~FileAttributes.ReadOnly);
+    }
+
+    private static async Task DeleteSuiteAsync(DirectoryInfo suite)
+    {
+        // Child exits are joined before cleanup. The Windows image mapping can
+        // briefly outlive the process handle. Do not retry the test itself.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { Directory.Delete(suite.FullName, recursive: true); return; }
+            catch (DirectoryNotFoundException) when (!Directory.Exists(suite.FullName)) { return; }
+            catch (Exception ex) when (attempt < 8 && ex is (UnauthorizedAccessException or IOException))
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(250));
+            }
+        }
     }
 
     private static async Task SuiteAsync(CancellationToken ct)
     {
         var suite = Directory.CreateTempSubdirectory("Yomori-Observation-");
+        bool bodyFailed = false;
         try
         {
             var server = Path.Combine(suite.FullName, "app", "server");
@@ -159,7 +184,16 @@ internal static partial class Checks
             var testBridge = Stage(Path.Combine(suite.FullName, "fixture", "webbridge"), "Yomori.WebBridge.exe");
             await RunBridgeAsync(testBridge, ct, "--bridge");
         }
-        finally { suite.Delete(true); }
+        catch { bodyFailed = true; throw; }
+        finally
+        {
+            try { await DeleteSuiteAsync(suite); }
+            catch (Exception cleanup) when (bodyFailed)
+            {
+                // Do not let a secondary cleanup error hide the first failing assertion.
+                Console.Error.WriteLine($"Fixture cleanup also failed: {cleanup.GetType().Name} 0x{cleanup.HResult:X8}");
+            }
+        }
     }
 
     private static string Server => Path.GetFullPath("../server", AppContext.BaseDirectory);
