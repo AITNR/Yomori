@@ -18,7 +18,7 @@ class JournalSandbox(unittest.TestCase):
             self.assertFalse(project.findall('.//' + tag))
         sources = [(HERE / item.attrib['Include']).resolve(strict=True) for item in project.iter('Compile')]
         self.assertEqual(len(sources), len(set(sources)))
-        for name in ('ProxySettingsJournal.cs', 'Workspace.cs', 'WorkspaceConfiguration.Proxy.cs',
+        for name in ('ProxySettingsJournal.cs', 'ProxyFileReplacement.cs', 'Workspace.cs', 'WorkspaceConfiguration.Proxy.cs',
                      'WorkspaceConfiguration.ProxyRecovery.cs', 'WorkspaceConfiguration.ProxyIsolation.cs'):
             self.assertIn(INFRA / name, sources)
         providers = []
@@ -41,6 +41,7 @@ class JournalSandbox(unittest.TestCase):
                      'TransactionSupport'):
             self.assertIn(f'(nameof({name}), f => f.{name}())', cases)
         self.assertIn('if (failed != 0) return 1;', entry)
+        self.assertIn('new ProxyFileReplacement(Stage, Config).Dispose()', entry)
         self.assertIn('foreach (bool commit in new[] { false, true })', entry)
         self.assertIn('File.Move(other, path, overwrite: true)', entry)
         self.assertIn('Snapshot(Config) == before && Snapshot(Stage) == staged', entry)

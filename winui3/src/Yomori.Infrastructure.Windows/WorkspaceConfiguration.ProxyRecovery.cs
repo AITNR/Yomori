@@ -107,6 +107,7 @@ public sealed partial class WorkspaceConfiguration
             if (ticket.HasValue && journal.Ticket != ticket) throw new InvalidDataException();
             using (var pin = PinProxyFile(_manager.ConfigPath)) result = ProxyEvidence(journal, pin, cleared);
             if (result == "conflict" || expected != null && result != expected) throw new IOException();
+            string? restoredId = null;
             if (result == "rollback")
             {
                 var published = Capture();
@@ -116,17 +117,22 @@ public sealed partial class WorkspaceConfiguration
                 var id = StageProxy(stage, original.Bytes!);
                 try
                 {
-                    using var staged = ProxySettingsJournal.Open(stage, writable: true);
-                    using var pin = PinProxyFile(path);
+                    using var replacement = new ProxyFileReplacement(stage, path);
+                    var staged = replacement.Source;
+                    var pin = replacement.Target;
                     if (ProxySettingsJournal.Evidence.Capture(staged) != new ProxySettingsJournal.Evidence(id, journal.Before) ||
-                        Workspace.ProxyFileId(pin) != journal.PublishedId || !published.IsCurrent() ||
+                        ProxySettingsJournal.Evidence.Capture(pin) != new ProxySettingsJournal.Evidence(journal.PublishedId, journal.After) ||
+                        !published.IsCurrent() ||
                         ChannelRemovalFiles.Pending(path) || ProxySettingsJournal.Exists(ProxyPause) || !PriorMatches(journal))
                         throw new IOException();
                     ProxySettingsJournal.Rename(staged, path, replacePinnedConfig: true);
+                    replacement.Commit();
+                    restoredId = id;
                 }
                 finally { DiscardProxyStage(stage, id); }
             }
             using var verified = PinProxyFile(_manager.ConfigPath);
+            if (restoredId != null && Workspace.ProxyFileId(verified) != restoredId) throw new IOException();
             if (reload) Reload();
             else _ = _manager.LoadExisting();
             var final = result == "rollback" ? "unchanged" : result;

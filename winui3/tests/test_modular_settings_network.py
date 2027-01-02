@@ -44,7 +44,9 @@ class SettingsNetworkBoundaryChecks(unittest.TestCase):
         change = method(proxy, "PublishProxy")
         steps = ['HoldProxyLock()', 'ReadProxyProof(approval.Key, approval.Ticket)', 'ProxyEdit(original, stored)',
                  'journal.Publish(ProxyMarker)', 'ProxySettingsJournal.Read(marker, _id)',
-                 'VerifyProxyObservation(approval, before)', 'ProxySettingsJournal.Rename(staged, config, replacePinnedConfig: true)', 'Reload();', 'Version != published.Digest',
+                 'new ProxyFileReplacement(stage, config)', 'var staged = replacement.Source', 'var before = replacement.Target',
+                 'VerifyProxyObservation(approval, before)', 'ProxySettingsJournal.Rename(staged, config, replacePinnedConfig: true)',
+                 'replacement.Commit()', 'PinProxyFile(config)', 'Reload();', 'Version != published.Digest',
                  'if (desired.Length',
                  'RdpCredentialStore.WriteStampedSecret(', 'ResolveProxy(approval.Ticket, null, reload: true)']
         self.assertEqual([change.index(x) for x in steps], sorted(change.index(x) for x in steps))
@@ -58,7 +60,10 @@ class SettingsNetworkBoundaryChecks(unittest.TestCase):
         resolve = method(recovery, 'ResolveProxy')
         steps = ['ProxyEvidence(journal, pin, cleared)', 'result == "conflict"', 'result == "rollback"',
                  'OriginalProxyBytes(journal, published)', 'StageProxy(stage, original.Bytes!)',
-                 'published.IsCurrent()', 'PriorMatches(journal)', 'ProxySettingsJournal.Rename(staged, path, replacePinnedConfig: true)', 'ProxyEvidence(journal, verified, cleared)',
+                 'new ProxyFileReplacement(stage, path)', 'var staged = replacement.Source', 'var pin = replacement.Target',
+                 'Evidence.Capture(pin)', 'published.IsCurrent()', 'PriorMatches(journal)',
+                 'ProxySettingsJournal.Rename(staged, path, replacePinnedConfig: true)', 'replacement.Commit()',
+                 'Workspace.ProxyFileId(verified) != restoredId', 'ProxyEvidence(journal, verified, cleared)',
                  'ProxySettingsJournal.Complete(marker)']
         self.assertEqual([resolve.index(x) for x in steps], sorted(resolve.index(x) for x in steps))
         for mutation in ('WriteStampedSecret(', 'DeleteSecret(', 'UpdateProxySecretStore.Save(', 'UpdateProxySecretStore.Clear('):

@@ -12,7 +12,7 @@
     <!-- Closed source list. No Host startup, app settings store or Windows credential provider. -->
     <Compile Include="Program.cs" />
     <Compile Include="Sandbox.cs" />
-    <Compile Include="ProxyFileReplacement.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/ProxyFileReplacement.cs" Link="Production/ProxyFileReplacement.cs" />
     <Compile Include="../../src/Yomori.Infrastructure.Windows/Workspace.cs" Link="Production/Workspace.cs" />
     <Compile Include="../../src/Yomori.Infrastructure.Windows/ProxySettingsJournal.cs" Link="Production/ProxySettingsJournal.cs" />
     <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceConfiguration.Proxy.cs" Link="Production/WorkspaceConfiguration.Proxy.cs" />

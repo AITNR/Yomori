@@ -186,9 +186,10 @@ internal sealed class Program(Guid id)
         Check(staged == new Evidence(journal.PublishedId, journal.After) && before.Digest == journal.Before &&
             before.Id != staged.Id, "two distinct checked inputs");
         using (var marker = Journal.Open(Marker, writable: false))
-        using (var source = Journal.Open(Stage, writable: true))
-        using (var target = Journal.Open(Config, writable: false))
+        using (var replacement = new ProxyFileReplacement(Stage, Config))
         {
+            var source = replacement.Source;
+            var target = replacement.Target;
             Check(Journal.Read(marker, id).Ticket == journal.Ticket && Evidence.Capture(source) == staged &&
                 Evidence.Capture(target) == before, "pinned evidence");
             // Probe both sides of the sharing contract. These observers close before Rename.
@@ -207,6 +208,7 @@ internal sealed class Program(Guid id)
             Journal.Rename(source, Config, replacePinnedConfig: true);
             Check(Content(target).SequenceEqual(ConfigBytes(Old)), "old target still readable through pinned handle");
             Check(Evidence.Capture(source) == staged && Content(source).SequenceEqual(ConfigBytes(Next)), "same staged handle");
+            replacement.Commit();
         }
         Check(!Journal.Exists(Stage) && Snapshot(Config) == staged, "published name resolves to source");
         VerifyBytes(Config, Next);
@@ -219,6 +221,10 @@ internal sealed class Program(Guid id)
         File.WriteAllBytes(Stage, ConfigBytes(Next));
         var before = Snapshot(Config);
         var staged = Snapshot(Stage);
+        // A failed second open must release the first handle and leave both names intact.
+        using (var busy = File.Open(Config, FileMode.Open, FileAccess.Read, FileShare.None))
+            Reject<IOException>(() => new ProxyFileReplacement(Stage, Config).Dispose());
+        Check(Snapshot(Config) == before && Snapshot(Stage) == staged, "busy target preserves both files");
         foreach (bool commit in new[] { false, true })
         {
             using (var change = new ProxyFileReplacement(Stage, Config))

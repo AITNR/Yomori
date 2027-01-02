@@ -219,14 +219,16 @@ public sealed partial class WorkspaceConfiguration
                 if (saved.Ticket != approval.Ticket || saved.PublishedId != publishedId || saved.After != published.Digest ||
                     saved.Before != Version || saved.DesiredProof != desired || saved.PriorProof != approval.Proof)
                     throw new InvalidDataException();
-                using (var staged = ProxySettingsJournal.Open(stage, writable: true))
-                using (var before = PinProxyFile(config))
+                using (var replacement = new ProxyFileReplacement(stage, config))
                 {
+                    var staged = replacement.Source;
+                    var before = replacement.Target;
                     if (ProxySettingsJournal.Evidence.Capture(staged) != new ProxySettingsJournal.Evidence(publishedId, published.Digest!) ||
                         approval.Config.Digest != original.Digest || !original.IsCurrent() ||
                         reset && ProxySettingsJournal.Exists(ProxyMarker)) throw new IOException();
                     VerifyProxyObservation(approval, before);
                     ProxySettingsJournal.Rename(staged, config, replacePinnedConfig: true);
+                    replacement.Commit();
                 }
                 using var pin = PinProxyFile(config);
                 if (Workspace.ProxyFileId(pin) != publishedId || !published.IsCurrent()) throw new IOException();

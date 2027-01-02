@@ -143,7 +143,8 @@ internal sealed record ProxySettingsJournal(int Format, Guid WorkspaceId, Guid T
             name.AsSpan().CopyTo(new Span<char>(info + offset + sizeof(uint), name.Length));
             const int renameInfo = 3, renameInfoEx = 22;
             if (!SetFileInformationByHandle(source.SafeFileHandle, replacePinnedConfig ? renameInfoEx : renameInfo,
-                    (IntPtr)info, (uint)buffer.Length)) throw new IOException();
+                    (IntPtr)info, (uint)buffer.Length))
+                throw new IOException("File rename failed.", Marshal.GetHRForLastWin32Error());
         }
     }
 
@@ -187,6 +188,6 @@ internal sealed record ProxySettingsJournal(int Format, Guid WorkspaceId, Guid T
         uint mode, uint flags, IntPtr template);
     [DllImport("kernel32.dll")]
     private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref byte delete, uint size);
-    [DllImport("kernel32.dll")]
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, IntPtr info, uint size);
 }

@@ -3,7 +3,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Yomori.Backend.Windows;
 
-// Isolated runner probe. The product does not use this helper.
+// Keep both files pinned from the last identity check through the rename. Only the
+// config replacement uses TxF. Never retry with an unpinned destination on failure.
 internal sealed class ProxyFileReplacement : IDisposable
 {
     private readonly SafeFileHandle _transaction;
@@ -26,8 +27,8 @@ internal sealed class ProxyFileReplacement : IDisposable
     private FileStream Pin(string path, bool source)
     {
         const uint read = 0x80000000, delete = 0x10000, existing = 3, openReparsePoint = 0x00200000;
-        // The rename needs delete sharing inside the transaction. The test also
-        // requires writes and deletes from outside the transaction to be denied.
+        // The rename needs delete sharing on the target. TxF prevents competing
+        // writes and deletes outside the transaction while allowing ordinary readers.
         var handle = CreateFileTransactedW(path, source ? read | delete : read,
             source ? FileShare.Read : FileShare.Read | FileShare.Delete,
             0, existing, openReparsePoint, 0, _transaction, 0, 0);
