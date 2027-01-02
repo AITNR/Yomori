@@ -292,8 +292,9 @@ jobs:
 
   backend:
     runs-on: windows-latest
-    # Real calendar boundaries, observations, host restart and two 60 s prompt expirations.
-    timeout-minutes: 19
+    # Setup and real-time checks (calendar, two 60 s prompts, repeated 15 s monitor
+    # windows) can take 19 min before agent loss, restart and artifact uploads.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

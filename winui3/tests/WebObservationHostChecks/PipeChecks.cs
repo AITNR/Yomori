@@ -69,8 +69,7 @@ internal static partial class Checks
                     await ChangeAsync("reset");
                     var first = Open();
                     for (int i = 0; i < 32; i++) Check(client.Inspect("a") == first, "unstable window");
-                    var checks = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => Task.Run(() => client.Inspect("a"), ct)));
-                    Check(checks.All(w => w == first), "overlapping requests changed identity");
+                    await CheckConcurrentInspectionsAsync(client, first, ct);
                     Check(client.Inspect("b") == null && !first.Invalidated.IsCancellationRequested, "changed channel");
                     client.Release(Guid.NewGuid());
                     Check(client.Inspect("a") == first, "wrong generation released");
@@ -106,6 +105,23 @@ internal static partial class Checks
             }
             finally { await StopAsync(process); }
         }
+    }
+
+    private static async Task CheckConcurrentInspectionsAsync(LocalObservationHost client, HostObservationWindow first,
+        CancellationToken ct)
+    {
+        // Inspect blocks on an async pipe reply while holding a lock. Keep all six
+        // callers off the pool that must dispatch that reply, even on small runners.
+        const int callers = 6;
+        using var start = new Barrier(callers);
+        var checks = await Task.WhenAll(Enumerable.Range(0, callers).Select(_ => Task.Factory.StartNew(() =>
+        {
+            if (!start.SignalAndWait(TimeSpan.FromSeconds(5), ct)) throw new TimeoutException();
+            return client.Inspect("a");
+        }, ct, TaskCreationOptions.LongRunning, TaskScheduler.Default)));
+        Check(checks.All(w => w != null), "overlapping requests lost the window");
+        Check(checks.All(w => w == first), "overlapping requests changed identity");
+        Check(!first.Invalidated.IsCancellationRequested, "window revoked during overlapping requests");
     }
 
     private static async Task InvalidatedAsync(HostObservationWindow window, CancellationToken ct)
