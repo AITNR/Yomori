@@ -158,7 +158,6 @@ public static class GuiRplNative {
     [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
-    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT point);
     public static bool CursorAt(int x, int y) {
         POINT point;
@@ -447,60 +446,43 @@ Assert-WorkspaceTarget
 if ($WorkspaceProcess -and [GuiRplNative]::PidOf($targetHwnd) -ne $WorkspaceProcess) { throw '回放窗口已改变。' }
 $focused = [GuiRplNative]::Focus($targetHwnd)
 if (-not $focused) {
-    # 图像模式在每步计算和输入前都会重新核对前台窗口。
+    # 不当场放弃：mouse_event 注入的点击落在**光标下面那个窗口**上，跟"谁是前台"无关。
+    # 真正要守的是「落点属于目标进程」，前台成功与否只影响首次点击会不会先被吃掉去激活窗口。
     Write-RplLog ('⚠ 没能把目标窗口顶到前台；当前前台是 ' + (Describe-Window ([GuiRplNative]::GetForegroundWindow())))
 }
 else { Write-RplLog '目标窗口已在前台。' }
 
-# 每步按计算落点时的坐标系复核。屏幕坐标可落在移动后的同一窗口内，单查 HWND 不够。
-function Get-ImageGeometry([bool]$useWindowRect) {
-    $current = Find-Window $title $proc
-    if ($null -eq $current -or [IntPtr]$current.Current.NativeWindowHandle -ne $targetHwnd -or
-        $current.Current.ProcessId -ne $imageOwnerPid -or
-        -not [System.Windows.Automation.Automation]::Compare($current, $window)) {
-        throw '图像回放目标窗口已改变。'
-    }
+function Assert-ClickPoint([IntPtr]$hwnd, [int]$x, [int]$y, [string]$stage) {
+    $targetPid = [GuiRplNative]::PidOf($hwnd)
     Assert-WorkspaceTarget
-    $dpi = [GuiRplNative]::GetDpiForWindow($targetHwnd)
-    $bounds = Get-AnnotatedBounds $current $targetHwnd $useWindowRect
-    $desktop = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    if ($dpi -eq 0 -or $bounds.IsEmpty -or $bounds.Width -le 0 -or $bounds.Height -le 0 -or
-        [double]::IsNaN($bounds.Left) -or [double]::IsInfinity($bounds.Left) -or
-        [double]::IsNaN($bounds.Top) -or [double]::IsInfinity($bounds.Top) -or
-        [double]::IsNaN($bounds.Right) -or [double]::IsInfinity($bounds.Right) -or
-        [double]::IsNaN($bounds.Bottom) -or [double]::IsInfinity($bounds.Bottom) -or
-        $desktop.Width -le 0 -or $desktop.Height -le 0 -or
-        [GuiRplNative]::PidOf($targetHwnd) -ne $imageOwnerPid -or
-        [GuiRplNative]::GetForegroundWindow() -ne $targetHwnd) {
-        throw '无法核实图像回放窗口、进程或前台。'
+    $root = [GuiRplNative]::RootAt($x, $y)
+    if ($WorkspaceProcess -and ($targetPid -ne $WorkspaceProcess -or $root -ne $hwnd -or
+        [GuiRplNative]::GetForegroundWindow() -ne $hwnd)) { throw '当前窗口或落点已改变，取消本次回放。' }
+    if ($root -eq $hwnd) { return $true }
+    $rootPid = if ($root -eq [IntPtr]::Zero) { 0 } else { [GuiRplNative]::PidOf($root) }
+    if ($rootPid -ne $targetPid) {
+        Write-RplLog ('✗ ' + $stage + '：落点 (' + $x + ',' + $y + ') 属于别的窗口 —— ' + (Describe-Window $root) +
+                      '；目标 —— ' + (Describe-Window $hwnd) + '。已停止回放，避免点到别处。')
+        exit 3
     }
-    return [pscustomobject]@{ Bounds = $bounds; Desktop = $desktop; Dpi = $dpi; UseWindowRect = $useWindowRect }
+    # 同一进程的另一个顶层窗口（壳 / 启动器 / 浮层）：点下去仍然是这个程序在处理，放行但记一笔。
+    Write-RplLog ('⚠ ' + $stage + '：落点在同进程的另一个窗口上 —— ' + (Describe-Window $root))
+    return $true
 }
 
-function Assert-ClickPoint($expected, [int]$x, [int]$y) {
-    $now = Get-ImageGeometry $expected.UseWindowRect
-    if (-not $now.Bounds.Equals($expected.Bounds) -or $now.Dpi -ne $expected.Dpi -or
-        -not $now.Desktop.Equals($expected.Desktop) -or -not $now.Desktop.Contains($x, $y) -or
-        $x -lt $now.Bounds.Left -or $x -ge $now.Bounds.Right -or
-        $y -lt $now.Bounds.Top -or $y -ge $now.Bounds.Bottom -or
-        [GuiRplNative]::RootAt($x, $y) -ne $targetHwnd) {
-        throw '窗口、缩放、桌面或落点已改变，取消本次回放。'
-    }
-}
-
-function Invoke-ImageClick($geometry, [int]$x, [int]$y) {
-    Assert-ClickPoint $geometry $x $y
+function Invoke-ImageClick([IntPtr]$hwnd, [int]$x, [int]$y) {
+    [void](Assert-ClickPoint $hwnd $x $y '点击前检查')
     try { [GuiRplNative]::MoveCursor($x, $y) }
     catch {
         Write-RplLog ('✗ 无法把光标移到 ({0},{1})，放弃点击。{2}' -f $x, $y, (Format-ReplayFailure $_))
         exit 3
     }
     Start-Sleep -Milliseconds 40
-    Assert-ClickPoint $geometry $x $y
-    if (-not [GuiRplNative]::CursorAt($x, $y)) { throw '实际光标已偏离目标。' }
-    # 按下后即使焦点改变，也必须配对释放。
-    try { [GuiRplNative]::mouse_event([GuiRplNative]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero) }
-    finally { [GuiRplNative]::mouse_event([GuiRplNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero) }
+    # 光标移过去之后再确认一次：中途被别的窗口盖住就不要点。
+    [void](Assert-ClickPoint $hwnd $x $y '移动光标后复查')
+    if ($WorkspaceProcess -and -not [GuiRplNative]::CursorAt($x, $y)) { throw '实际光标已偏离目标。' }
+    [GuiRplNative]::mouse_event([GuiRplNative]::LEFTDOWN, 0, 0, 0, [UIntPtr]::Zero)
+    [GuiRplNative]::mouse_event([GuiRplNative]::LEFTUP, 0, 0, 0, [UIntPtr]::Zero)
 }
 
 function Get-AnnotatedBounds($element, [IntPtr]$hwnd, [bool]$useWindowRect) {
@@ -509,34 +491,26 @@ function Get-AnnotatedBounds($element, [IntPtr]$hwnd, [bool]$useWindowRect) {
     return [System.Windows.Rect]::new($outer.Left, $outer.Top, ($outer.Right - $outer.Left), ($outer.Bottom - $outer.Top))
 }
 
-function Assert-AnnotatedAspect($rect, [double]$markedW, [double]$markedH) {
-    if ($markedW -le 0 -or $markedH -le 0) { return }
-    $markedAspect = $markedW / $markedH
-    $nowAspect = [double]$rect.Width / [double]$rect.Height
-    $drift = [Math]::Abs($nowAspect - $markedAspect) / $markedAspect
-    if ($drift -gt 0.02) {
-        if ($WorkspaceProcess) { throw '回放窗口宽高比与标注不符。' }
-        Write-RplLog ('⚠ 宽高比不一致（差 {0:P1}）：截图 {1:F3} / 当前窗口 {2:F3}。界面很可能已重排，比例坐标不一定落在原控件上。' -f $drift, $markedAspect, $nowAspect)
-    }
-}
-
-if ($Mode -ne 'uia') {
-    Add-Type -AssemblyName System.Windows.Forms
-    $imageOwnerPid = $window.Current.ProcessId
-    if ($imageOwnerPid -le 0 -or ($WorkspaceProcess -and $imageOwnerPid -ne $WorkspaceProcess)) {
-        throw '图像回放进程已改变。'
-    }
-}
-
 if ($Mode -eq 'annotated') {
-    # 每步等待结束后重新投影，移光标和按下前须与投影时几何一致。
+    # 阶段 1：使用按截图标注的窗口内比例坐标。
+    $hwnd = [IntPtr]$window.Current.NativeWindowHandle
     $useWindowRect = $doc.PSObject.Properties['coordinateSpace'] -and $doc.coordinateSpace -eq 'windowRect'
-    $probe = (Get-ImageGeometry $useWindowRect).Bounds
+    $probe = Get-AnnotatedBounds $window $hwnd $useWindowRect
     $markedW = 0.0; $markedH = 0.0
     if ($doc.imageSize) { $markedW = [double]$doc.imageSize.w; $markedH = [double]$doc.imageSize.h }
     Write-RplLog ('[annotated] 当前窗口 (' + [int]$probe.X + ',' + [int]$probe.Y + ') ' + [int]$probe.Width + '×' + [int]$probe.Height +
                   '；标注图 ' + [int]$markedW + '×' + [int]$markedH)
-    Assert-AnnotatedAspect $probe $markedW $markedH
+    # 比例坐标只能扛「等比缩放」。宽高比一变就说明界面重排过，标注点必然不再落在同一个控件上 ——
+    # 把这件事写进日志，省得回头把「点歪了」误判成「脚本坏了」。
+    if ($markedW -gt 0 -and $markedH -gt 0 -and $probe.Height -gt 0) {
+        $markedAspect = $markedW / $markedH
+        $nowAspect = [double]$probe.Width / [double]$probe.Height
+        $drift = [Math]::Abs($nowAspect - $markedAspect) / $markedAspect
+        if ($drift -gt 0.02) {
+            if ($WorkspaceProcess) { throw '回放窗口宽高比与标注不符。' }
+            Write-RplLog ('⚠ 宽高比不一致（差 {0:P1}）：截图 {1:F3} / 当前窗口 {2:F3}。界面很可能已重排，比例坐标不一定落在原控件上。' -f $drift, $markedAspect, $nowAspect)
+        }
+    }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $lastMs = 0
     foreach ($step in @($doc.steps)) {
@@ -548,9 +522,7 @@ if ($Mode -eq 'annotated') {
         $lastMs = [int]$step.ms
         if ($waitMs -gt 0) { Start-Sleep -Milliseconds $waitMs }
 
-        $geometry = Get-ImageGeometry $useWindowRect
-        $rect = $geometry.Bounds
-        Assert-AnnotatedAspect $rect $markedW $markedH
+        $rect = Get-AnnotatedBounds $window $hwnd $useWindowRect
         $x = 0.0
         $y = 0.0
         $ok = [Yomori.Tools.GuiLocatorMath]::TryResolveAnnotated(
@@ -560,7 +532,7 @@ if ($Mode -eq 'annotated') {
             Write-RplLog ('✗ 坐标非法，放弃点击：' + [string]$step.label)
             exit 3
         }
-        Invoke-ImageClick $geometry ([int][Math]::Floor($x)) ([int][Math]::Floor($y))
+        Invoke-ImageClick $hwnd ([int][Math]::Floor($x)) ([int][Math]::Floor($y))
         Write-RplLog ('[annotated] ' + [string]$step.label + ' → (' + [int]$x + ',' + [int]$y + ')（+' + $sw.ElapsedMilliseconds + 'ms）')
     }
     Write-RplLog ('annotated 回放完成：' + @($doc.steps).Count + ' 步。')
@@ -570,6 +542,9 @@ if ($Mode -eq 'annotated') {
 if ($Mode -eq 'template') {
     # 阶段 2：每一步截取目标窗口的可见范围，多尺度找模板，命中才点中心。
     Add-Type -AssemblyName System.Drawing
+    Add-Type -AssemblyName System.Windows.Forms
+
+    $hwnd = [IntPtr]$window.Current.NativeWindowHandle
     $profilePath = (Resolve-Path -LiteralPath $InputFile).ProviderPath
 
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -602,9 +577,11 @@ if ($Mode -eq 'template') {
         finally { $templateBmp.Dispose() }
 
         # 每一步重新抓取目标窗口与虚拟桌面的交集（含负坐标副屏）。
-        $geometry = Get-ImageGeometry $false
-        $rect = $geometry.Bounds
-        $desktop = $geometry.Desktop
+        if ($hwnd -eq [IntPtr]::Zero -or [GuiRplNative]::GetForegroundWindow() -ne $hwnd) {
+            throw '目标窗口未处于前台，已停止回放。'
+        }
+        $rect = $window.Current.BoundingRectangle
+        $desktop = [System.Windows.Forms.SystemInformation]::VirtualScreen
         $sx = [int][Math]::Ceiling([Math]::Max($rect.Left, $desktop.Left))
         $sy = [int][Math]::Ceiling([Math]::Max($rect.Top, $desktop.Top))
         $swid = [int][Math]::Floor([Math]::Min($rect.Right, $desktop.Right)) - $sx
@@ -636,7 +613,7 @@ if ($Mode -eq 'template') {
 
         $clickX = $sx + $mx + [int][Math]::Floor($mw / 2)
         $clickY = $sy + $my + [int][Math]::Floor($mh / 2)
-        Invoke-ImageClick $geometry $clickX $clickY
+        Invoke-ImageClick $hwnd $clickX $clickY
         Write-RplLog ('[template] {0} score={1:F3} → ({2},{3})（+{4}ms）' -f $step.label, $mscore, $clickX, $clickY, $sw.ElapsedMilliseconds)
     }
     Write-RplLog ('template 回放完成：' + @($doc.steps).Count + ' 步。')

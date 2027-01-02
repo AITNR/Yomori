@@ -14,7 +14,7 @@
 ;
 ; 安装向导结束前调用 `Yomori.exe --deploy-agent` 准备被控端代理副本，
 ; 并为已配置的本机通道登记登录自启。没有目标账户时只准备副本，不猜账户。
-; 升级在写入之前检查主界面与后台已退出，并停止、核验旧代理。未停妥则中止。
+; 完成页显示结果，失败不阻断主程序安装。
 ;
 ; ── 为什么还要「改编译器模板」这一步（见 build.yml 的「让安装包强制要求管理员」）──
 ;   Inno 的引导器（SetupLdr.e32/e64）清单里写死 asInvoker，PrivilegesRequired=admin
@@ -71,7 +71,6 @@
 AppId={{D7A2C45E-9F3B-4A61-8C2D-1E5B7F0A93C6}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-VersionInfoProductTextVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
@@ -119,8 +118,6 @@ SetupLogging=yes
 UninstallLogging=yes
 ; Restart Manager 根据安装文件路径检查占用，包含主控目录里的 Vulkan 运行时。
 CloseApplications=yes
-; 禁止重启管理器自动重放旧命令行。完成页只启动无参主程序。
-RestartApplications=no
 
 ; ⚠️ 别写 VersionInfoVersion：CI 传的版本可能是 2.0.0-dev.42 这种带后缀的，
 ;    Inno 只接受纯点分数字，写了会编译失败。
@@ -232,13 +229,6 @@ function OpenHostFile(Name: String; Access, Share, Security, Creation, Flags, Te
   external 'CreateFileW@kernel32.dll stdcall';
 function CloseHostFile(Handle: Integer): LongBool;
   external 'CloseHandle@kernel32.dll stdcall';
-type
-  TWorkspaceFileInfo = record
-    Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh,
-      Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow: DWORD;
-  end;
-function WorkspaceFileInfo(Handle: Integer; var Info: TWorkspaceFileInfo): LongBool;
-  external 'GetFileInformationByHandle@kernel32.dll stdcall';
 procedure OutputMaintenanceDebugString(Text: String);
   external 'OutputDebugStringW@kernel32.dll stdcall';
 
@@ -248,7 +238,6 @@ var
   MaintenanceFilename, MaintenanceLogPath: String;
   MaintenanceErrors: Integer;
   SuggestedInstallDir, RegisteredInstallDir, InstallDirProblem: String;
-  WorkspaceProblem: String;
   HasExplicitInstallDir: Boolean;
 
 function AppendMaintenanceLine(const Path, Line: String): Boolean;
@@ -473,55 +462,20 @@ begin
   if PageID = AiPage.ID then Result := not FreshInstall;
 end;
 
-{ Check every existing parent, including the install directory itself. A missing
-  subtree is normal on first install. Never treat an access failure as absence. }
-function WorkspaceDirectorySafe(Directory: String): Boolean;
-var
-  Parent: String;
-  Attributes: DWORD;
-  ErrorCode: Integer;
-begin
-  Result := False;
-  Parent := ExtractFileDir(Directory);
-  if (Parent <> '') and (Parent <> Directory) then
-    if not WorkspaceDirectorySafe(Parent) then Exit;
-  Attributes := GetMaintenanceFileAttributes(Directory);
-  if Attributes = $FFFFFFFF then
-  begin
-    ErrorCode := DLLGetLastError;
-    Result := (ErrorCode = 2) or (ErrorCode = 3);
-  end
-  else
-    Result := ((Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
-              ((Attributes and FILE_ATTRIBUTE_REPARSE_POINT) = 0);
-  if not Result then
-    WorkspaceProblem := '无法安全访问目录，请检查权限和目录联接，或改用空目录。' + #13#10 + Directory;
-end;
-
 function WorkspaceFileAvailable(Directory, RelativeName: String): Boolean;
 var
   Filename: String;
   Handle, Attempt, ErrorCode: Integer;
-  Info: TWorkspaceFileInfo;
 begin
   Filename := AddBackslash(Directory) + RelativeName;
   Result := False;
-  if not WorkspaceDirectorySafe(ExtractFileDir(Filename)) then Exit;
-  WorkspaceProblem := '工作区文件被占用或不可访问。请停止远程 Web 及画面共享，选择「退出全部」，关闭独立控制客户端后重试。' + #13#10 + Filename;
   { A process exit can precede the last file handle release. Never proceed on a timeout. }
   for Attempt := 1 to 21 do
   begin
-    { Request write access to detect mapped images too. OPEN_EXISTING and
-      FILE_FLAG_OPEN_REPARSE_POINT never create a file or follow a leaf link. }
-    Handle := OpenHostFile(Filename, $C0000000, 0, 0, 3, $00200000, 0);
+    Handle := OpenHostFile(Filename, $80000000, 0, 0, 3, 0, 0);
     if Handle <> -1 then
     begin
-      if WorkspaceFileInfo(Handle, Info) then
-        Result := (Info.Links = 1) and
-                  ((Info.Attributes and (FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_REPARSE_POINT)) = 0);
-      if not CloseHostFile(Handle) then Result := False;
-      if not Result then
-        WorkspaceProblem := '无法确认文件身份，请检查链接或改用空目录。' + #13#10 + Filename;
+      Result := CloseHostFile(Handle);
       if Attempt > 1 then MaintenanceLog('install.host-lock', 'retry=' + IntToStr(Attempt - 1) + ' exclusive-open');
       Exit;
     end;
@@ -538,237 +492,18 @@ begin
   end;
 end;
 
-{ Empty pin means that this installer does not ship the file. Never replace
-  or uninstall an unidentified payload, even when no process is holding it. }
-function WorkspacePayloadMatches(Directory, RelativeName, Pin: String; RequirePresent: Boolean): Boolean;
-var
-  Filename: String;
-  ErrorCode: Integer;
-begin
-  Result := False;
-  if not WorkspaceFileAvailable(Directory, RelativeName) then Exit;
-  Filename := AddBackslash(Directory) + RelativeName;
-  if GetMaintenanceFileAttributes(Filename) = $FFFFFFFF then
-  begin
-    ErrorCode := DLLGetLastError;
-    Result := ((ErrorCode = 2) or (ErrorCode = 3)) and ((Pin = '') or not RequirePresent);
-  end
-  else if Pin <> '' then
-  begin
-    try
-      Result := CompareText(GetSHA256OfFile(Filename), Pin) = 0;
-    except
-      MaintenanceLog('install.workspace-payload', 'read_failed ' + GetExceptionMessage);
-    end;
-  end;
-  if not Result then
-  begin
-    WorkspaceProblem := '工作区组件与安装包不匹配，已阻止混装。' + #13#10 + Filename + #13#10 +
-      '请保留原目录并备份工作区。若更新中断，请用同一完整安装包修复。' +
-      '没有可信原包或文件已被改动时，请保留原文件，在新的空目录安装。';
-    if not RequirePresent and not IsUninstaller then
-      WorkspaceProblem := WorkspaceProblem + #13#10 +
-        '从专项版换包时，可用两版绿色 ZIP 和可信 SHA256 运行 workspace_rollback.py diff，再按清单执行 quarantine。' +
-        '用 --candidate 指定已装版，--previous 指定目标版。隔离完成后保留备份，再运行目标安装器。';
-    MaintenanceLog('install.workspace-payload', 'mismatch ' + RelativeName);
-  end;
-end;
-
-function WorkspaceWebFile(Directory, RelativeName, Pin: String; RequirePresent: Boolean): Boolean;
-begin
-  { A regular Web upgrade may change bytes in place, including index.html. }
-  if RequirePresent or IsUninstaller then
-    Result := WorkspacePayloadMatches(Directory, RelativeName, Pin, RequirePresent)
-  else
-    Result := WorkspaceFileAvailable(Directory, RelativeName);
-end;
-
-function WorkspacePayloadsMatch(Directory: String; RequirePresent: Boolean): Boolean;
-begin
-  Result := WorkspaceDirectorySafe(AddBackslash(Directory) + 'web\wwwroot\assets');
-  { Enumerate the staged site at compile time only. The installed directory
-    can contain unrelated files and assets from another release. }
-#define WebIndex "web\wwwroot\index.html"
-#define WebExe "web\Yomori.Web.exe"
-#define WebBridgeExe "webbridge\Yomori.WebBridge.exe"
-#define Staged(str RelativeName) FileExists(AddBackslash(SrcDir) + RelativeName)
-#define NonEmptyWebFile(str RelativeName) (Staged(RelativeName) && (FileSize(AddBackslash(SrcDir) + RelativeName) > 0))
-  { Framework-dependent workspaces also require the complete Web site. }
-#define RequiresWeb Staged("server\Yomori.Host.exe") || Staged("client\Yomori.Control.exe") || Staged(WebExe) || Staged(WebBridgeExe)
-#if RequiresWeb
-  #if !NonEmptyWebFile(WebExe) || !NonEmptyWebFile(WebBridgeExe) || !NonEmptyWebFile(WebIndex)
-    #error Incomplete workspace Web payload. Restage the entire package.
-  #endif
-#endif
-#define AssetRoot "web\wwwroot\assets\"
-#define AssetHandle
-#define AssetFound
-#sub EmitAssetCheck
-  #define AssetName FindGetFileName(AssetHandle)
-  #if Pos("'", AssetName)
-    #error Invalid staged Web asset name.
-  #endif
-  #define AssetPath AssetRoot + AssetName
-  #if RequiresWeb && !NonEmptyWebFile(AssetPath)
-    #if LowerCase(ExtractFileExt(AssetName)) == "js"
-      #error Empty staged Web script.
-    #else
-      #error Empty staged Web style sheet.
-    #endif
-  #endif
-  if Result then Result := WorkspaceWebFile(Directory, '{#AssetPath}', '{#GetSHA256OfFile(AddBackslash(SrcDir) + AssetPath)}', RequirePresent);
-#endsub
-#if FileExists(AddBackslash(SrcDir) + WebIndex)
-  if Result then Result := WorkspaceWebFile(Directory, '{#WebIndex}', '{#GetSHA256OfFile(AddBackslash(SrcDir) + WebIndex)}', RequirePresent);
-#define AssetSource AddBackslash(SrcDir) + AssetRoot
-#for {AssetHandle = AssetFound = FindFirst(AssetSource + "*.js", 0); AssetFound; AssetFound = FindNext(AssetHandle)} EmitAssetCheck
-  #if !AssetHandle
-    #error Missing staged Web script.
-  #endif
-  #expr FindClose(AssetHandle)
-#for {AssetHandle = AssetFound = FindFirst(AssetSource + "*.css", 0); AssetFound; AssetFound = FindNext(AssetHandle)} EmitAssetCheck
-  #if !AssetHandle
-    #error Missing staged Web style sheet.
-  #endif
-  #expr FindClose(AssetHandle)
-#endif
-  { package_release.py stages either the complete 1+8+2 set or none. Pin the
-    actual source bytes at compile time. No directory scan of the user's files. }
-#dim public Media[11]
-#expr Media[0] = "server\Yomori.WebCapture.Windows.dll"
-#expr Media[1] = "server\webcapture\WinRT.Runtime.dll"
-#expr Media[2] = "server\webcapture\Microsoft.Windows.SDK.NET.dll"
-#expr Media[3] = "server\webcapture\SharpGen.Runtime.dll"
-#expr Media[4] = "server\webcapture\SharpGen.Runtime.COM.dll"
-#expr Media[5] = "server\webcapture\Vortice.Mathematics.dll"
-#expr Media[6] = "server\webcapture\Vortice.DirectX.dll"
-#expr Media[7] = "server\webcapture\Vortice.DXGI.dll"
-#expr Media[8] = "server\webcapture\Vortice.Direct3D11.dll"
-#expr Media[9] = "webbridge\Yomori.WebMedia.Pion.exe"
-#expr Media[10] = "webbridge\Yomori.WebMedia.NOTICES.txt"
-#define public HasMedia FileExists(AddBackslash(SrcDir) + Media[0])
-#define public MediaIndex
-#sub EmitMediaCheck
-  #define Relative Media[MediaIndex]
-  #define SourceFile AddBackslash(SrcDir) + Relative
-  #if (FileExists(SourceFile) != HasMedia) || (HasMedia && (FileSize(SourceFile) <= 0))
-    #error Incomplete workspace media payload. Restage the entire package.
-  #endif
-  #define Pin HasMedia ? GetSHA256OfFile(SourceFile) : ""
-  if Result then Result := WorkspacePayloadMatches(Directory, '{#Relative}', '{#Pin}', RequirePresent);
-#endsub
-#for {MediaIndex = 0; MediaIndex < 11; MediaIndex++} EmitMediaCheck
-end;
-
-{ Verify the actual files before executing even a maintenance switch. The
-  inert Web-only compiler fixtures do not contain a desktop assembly. }
-function DesktopPayloadsMatch(Directory: String): Boolean;
-begin
-  Result := True;
-#if defined(VerifyOriginalDesktop) || Staged("Yomori.dll") || Staged("Yomori.pri")
-#dim public DesktopFiles[8]
-#expr DesktopFiles[0] = "Yomori.exe"
-#expr DesktopFiles[1] = "Yomori.dll"
-#expr DesktopFiles[2] = "Yomori.runtimeconfig.json"
-#expr DesktopFiles[3] = "Yomori.pri"
-#expr DesktopFiles[4] = "Views\MainWindow.xbf"
-#expr DesktopFiles[5] = "server\Yomori.Host.exe"
-#expr DesktopFiles[6] = "client\Yomori.Control.exe"
-#expr DesktopFiles[7] = "agent-rust\Yomori.Agent.exe"
-#define public DesktopIndex
-#sub EmitDesktopCheck
-  #define DesktopName DesktopFiles[DesktopIndex]
-  #if !Staged(DesktopName)
-    #error Incomplete Yomori desktop payload. Restage the entire package.
-  #endif
-  if Result then Result := WorkspacePayloadMatches(Directory, '{#DesktopName}', '{#GetSHA256OfFile(AddBackslash(SrcDir) + DesktopName)}', True);
-#endsub
-#for {DesktopIndex = 0; DesktopIndex < 8; DesktopIndex++} EmitDesktopCheck
-#endif
-end;
-
-function DesktopStopped(Directory: String): Boolean;
-begin
-  Result := WorkspaceFileAvailable(Directory, '{#MyAppExe}');
-  if Result then Result := WorkspaceFileAvailable(Directory, '{#LegacyAppExe}');
-  if Result then Result := WorkspaceFileAvailable(Directory, 'Yomori.dll');
-  if Result then Result := WorkspaceFileAvailable(Directory, 'Yomori.Watchdog.exe');
-  if Result then Result := WorkspaceFileAvailable(Directory, 'agent-rust\Yomori.Agent.exe');
-end;
-
 function HostCanBeReplaced(Directory: String): Boolean;
 begin
-  { Each workspace process can outlive the Host. Missing files are valid on an older install. }
+  { A stopped Host does not imply that the standalone control client has exited. }
   Result := WorkspaceFileAvailable(Directory, 'server\Yomori.Host.exe');
   if Result then Result := WorkspaceFileAvailable(Directory, 'client\Yomori.Control.exe');
-  if Result then Result := WorkspaceFileAvailable(Directory, 'webbridge\Yomori.WebBridge.exe');
-  if Result then Result := WorkspaceFileAvailable(Directory, 'web\Yomori.Web.exe');
-  if Result then Result := DesktopStopped(Directory);
-  if Result then Result := WorkspacePayloadsMatch(Directory, False);
 end;
 
 function InitializeUninstall(): Boolean;
 begin
   Result := HostCanBeReplaced(ExpandConstant('{app}'));
   if not Result then
-    SuppressibleMsgBox(WorkspaceProblem, mbError, MB_OK, IDOK);
-end;
-
-{ A change of installation directory does not retire an already running
-  scheduler. Check the registered installation, without comparing versions. }
-function PreviousInstallStopped(Target: String): Boolean;
-begin
-  Result := True;
-  if (RegisteredInstallDir = '') or (CompareText(Target, RegisteredInstallDir) = 0) or
-     not DirExists(RegisteredInstallDir) then Exit;
-  Result := DesktopStopped(RegisteredInstallDir);
-  if Result then Result := WorkspaceFileAvailable(RegisteredInstallDir, 'server\Yomori.Host.exe');
-  if Result then Result := WorkspaceFileAvailable(RegisteredInstallDir, 'client\Yomori.Control.exe');
-end;
-
-function AgentCopiesAvailable(): Boolean;
-var
-  Root: String;
-begin
-  Root := ExpandConstant('{commonappdata}\Yomori');
-  Result := WorkspaceFileAvailable(Root, 'agent\Yomori.Agent.exe');
-  if Result then Result := WorkspaceFileAvailable(Root, 'agent\Yomori.exe');
-  if Result then Result := WorkspaceFileAvailable(Root, 'agent_b\Yomori.Agent.exe');
-  if Result then Result := WorkspaceFileAvailable(Root, 'agent_b\Yomori.exe');
-  if not Result then
-    WorkspaceProblem := '旧代理副本仍被占用或无法安全访问，已中止覆盖。' + #13#10 + WorkspaceProblem;
-end;
-
-{ Mirror RdpSessionService.TryStopAgentForInstall before [InstallDelete].
-  Never run an old program from the destination with the installer token. }
-function StopDeployedAgents(): Boolean;
-var
-  Root, Command: String;
-  Code: Integer;
-begin
-  Result := False;
-  Root := ExpandConstant('{commonappdata}\Yomori');
-  if not WorkspaceDirectorySafe(Root + '\agent') or
-     not WorkspaceDirectorySafe(Root + '\agent_b') then Exit;
-  if DirExists(Root + '\agent') or DirExists(Root + '\agent_b') then
-  begin
-    WorkspaceProblem := '无法确认旧会话代理已经退出，已中止覆盖。请检查代理状态后重试。';
-    Command := '$ErrorActionPreference = ''Stop''; try { '
-      + '$root = [IO.Path]::Combine([Environment]::GetFolderPath(''CommonApplicationData''), ''Yomori''); '
-      + 'foreach ($name in ''Yomori.Agent'', ''Yomori'') { '
-      + '$images = foreach ($slot in ''agent'', ''agent_b'') { [IO.Path]::Combine($root, $slot, $name + ''.exe'') }; '
-      + 'foreach ($p in [Diagnostics.Process]::GetProcessesByName($name)) { try { '
-      + 'try { $null = $p.Handle; $image = $p.MainModule.FileName } catch { continue }; '
-      + 'if ($images -inotcontains $image -or $p.HasExited) { continue }; '
-      + 'try { $p.Kill() } catch { if (-not $p.HasExited) { throw } }; '
-      + 'if (-not $p.WaitForExit(5000)) { exit 2 } '
-      + '} finally { $p.Dispose() } } }; exit 0 } catch { exit 2 }';
-    if not RunMaintenanceCommand('install.stop-agent', ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-       '-NoProfile -NonInteractive -OutputFormat Text -Command "' + Command + '"', Code) then Exit;
-    if Code <> 0 then Exit;
-  end;
-  { Also covers uninspectable images and handles still open after process exit. }
-  Result := AgentCopiesAvailable();
+    SuppressibleMsgBox('工作区后台或控制客户端仍在运行，或文件不可访问。请选择「退出全部」，关闭独立控制客户端后重试。', mbError, MB_OK, IDOK);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -778,16 +513,12 @@ begin
   Result := '';
   Target := WizardDirValue;
   if not HostCanBeReplaced(Target) then
-    Result := WorkspaceProblem
+    Result := '工作区后台或控制客户端仍在运行，或文件不可访问。请选择「退出全部」，关闭独立控制客户端后重试。'
   else if WizardSilent and (InstallDirProblem <> '') and not HasExplicitInstallDir then
     Result := InstallDirProblem + ' 请在安装向导中确认目录，或使用 /DIR 明确指定目标目录。'
   else if (RegisteredInstallDir <> '') and (CompareText(Target, RegisteredInstallDir) = 0) and
           not DirExists(Target) then
-    Result := '原安装目录无法访问。请接回原磁盘后重试，或明确选择其他安装目录。'
-  else if not PreviousInstallStopped(Target) then
-    Result := WorkspaceProblem
-  else if not StopDeployedAgents() then
-    Result := WorkspaceProblem;
+    Result := '原安装目录无法访问。请接回原磁盘后重试，或明确选择其他安装目录。';
 
   if Result <> '' then
     MaintenanceLog('install.directory', 'blocked target="' + Target + '" ' + Result)
@@ -945,7 +676,6 @@ begin
     AgentDeploySummary := '被控端代理未部署成功。可在「通道管理」重试。';
   end;
   MaintenanceLog('install.deploy-agent', AgentDeploySummary + ' 详情：' + ExpandConstant('{app}\logs\agent_deploy.log'));
-  if ResultCode = 2 then RaiseException(AgentDeploySummary);
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -975,9 +705,6 @@ begin
   // 在落盘前识别升级；文件落盘后卸载键和主程序都会存在。
   if CurStep = ssInstall then
   begin
-    if not HostCanBeReplaced(WizardDirValue) then RaiseException(WorkspaceProblem);
-    if not PreviousInstallStopped(WizardDirValue) then RaiseException(WorkspaceProblem);
-    if not AgentCopiesAvailable() then RaiseException(WorkspaceProblem);
     if WizardSilent then
       InstallMcp := ExpandConstant('{param:ALLOWAIMCP|0}') = '1'
     else
@@ -987,8 +714,6 @@ begin
   end;
   if CurStep = ssPostInstall then
   begin
-    if not DesktopPayloadsMatch(ExpandConstant('{app}')) then RaiseException(WorkspaceProblem);
-    if not WorkspacePayloadsMatch(ExpandConstant('{app}'), True) then RaiseException(WorkspaceProblem);
     // 只收掉改名前默认目录的空壳。
     RemoveEmptyMaintenanceDirectory('install.legacy-directory', ExpandConstant('{pf}\{#LegacyDirName}'));
 

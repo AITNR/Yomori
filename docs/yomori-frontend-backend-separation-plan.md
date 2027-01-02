@@ -1,10 +1,8 @@
 # Yomori 前后端分离重构计划书
 
-**当前候选入口 · 实施中，尚未放行。** 按[原版 WinUI 前端计划](yomori-original-winui-host-frontend-plan.md#实施记录)，双击 `Yomori.exe`、快捷方式和安装后启动都只打开或唤醒原版 `MainWindow`。确认数据绑定后先接入已有 Host，确认未运行才启动配套后台。`--legacy-ui` 只提示入口已合并，不能打开旧主控。旧托盘和通知参数仅供核对已有绑定和定位批次。操作见[候选版指南](yomori-host-workspace-guide.md)。第 15 节 S9 六项仍待验。
+**实施中 · 2027-01-02**　S0 至 S4 已有源码基线、隔离工程、独立控制端和真实后端进程验证。S5 至 S8 分项推进。工作区已支持任务和日历、配置副本、代理、托盘、图形进程、日志模型、脚本目录、首页、统计、分类设置和首次引导。S7 已接入窗口或桌面观察、单独授权的键鼠控制和未决输入核实。程序 `847240140` 已修复窗口租约和外部委派剩余时限，桌面工程路径修复后两轮模块回归均为 539/539。本机 `2.0.0-dev.local` 的安装器、ZIP 和 7z 已核对大小及 SHA-256。新 ZIP 通过未决输入恢复检查，单文件后端通过 S9 交付前检查。测试提交 `01112a053` 补齐双工作区凭据隔离及未决输入恢复用例。固定快照的 44 个 Python 模块首轮超时，复查 539 项全部通过。通用八工程经 NTFS 复测通过，另有两项实机检查未运行。未安装，真机和长测待验。第 15 节六项仍待验，保留旧入口。阶段证据见第 11.172 节，分项进度见第 12.2 节。
 
-**历史验证 · 2027-01-02，独立工作区试用版。**　S0 至 S4 已有源码基线、隔离工程、独立控制端和真实后端进程验证。S5 至 S8 分项推进。工作区已支持任务和日历、配置副本、代理、托盘、图形进程、日志模型、脚本目录、首页、统计、分类设置和首次引导。S7 已接入窗口或桌面观察、单独授权的键鼠控制和未决输入核实。程序 `847240140` 已修复窗口租约和外部委派剩余时限，桌面工程路径修复后两轮模块回归均为 539/539。本机 `2.0.0-dev.local` 的安装器、ZIP 和 7z 已核对大小及 SHA-256。新 ZIP 通过未决输入恢复检查，单文件后端通过 S9 交付前检查。测试提交 `01112a053` 补齐双工作区凭据隔离及未决输入恢复用例。固定快照的 44 个 Python 模块首轮超时，复查 539 项全部通过。通用八工程经 NTFS 复测通过，另有两项实机检查未运行。未安装，真机和长测待验。当时第 15 节六项仍待验，保留了旧入口。这些记录不证明原版 WinUI 候选包已通过验收。阶段证据见第 11.172 节，分项进度见第 12.2 节。
-
-**历史入口 · 已由原版 WinUI 方案取代。** [默认启动计划](yomori-default-workspace-launch-plan.md)及第 11.173 节记录当时的独立窗口、默认编号和旧主控入口。第 11.174 节及第 12.3 节单列原版候选的改造与待验证据。此前各节的启动脚本和入口说明只适用于相应构建。
+**入口变更 · 用户已确认，实施中。** 按[默认启动计划](yomori-default-workspace-launch-plan.md)，双击 `Yomori.exe` 直接打开独立工作区。同一用户在同一程序目录重开或覆盖升级沿用默认编号。旧主控改由 `--legacy-ui` 经确认后打开。第 11.173 节说明新入口与 S9 清理的边界。此前各节中的默认入口和启动脚本记录仅对应当时的构建。
 
 设计基线为 2026-12-31 核对的 [GitHub main · dce2829c5](https://github.com/AITNR/Yomori/tree/dce2829c577d3ffe6eb510dd2dd9135296c67619)，完整提交为 `dce2829c577d3ffe6eb510dd2dd9135296c67619`。文中“现有”均指这份源码。后续开工要复核当时的远端版本与差异。
 
@@ -1422,15 +1420,9 @@ D:/Yomori-LocalChecks/live-tests-230713919 包含真实 LocalFramePipe 与模拟
 - **接入和授权。** 窗口尝试接入同一后台，离线时须手动启动，打开窗口不新增授权或触发任务。托盘和通知保留 `--host-workspace <GUID>` 及可选的 `--show-run <32位运行编号>`，不改变默认编号。失败不自动回退。使用 `--legacy-ui` 需确认原计划可能运行。
 - **S9 仍受阻。** 默认打开新界面不转交原数据的执行权。第 11.172 节的检查只覆盖当时的包。新入口的安装版、绿色版、同目录升级与故障恢复须另验。真机和长测未验收，第 15 节六项仍待验。保留旧主控和兼容路径，验收清单全部通过后仍需人工复核 A01–A18 的实际证据。
 
-### 11.174 原版 WinUI 主窗口接回配套后台（候选源码）
-
-第 11.173 节描述上一阶段独立窗口，仅作升级来源对照。本轮从 `71c13dd4496fdf55abe6c57006b74721edaeffd3` 开始，变更尚未提交。无参启动通过原主窗口识别数据和接入后台，旧快捷方式归入同一路由。首次切换需复核原数据、计划和权限，接回旧数据后保持暂停。设置页管理本次后台授权。仅退出界面和退出全部分别处理。原窗口的源文件接线、旧界面彻底移除、安装程序实际激活和用户数据安全是四项独立检查。
-
-详见[实施记录与候选包验收矩阵](yomori-original-winui-host-frontend-plan.md#实施记录)。第 12.2 节及此前的模拟、Actions 和隔离包记录只适用于各自受测版本。当前候选版按第 12.3 节重新取证，不继承旧窗口测试结论。
-
 ## 12. 验收矩阵
 
-下表列出完整验收要求。第 12.2 节记录历史实测范围，第 12.3 节记录原版前端候选版的缺口。分为离线检查、Actions 构建与自动化、授权真机、整包升级四类。使用隔离的主控数据副本、测试账户和可记录启动次数的无害测试脚本。至少覆盖两个目标通道和一个本机执行环境，禁止用真实用户的任务来制造故障。
+下表列出完整验收要求，当前实测范围见第 12.2 节。分为离线检查、Actions 构建与自动化、授权真机、整包升级四类。使用隔离的主控数据副本、测试账户和可记录启动次数的无害测试脚本。至少覆盖两个目标通道和一个本机执行环境，禁止用真实用户的任务来制造故障。
 
 | 编号 | 操作或故障注入 | 通过标准与证据 |
 | --- | --- | --- |
@@ -1484,62 +1476,6 @@ D:/Yomori-LocalChecks/live-tests-230713919 包含真实 LocalFramePipe 与模拟
 | A17 | 两种分发形式全新启动、覆盖升级、冷回退、混装拒绝与后台中断恢复 | 52992376693 已验证占用阻止卸载、解锁后卸载及恢复旧版。53090222968 覆盖安装器清理中断与祖先恢复。53102148050 覆盖安装器实际替换中断后的恢复。11.136 覆盖绿色版目录切换四处中断。11.161 本机自包含包重复验证四处回退。11.172 新包三件散列、双绿色包各 468 文件、包内运行库及绿色版四处中断恢复已核对。未安装，实际覆盖升级及发行环境兼容性待验 |
 | A18 | 独立 MCP 本机令牌、只读与授权操作、任务预览、去重和指定批次停止。52985345394 在请求传输中撤权，确认拒绝写入、只读仍可用，关闭监听后原后台存活 | 52996180485 已通过预览双版本核对，52996978651 已通过并发停止。53010613257 MCP 限时关闭及预检通过。53090886399 验证目标核对码隔离及无前台拒绝。11.131 限时前台核对已覆盖暂停到期、交还和结果隔离。11.137–139 已覆盖单图与方向键独立申请、无窗口拒绝、模拟代理回执和输入释放。11.160–161 覆盖六种工具列表、在线撤权、连接申请过期与旧取消隔离。11.167 覆盖连续共享的本机审批隔离与模拟管道。11.168 增加工作区设置及在线撤销回归。11.169 已接入独立登录与实时连接检查，模拟账号及信令检查通过。11.170 已接入工作区实时观察与语音及限时外部文字委派。11.171 委派 423 项断言、权限 8 种组合及实际 Host 拒绝路径已检查。11.172 普通选窗引用有效期为 30 秒，开流后使用独立租约。本机实时最多 300 秒、外部委派自开始起最多 120 秒。目录检查 12 条通过。默认观察、键鼠另批、外部禁麦、撤销与未决不重发仍须在新包验证完整跨端流程 |
 
-### 12.3 原版 WinUI 候选证据
-
-下表逐项列出源码核对位置与尚需提供的证据。**18 项均待候选包复验**。没有当前工作树对应的已核实 Actions 运行、实包或真机结果。记录时分开填写产品提交、测试提交、运行 ID 与作业结论、包版本与 SHA-256、测试环境、脱敏结果及证据路径。源文件、已写的测试和旧构建通过记录均不能替代实际执行结果。
-
-| 编号 | 源码或检查入口 | 仍需取得的同版证据 |
-| --- | --- | --- |
-| A01 | `Yomori.Host/Program.cs`、`Yomori.Control` | 移走前端后启动、读写、退出，进程不加载 WinUI |
-| A02 | `SingleInstance`、`HostSession.Windows.cs`、`Workspace` | 并发双击、跨目录和会话、旧版冲突时窗口和写入者数量 |
-| A03 | `HostState.TickAsync`、`HostSplitChecks` | 无界面下每日、星期、指定日期、休息日的认领与结算 |
-| A04 | `MainWindow.Close.cs`、`HostSession.Shutdown.cs` | 四阶段退出或强制结束前端后原 PID、批次、进度和结算 |
-| A05 | `HostSession.cs`、`HostSession.Pending.cs` | 缓慢订阅、分页、游标缺失和换代后重新同步，旧响应不覆盖新状态 |
-| A06 | `HostSession.Commands.cs`、`HostState` | 重复意图、同号异参、丢回复和迟到回执，原命令只生效一次 |
-| A07 | `HostPageModels.ShellCommands.cs`、`RunOwner` | 单路、整批、仅脚本停止和暂停恢复，预检失败只结算一次 |
-| A08 | `HostState.TickAsync`、日历规则与认领记录 | 午夜、时区、夏令时、休眠和改计划的实际认领，无误补跑 |
-| A09 | `HostPageModels.Tasks.cs`、`CalendarEdits.cs`、`HostMigrationChecks` | 冲突、跨通道 20 次撤销、迁移每步中断、比对数据和原件 |
-| A10 | `HostSession.Pending.cs`、`MainWindow.Host.cs` | 受理前后中断、原进程检查、人工核实保留未知结果、另行结束维护 |
-| A11 | `HostPageModels.Graphics.cs`、`HostPageModels.Graphics.Layout.cs` | 五种模式分别留存首帧与实际像素、换主、弹出、全屏及重接结果 |
-| A12 | `HostPageModels.Graphics.Commands.cs`、`HostState.Input.cs` | 同一真实目标验证 DPI、相对位移、失焦和中断释放，无粘键或串台 |
-| A13 | `StartupRouting`、`LocalPipe`、`HostClient` | 身份、完整性、混装、非法参数和过期通知均拒绝越权操作 |
-| A14 | `HostPageModels.HistoryNotifications.cs`、`HostHistoryChecks` | 三类通知各自开关、代理静默、历史回放和模型释放 |
-| A15 | `HostPageModels.Tasks.Scripts.cs`、安装与恢复流程 | 中文与空格路径、取消、镜像失效和更新中断后原程序及配置可用 |
-| A16 | `App.xaml.cs`、`SettingsPage.Host.cs`、`MainWindow.Close.cs` | 引导、拒绝授权、托盘缺失、退出策略、注销与登录启动实测 |
-| A17 | `installer.iss`、`package_release.py`、`check_workspace_rollback.py` | 新装、覆盖、搬迁、锁冲突、冷回退的整包路径和新旧数据对比 |
-| A18 | `WorkspaceMcp`、`SettingsPage.Lan.Desktop.cs`、`HostPageModels.Sky.cs` | 本机与外部访问分开授权，离开设置页、紧急停止和撤权后旧请求失效 |
-
-复验还须按第 13 节记录同负载基线、查询与恢复延迟、长时重开、资源和实际帧率。第 15 节的六项门槛保持原样。
-
-#### 原版行为基线与离线复验（2027-01-02）
-
-[原版行为基线](../winui3/tests/OriginalBehaviorBaselineChecks/BASELINE.md)将 68 个场景、60 项资源和 139 条去重指令映射到 A01–A18。[历史索引](../winui3/tests/OriginalBehaviorBaselineChecks/baseline.json)保留原版与试用版的入口依据。基线检查 16/16 属于静态核对。C02 托盘开始与停止（A04、A16）、T08 逐项回放与参数授权（A12、A13）、G02 画面邀请接受与拒绝（A11、A13）在基线中均为缺口。PostUnload 的 1092 项未纳入 C02、T08、G02 的后续实现与验证。AfterParity 已纳入这三处源码及相关离线检查。托盘提供状态与整批紧急停止，未恢复空闲时启动。逐项授权、邀请和托盘仍待实际操作核对。
-
-[原版计划第 9 节](yomori-original-winui-host-frontend-plan.md#9-实施阶段与放行条件)列明各轮输入、失败和计数范围。以下结果互不累加。
-
-- **历史失败。** ZeroGuard `20270102T074610-851499Z` 为 `FAILED`，当时故障恢复作业契约未齐，离线 359/372。StableIntegration `20270102T080944-209713Z` 同为 `FAILED`，1633 份输入稳定，模块 579/582、打包 17/17、并行 8/8、离线 433/434。
-- **定向修复。** [扩展页检查](../winui3/tests/test_modular_extension_ui.py)和[远程桌面后端检查](../winui3/tests/test_modular_settings_rdp_backends.py)修正三处卸载断言，两文件 15/15，含相关检查共 92/92。当时的卸载专项记录为 `winui3/tests/OriginalUnloadChecks/HANDOFF.md`。外置运行器修正回退参数顺序误拦，定向 14/14。原归档结论不变。
-- **PostUnload 三轮。** `20270102T083122-094172Z` 因两个入口被拦而 `FAILED`。`20270102T083346-147064Z` 在运行中新增一份交接，判为 `CHANGED`。仅 `20270102T083523-596778Z` 为 `PASS-OFFLINE`，1657 份输入前后一致，99 个文件 **1092/1092**，包括模块 583/583、打包 17/17、并行 8/8、离线 484/484。普通预检退出 0，严格预检退出 2，`BLOCKED S9 pending=6`。
-- **AfterParity 全量。** `20270102T090421-676573Z` 为 `PASS-OFFLINE`。1706 份输入前后摘要均为 `76bad693a4a325eb50619bef9df258d27ec7f1beff58b6bcbf61d323ff08ee95`。108 个文件 **1162/1162**，逐文件收集、启动、通过的 ID 一致，立即复核和独立审计均退出 0。模块 583/583、打包 17/17、并行 8/8、离线 554/554（显式 91、自动 224、顶层 239）。原 ID 全部按文件保留，新增 70 项，删除 0、替换 0。其中自动发现新增 9 个文件 66 项，顶层长测汇总和验收核验器新增 4 项。普通预检退出 0，严格预检退出 2，`BLOCKED S9 pending=6`。
-- **T08 复验。** 前端边界曾为 12/13。[编辑器复核移回页面](../winui3/src/Yomori.App/Views/TaskWorkspacePage.StepPermissions.cs)后，原断言脚本未改。`AfterParity/focused/20270102T090309-015031Z` 复跑原失败项 1/1、工程覆盖 6/6。正式轮 `modular-4.0.json` 中该断言通过一次，前端文件 13/13。专项不累加，实际授权和回放仍待验证。
-- **后续工作树。** `AfterParity/followup/20270102T090759-562298Z` 相对正式轮有 4 份变化，仅复跑迁移契约 7、互斥 3、代理 10、来源预览 6，共 **26/26**，不计入 1162 项。`AfterParity/late.json` 于 09:09:37 UTC 记录 1711 份输入，相对正式轮有 8 份变化（任务策略 3、迁移 5），追加 `--check` 退出 1。相对迁移专项仍有 5 份变化，含 `HostMigrationHistorySources.cs` 再次修改。专项未验证任务策略和这些后续版本。
-- **复验起点。** 1092 项不代表当前工作树，1162 项也只对应 AfterParity 正式轮。空闲证明、长测解析、T10 手动添加和类型审核的范围见[原版计划第 10 节](yomori-original-winui-host-frontend-plan.md#10-测试交付与回退)。保留 108 个文件的既有 ID，变更收齐后另建归档全量复验并立即复核。
-
-**AfterContracts 复验（2027-01-02）。** 上文 C02“未恢复空闲时启动”和 108 个文件的复验起点均截至 AfterParity。其后托盘可唤回[原主窗口](../winui3/src/Yomori.App/Views/MainWindow.TrayStart.cs)，经今日安排预检和用户确认后才可提交。旧队列逐行关联、统计迁移与跨日复核、任务策略、标注保存与回放、画面交接、本机暂停后重新授权和单体回退关闭上报的范围见[原版实施记录](yomori-original-winui-host-frontend-plan.md#aftercontracts-实施变化与离线复验)。
-
-- **首轮 `20270102T105047-891861Z` 保留 `FAILED`。** 1872 份输入无漂移。计划 1352 项，收集和启动各 1346 项，通过 1342 项。首错为当轮 `test_modular_saves.py:175`，共四项断言失败，另有六项 VC 检查因外置捕获器参数不兼容未收集。全量和三项复查均退出 1。
-- **第二轮 `20270102T115830-434382Z` 为 `PASS-OFFLINE`。** 保留 125 个文件原有的 1352 个 ID，新增三项迁移检查。65 个计分作业逐文件收集、启动、通过的 ID 一致，**1355/1355**，含原四项及 VC 六项。全量退出 0，紧接着执行的 `regress.py --check`、`audit.py` 和 `verify_archive.py` 也均退出 0。从预检至三项复查结束，1878 份输入零漂移。窗口于 12:00:47 UTC 结束，本次两份计划的增补晚于该快照，成绩仅限当时输入。
-- **验收边界。** 下文 37 个 CI 工程的统计截至 AfterParity，第二轮静态核对 40 个工程及 2 份关联 XML。[A09 撤销](yomori-original-winui-host-frontend-plan.md#变更后复验)仅计八项合成检查。普通门禁退出 0，严格门禁退出 2，`BLOCKED S9 pending=6`。S9 六项仍待验，候选提交的云端联编、安装版和绿色包、真机及长测均无本轮验收结论。
-
-#### 专项与候选包的证据边界
-
-- 迁移代理、旧绑定与原所有者、单端点互斥和代理恢复入口已由两轮稳定归档的测试清单覆盖，专项交接记录迁移、互斥和恢复组合 52/52。该结果来自离线模拟与合同检查，不能证明真实代理跨账户或双通道行为。
-- 故障恢复作业已在 `verify-host-split.yml` 接入。PostUnload 顶层已含验收核验器 36 项和故障恢复 12 项，独立联验 48/48 不重复计数。AfterParity 的长测汇总从 14 增至 17 项，验收核验器从 36 增至 37 项，覆盖两条 `ready` 记录、第二个 PID、样本和 `host` 的对象类型，仅用合成材料。故障恢复仍为 12 项，Python 3.12 复核和标签检查 14 项不另加。
-- 百批次已从 backend 拆为独立 original-batches 作业，准确归档名为 `original-batches-<runId>-<attempt>-<headSha>`，运行器暂存路径为 `original-batches/original-batch-recovery/{offline.log,live.log,evidence.json}`，上传 ZIP 根级为 `source.txt` 与 `original-batch-recovery/{offline.log,live.log,evidence.json}`。`backend-<runId>-<attempt>-<headSha>` 是后端联调归档，`host-soak-<runId>-<attempt>-<headSha>` 是独立长测准备归档，长测不计入 backend 结果。故障组另归档为 `original-fault-recovery-<runId>-<attempt>-<headSha>`。
-- [CI 清单](../winui3/tools/ci_checks.ps1)从 PostUnload 的 32 个增至 AfterParity 的 37 个，9 个 `Original*` 工程各列一次。新增 `OriginalTrayControlChecks`、`OriginalGraphicsInviteChecks`、`OriginalStepPermissionsChecks`、`OriginalOperationHistoryChecks`、`OriginalHistoryParityChecks` 均走普通 Release 分支，仅静态核对工程、引用和入口，未编译或运行 C#。仅 `HostSessionChecks` 接收会话临时目录。`HostMigrationChecks` 成功后才由 `test_original_bundle_metadata.py --checks` 读取已构建的 `winui3/tests/HostMigrationChecks/bin/Release/net8.0-windows/Yomori.Host.dll`。
-- 单文件回退检查已按 MigrationBundle.OpenAssembly 的实际边界记录。真正的 loose apphost、bundle 指针为零且没有 overlay 时才返回空值，带 bundle 的单文件会解析清单和内嵌程序集，格式错误或不支持的 bundle 会拒绝，不能回退到旁边 DLL。verify-host-package.yml:139 调用 Package/verify.py。候选证据仍须来自 package 和 split 两次成功运行，使用相同完整 headSha，并按 OriginalAcceptance/README.md 绑定运行、尝试、作业、产物和摘要。
-
-因此第 13 节的性能目标仍是建议目标，P5 和 S9 均未放行，第 15 节六项门槛继续保持原样。真实预检、两条测试通道、安装版、绿色包、真实远程画面、输入权限和连续长测均未验收。
 ## 13. 性能、可靠性和可观测性
 
 以下数字是**建议验收目标，隔离采样见第 14.3 节，真实负载尚未实测**。S0 先测同源码基线和机器波动，S1 记录是否可达。若需要调整阈值，说明原因并保留原对照。数据损坏、错目标输入、重复启动与重复结算不接受以性能收益抵消。

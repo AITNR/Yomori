@@ -4,11 +4,9 @@ import unittest
 import xml.etree.ElementTree as ET
 
 if __package__:
-    from ._csharp_checks import method, read_csharp, statements
-    from .test_modular_extension_ui import UNLOAD_ISSUE, settings_unload_in_order
+    from ._csharp_checks import method, read_csharp
 else:
-    from _csharp_checks import method, read_csharp, statements
-    from test_modular_extension_ui import UNLOAD_ISSUE, settings_unload_in_order
+    from _csharp_checks import method, read_csharp
 
 APP = Path(__file__).resolve().parents[1] / "src/Yomori.App"
 VIEWS = APP / "Views"
@@ -63,36 +61,9 @@ class RdpPreferenceBoundaryChecks(unittest.TestCase):
         self.assertIn("case RdpBackendSettingKey.Render: Config.Rdp.RenderBackend = value; break;", write)
         self.assertIn("case RdpBackendSettingKey.Decode: Config.Rdp.DecodeBackend = value; break;", write)
         page = read_csharp(VIEWS / "SettingsPage.xaml.cs")
-        self.assertTrue(settings_unload_in_order(page), UNLOAD_ISSUE)
-        ctor = statements(method(page, "SettingsPage"))
-        self.assertTrue(any(s.startswith("Loaded += async (_, _) => { var queue = DispatcherQueue; "
-                                         "var generation = ++_loadGeneration; ResetRdpBackendSelection();")
-                            for s in ctor), "Loaded must reset RDP selection for the new generation")
-        backend = read_csharp(VIEWS / "SettingsPage.RdpBackends.cs")
-        self.assertEqual(method(backend, "ResetRdpBackendSelection"),
-                         "_rdpDisplayedBackends.Clear(); _rdpPendingBackends.Clear();")
+        compact = " ".join(page.split())
+        self.assertIn("_loadGeneration++; ResetExtensionPreflightOnUnload(); ResetRdpBackendSelection();", compact)
+        self.assertIn("var generation = ++_loadGeneration; ResetRdpBackendSelection();", compact)
         changed = method(page, "OnReadinessPropertyChanged")
         self.assertIn("case nameof(ISettingsPage.RdpBackendSettings): RunOnUi(DispatcherQueue, () => { "
                       "if (!IsCurrentLoad(generation)) return; SyncRenderBackendSelection(); SyncDecodeBackendSelection();", changed)
-
-    def test_unload_rejects_partial_reordered_or_deferred_resets(self):
-        page = read_csharp(VIEWS / "SettingsPage.xaml.cs")
-        self.assertTrue(settings_unload_in_order(page), UNLOAD_ISSUE)
-        head, event, tail = page.partition("Unloaded += (_, __) =>")
-        self.assertTrue(event)
-        steps = ["_loadGeneration++;", "App.Session.CancelPermissionReview();",
-                 "ResetExtensionPreflightOnUnload();", "ResetRdpBackendSelection();", "ResetRdpUninstallReview();"]
-        for first, second in zip(steps, steps[1:]):
-            with self.subTest(swapped=(first, second)):
-                before, marker, after = tail.partition(first)
-                self.assertTrue(marker)
-                self.assertIn(second, after)
-                changed = before + second + after.replace(second, first, 1)
-                self.assertFalse(settings_unload_in_order(head + event + changed))
-        for step in steps[-2:]:
-            for replacement in ("", "return; " + step, "}; Unloaded += (_, __) => { " + step,
-                                "DispatcherQueue.TryEnqueue(() => " + step[:-1] + ");"):
-                with self.subTest(step=step, replacement=replacement):
-                    changed = head + event + tail.replace(step, replacement, 1)
-                    self.assertNotEqual(changed, page)
-                    self.assertFalse(settings_unload_in_order(changed))

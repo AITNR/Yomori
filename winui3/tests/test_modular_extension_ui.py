@@ -11,9 +11,9 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 if __package__:
-    from ._csharp_checks import method, read_csharp, statements
+    from ._csharp_checks import method, read_csharp
 else:
-    from _csharp_checks import method, read_csharp, statements
+    from _csharp_checks import method, read_csharp
 
 
 WINUI = Path(__file__).resolve().parents[1]
@@ -25,8 +25,6 @@ EXTENSIONS = VIEWS / "SettingsPage.Extensions.cs"
 
 X_NS = "http://schemas.microsoft.com/winfx/2006/xaml"
 SCAN_GUARD = "if (!IsCurrentLoad(generation) || sequence != _extensionPreflightScanSequence) return;"
-UNLOAD_ISSUE = ("SettingsPage.Unloaded must invalidate the load, cancel permission review "
-                "and reset extension and RDP state in order")
 FORBIDDEN_CARD_WORDS = ("安装", "启用", "应用", "更新", "卸载", "加载", "确认升级", "自动选择")
 
 
@@ -99,20 +97,6 @@ def read_only_issues(extension, page):
     return issues
 
 
-def settings_unload_in_order(page):
-    # Only a direct subscription in the constructor counts. Other partials also
-    # subscribe to Unloaded, and changing sections can cancel a review separately.
-    try:
-        ctor = statements(method(page, "SettingsPage"))
-    except AssertionError:
-        return False
-    handlers = [s for s in ctor if re.match(r"Unloaded\s*\+=", s)]
-    return len(handlers) == 1 and handlers[0].startswith(
-        "Unloaded += (_, __) => { _unloaded = true; _loadGeneration++; "
-        "App.Session.CancelPermissionReview(); ResetExtensionPreflightOnUnload(); "
-        "ResetRdpBackendSelection(); ResetRdpUninstallReview();")
-
-
 def async_ui_issues(extension, page):
     issues = []
     scan = method_or_issue(extension, "ScanExtensionPreflightAsync", issues)
@@ -157,8 +141,8 @@ def async_ui_issues(extension, page):
         issues.append("page load must restore buttons and invalidate older scan callbacks")
 
     page_compact = compact(page)
-    if not settings_unload_in_order(page):
-        issues.append(UNLOAD_ISSUE)
+    if "_loadGeneration++; ResetExtensionPreflightOnUnload();" not in page_compact:
+        issues.append("Unloaded must increment load generation and reset extension scan state")
     if "RefreshTaskLogModelSettings(); SyncExtensionPreflightView();" not in page_compact:
         issues.append("Loaded snapshot sync must restore the extension preflight view")
     return issues
@@ -350,12 +334,12 @@ def p10_p11_issues(xaml, page):
         if text not in xaml:
             issues.append("P10 screenshot semantics copy was regressed")
     page_compact = compact(page)
-    if not settings_unload_in_order(page):
-        issues.append(UNLOAD_ISSUE)
     for token in (
+        "_loadGeneration++; ResetExtensionPreflightOnUnload();",
         "var generation = ++_loadGeneration;",
         "SyncSettingsSnapshot();",
-        "ThemeBox.IsEnabled = BackdropBox.IsEnabled = true;",
+        "VM.TrySaveBackdrop(",
+        "VM.TrySaveTheme(",
         "SubmitSpecialSettingAsync(sender, SpecialSettingKey.DeveloperMode)",
         "VM.ApplySpecialSettingAsync(command)",
         "RestoreSettingToggle(",
@@ -363,41 +347,6 @@ def p10_p11_issues(xaml, page):
     ):
         if token not in page_compact:
             issues.append(f"P11 lifecycle/save rollback token missing: {token}")
-
-    for control, theme in (("Theme", "true"), ("Backdrop", "false")):
-        handler = method_or_issue(page, f"On{control}Changed", issues)
-        if (f"_unloaded || !IsLoaded || !{control}Box.IsEnabled" not in handler or
-                f"await SaveAppearanceAsync(item, theme: {theme});" not in handler):
-            issues.append(f"{control} must submit only active user selections to the matching Host setting")
-
-    save = method_or_issue(page, "SaveAppearanceAsync", issues)
-    for token in (
-        "var generation = _loadGeneration;",
-        "selector.IsEnabled = false;",
-        "theme ? await VM.TrySaveThemeAsync(item.Key, correlation) : await VM.TrySaveBackdropAsync(item.Key, correlation)",
-        "catch (Exception error)", "saved = false;",
-        "if (!IsCurrentLoad(generation)) return;",
-        "var prior = _syncing; _syncing = true;",
-        "var actual = VM.CaptureSettingsUiSnapshot();",
-        "saved &= actual.Theme == item.Key;",
-        "ThemeBox.SelectedIndex = IndexOfItem(AppConfig.ThemeItems, actual.Theme);",
-        "ApplyTheme(actual.Theme); if (!IsCurrentLoad(generation)) return;",
-        "var backdrop = WindowBackdrops.Normalize(actual.Backdrop);",
-        "saved &= backdrop == item.Key;",
-        "BackdropBox.SelectedIndex = IndexOfItem(WindowBackdrops.Items, backdrop);",
-        "App.MainWindow?.ApplyBackdrop(); UpdateBackdropUi();",
-        "ShowSaveStatus(saved, saved ? null : correlation);",
-        "finally { _syncing = prior; if (IsCurrentLoad(generation)) selector.IsEnabled = true; }",
-    ):
-        _, found, save = save.partition(token)
-        if not found:
-            issues.append(f"appearance save or rollback missing or out of order: {token}")
-            break
-
-    special = method_or_issue(page, "SubmitSpecialSettingAsync", issues)
-    if (special.count("if (!IsCurrentLoad(generation)) return; SyncSpecialSettings();") != 2 or
-            "if (actual.Revision != result.Snapshot.Revision || actual.RequestId != result.Snapshot.RequestId) return;" not in special):
-        issues.append("special settings must resync on failure and discard superseded results")
     return issues
 
 
@@ -479,32 +428,6 @@ class ExtensionPreflightUiTests(unittest.TestCase):
             SCAN_GUARD, "if (!IsCurrentLoad(generation)) return;", 1)
         mutations.append(("missing scan guard", async_ui_issues(missing_guard, self.page)))
 
-        # The first cancellation in the file belongs to the developer section.
-        # Mutate the unload callback itself and check both consumers specifically.
-        head, event, tail = self.page.partition("Unloaded += (_, __) =>")
-        self.assertTrue(event)
-        cancel = "App.Session.CancelPermissionReview();"
-        reset = "ResetExtensionPreflightOnUnload();"
-        for old, new in (
-            ("_unloaded = true;", "_unloaded = false;"),
-            ("_loadGeneration++;", ""),
-            (reset, ""),
-            ("_loadGeneration++;", "_loadGeneration++; return;"),
-            (cancel, ""),
-            (cancel, cancel + " return;"),
-            (cancel, cancel + " throw new InvalidOperationException();"),
-            (cancel, "if (!_unloaded) " + cancel),
-            (cancel, "DispatcherQueue.TryEnqueue(() => { " + cancel + " });"),
-            (cancel, "}; Unloaded += (_, __) => { " + cancel),
-            (cancel, cancel + " ResetStartupPreference();"),
-            (reset, "_loadGeneration++; " + reset),
-        ):
-            with self.subTest(unload=old, replacement=new):
-                changed = head + event + tail.replace(old, new, 1)
-                self.assertNotEqual(changed, self.page)
-                self.assertEqual(async_ui_issues(self.extension, changed), [UNLOAD_ISSUE])
-                self.assertEqual(p10_p11_issues(self.xaml, changed), [UNLOAD_ISSUE])
-
         cancel_failure = re.sub(
             r"if \(string\.IsNullOrWhiteSpace\(directory\)\)\s*"
             r"\{\s*SetExtensionPreflightBusy\(false, scanning: false\);\s*return;\s*\}",
@@ -531,20 +454,6 @@ class ExtensionPreflightUiTests(unittest.TestCase):
         regressed_copy = self.xaml.replace("只按原始日志错误规则触发截图", "模型确认后截图", 1)
         mutations.append(("P10 screenshot copy regression",
                           p10_p11_issues(regressed_copy, self.page)))
-
-        for label, old, new in (
-            ("synchronous theme save", "await VM.TrySaveThemeAsync(", "VM.TrySaveTheme("),
-            ("synchronous backdrop save", "await VM.TrySaveBackdropAsync(", "VM.TrySaveBackdrop("),
-            ("stale completion", "if (!IsCurrentLoad(generation)) return;", ""),
-            ("apply unconfirmed theme", "ApplyTheme(actual.Theme);", "ApplyTheme(item.Key);"),
-            ("lost backdrop rollback", "BackdropBox.SelectedIndex = IndexOfItem(WindowBackdrops.Items, backdrop);", ""),
-            ("leave selector disabled", "selector.IsEnabled = true;", ""),
-        ):
-            head, signature, tail = self.page.partition("private async Task SaveAppearanceAsync(")
-            self.assertTrue(signature)
-            changed = head + signature + tail.replace(old, new, 1)
-            self.assertNotEqual(changed, self.page, label)
-            mutations.append((label, p10_p11_issues(self.xaml, changed)))
 
         for label, issues in mutations:
             with self.subTest(mutation=label):

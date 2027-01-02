@@ -2,20 +2,17 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Text.Json;
-using Yomori.Models;
 
 namespace Yomori.Services;
 
 /// <summary>Owns only the files created by the current GUI profile operation; never references a page.</summary>
-internal static partial class GuiProfileArtifactStore
+internal static class GuiProfileArtifactStore
 {
     internal readonly record struct Marker(double X, double Y);
-    internal readonly record struct ScreenshotSaveResult(bool Saved, string ProfilePath, string Error, bool RetainedForSafety,
-        ReplayDraft? Asset = null);
+    internal readonly record struct ScreenshotSaveResult(bool Saved, string ProfilePath, string Error, bool RetainedForSafety);
 
     internal static ScreenshotSaveResult SaveScreenshotProfile(SubtaskWindowCapture.Snapshot snapshot,
-        double x, double y, string diagnosticId, Func<string, bool> commit, Func<string, bool?> isReferenced,
-        bool draftOnly = false)
+        double x, double y, string diagnosticId, Func<string, bool> commit, Func<string, bool?> isReferenced)
     {
         var directory = Path.Combine(AppPaths.BaseDir, "gui_profiles");
         var profile = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".json");
@@ -30,6 +27,7 @@ internal static partial class GuiProfileArtifactStore
         var stage = "create-profile-directory";
         try
         {
+            Directory.CreateDirectory(directory);
             stage = "render-marker";
             var (windowX, windowY) = snapshot.ToWindowRelative(x, y);
             var payload = new
@@ -51,16 +49,6 @@ internal static partial class GuiProfileArtifactStore
                 graphics.FillEllipse(Brushes.Red, left, top, 12, 12);
                 graphics.DrawEllipse(Pens.White, left, top, 12, 12);
             }
-            if (draftOnly)
-            {
-                using var bytes = new MemoryStream();
-                marked.Save(bytes, ImageFormat.Png);
-                var asset = new ReplayDraft(Guid.NewGuid(), JsonSerializer.SerializeToUtf8Bytes(payload),
-                    new Dictionary<Guid, byte[]>(), bytes.ToArray());
-                saved = commit(asset.Leaf);
-                return new(saved, asset.Leaf, string.Empty, false, asset);
-            }
-            Directory.CreateDirectory(directory);
             stage = "write-marker-preview";
             using (var stream = new FileStream(preview, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
@@ -80,16 +68,8 @@ internal static partial class GuiProfileArtifactStore
         }
         catch (Exception ex)
         {
-            if (draftOnly)
-            {
-                FailureLog.Write("subtask-capture.prepare-draft", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
-                error = "无法生成标注草稿，请重新截图。";
-            }
-            else
-            {
-                FailureLog.Write($"subtask-capture.{stage}", ex, diagnosticId);
-                error = ex.Message;
-            }
+            FailureLog.Write($"subtask-capture.{stage}", ex, diagnosticId);
+            error = ex.Message;
         }
         finally
         {
@@ -121,8 +101,7 @@ internal static partial class GuiProfileArtifactStore
     }
 
     internal static async Task ExportImageProfileAsync(string output, string imagePath,
-        string process, string title, int width, int height, bool annotated, IReadOnlyList<Marker> marks, string correlation,
-        bool createOnly = false)
+        string process, string title, int width, int height, bool annotated, IReadOnlyList<Marker> marks, string correlation)
     {
         var fullOutput = Path.GetFullPath(output);
         if (string.Equals(fullOutput, Path.GetFullPath(imagePath), StringComparison.OrdinalIgnoreCase) ||
@@ -133,14 +112,8 @@ internal static partial class GuiProfileArtifactStore
             ? marks.Select((p, i) => new { kind = "annotated", xRel = p.X, yRel = p.Y, ms = i * 400, label = $"标记 {i + 1}" }).ToArray()
             : new[] { new { kind = "template", imageFile = Path.GetRelativePath(directory, imagePath), ms = 0 } };
         var payload = new { version = 2, window = new { process, titleContains = title }, imageSize = new { w = width, h = height }, steps };
-        if (createOnly)
-        {
-            await Task.Run(() => PublishNew(fullOutput, JsonSerializer.SerializeToUtf8Bytes(payload,
-                new JsonSerializerOptions { WriteIndented = true }))).ConfigureAwait(false);
-            return;
-        }
-        // The Host desktop never replaces an earlier export. Legacy explicit replacement
-        // remains limited to the original file picker flow.
+        // The file picker is the explicit replacement decision. Write a unique same-directory
+        // temporary file first; only publish after the whole JSON has been written and closed.
         var temporary = Path.Combine(directory, "." + Guid.NewGuid().ToString("N") + ".tmp");
         var temporaryCreated = false;
         try

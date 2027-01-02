@@ -82,21 +82,6 @@ public static class GraphicsWorker
             return read;
         }
         var next = Receive();
-        var trim = hello.TrimPermit == Guid.Empty ? null : new GraphicsTrimDeadline();
-        void TrimIfCurrent(int session)
-        {
-            bool Current() => !next.IsFaulted && !next.IsCanceled && pipe.IsConnected &&
-                WaitForSingleObject(ownerHandle, 0) == 258 && desktop.ConnectedSession == session;
-            // Diagnostic correlation is unrelated to the private permit or channel identity.
-            var correlation = Guid.NewGuid().ToString("N");
-            if (WorkingSetTrimmer.TryTrim(correlation,
-                () => GraphicsTrimPermit.TryClaim(hello.Instance, hello.TrimPermit, Current)) is not { } result) return;
-            FailureLog.Write("memory.trim-before-mib", correlation: correlation, level: FailureLog.Level.Info,
-                observations: (int)result.Before, localOnly: true);
-            if (result.After is long after)
-                FailureLog.Write("memory.trim-after-mib", correlation: correlation, level: FailureLog.Level.Info,
-                    observations: (int)after, localOnly: true);
-        }
         long started = Environment.TickCount64;
         try
         {
@@ -114,8 +99,6 @@ public static class GraphicsWorker
                         Report(new("authorizing"));
                         desktop.Connect(root, command.Kind == "connect-saved");
                     }
-                    else if (command.Kind == "probe")
-                        Report(new("receipt", Receipt: command.Operation, Delivery: desktop.Probe(command)));
                     else if (command.Kind == "gesture")
                     {
                         if (desktop.Gesture(command) is { } outcome)
@@ -131,12 +114,6 @@ public static class GraphicsWorker
                 if (desktop.CheckHold() is { } completed) Report(completed);
                 if (!desktop.Created && Environment.TickCount64 - started >= 60000) return 0;
                 if (desktop.Pump() is { } status) Report(status);
-                if (desktop.Created && trim is { Finished: false })
-                {
-                    var session = desktop.ConnectedSession;
-                    if (trim.Due(Environment.TickCount64, session) && session is int connected)
-                        TrimIfCurrent(connected);
-                }
                 if (desktop.Created) Thread.Sleep(16);
                 else if (!next.IsCompleted)
                 {
@@ -165,9 +142,6 @@ public static class GraphicsWorker
         private Guid _lease;
         private long _renewed, _lastPoll;
         public bool Created { get; private set; }
-        // ActiveX has one surface per worker. FreeRDP additionally identifies its native session.
-        public int? ConnectedSession => _embedded != null ? _embedded.ConnectedSession :
-            _surface.State == MstscaxSurfaceState.Connected ? 0 : null;
         public void Connect(string root, bool savedOnly)
         {
             if (Created) throw new InvalidOperationException("该进程已有连接。");
@@ -222,14 +196,6 @@ public static class GraphicsWorker
             if (_hold == null || _hold.Operation != message.Operation || message.Lease != _lease ||
                 message.Gesture is not { Kind: "track" or "release" } update || !ManualInput.Current(update, message.Peer)) return null;
             return EndHold(_hold.Update(Environment.TickCount64, update.Issued, update.X, update.Y, update.Kind == "release"));
-        }
-        public string Probe(GraphicsControl message)
-        {
-            if (!Created || target.InputLocked || target.Mode != ClientModes.DirectGpu || _embedded == null || _hold != null ||
-                message.Probe is not { } stroke || message.Gesture != null || message.Operation == Guid.Empty ||
-                message.Lease == Guid.Empty || message.Lease != _lease || Environment.TickCount64 - _renewed is < 0 or >= 6000 ||
-                !stroke.Current(message.Peer)) return "rejected";
-            return _embedded.Probe(stroke, message.Peer);
         }
         public string? Gesture(GraphicsControl message)
         {

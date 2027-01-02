@@ -7,7 +7,5 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../src/Yomori.App/WorkspaceLaunchStore.cs" Link="Production/WorkspaceLaunchStore.cs" />
-    <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
-    <Compile Include="../HostSessionChecks/IsolatedFailureLog.cs" Link="IsolatedFailureLog.cs" />
   </ItemGroup>
 </Project>

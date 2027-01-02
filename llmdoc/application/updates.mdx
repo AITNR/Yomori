@@ -9,8 +9,6 @@ code:
     - winui3/src/Yomori.App/Services/MirrorChyanUpdate.cs
     - winui3/src/Yomori.App/Services/UpdatePackageCleanup.cs
     - winui3/src/Yomori.App/Services/UpdateProxySecretStore.cs
-    - winui3/src/Yomori.Host/HostState.StartupUpdates.cs
-    - winui3/tests/test_original_startup_updates.py
     - winui3/tools/package_release.py
     - winui3/tests/verify_packaging.py
     - .github/workflows/release.yml
@@ -22,8 +20,6 @@ code:
 
 ## 查询和下载
 
-- 原窗口的启动检查由 Host 调度。完成引导、接入配套桌面且后台连续空闲 6 秒后，每次后台启动最多自动检查一次。仅重开窗口不会重复触发。先发起的手动检查或脚本包操作会保留自己的结果和待确认预览。仅启动后台、使用控制端查询、处于维护或代理恢复未决时不会发起这项外连。
-- `update_check_mode` 为 `off` 时跳过自动检查，缺字段或未知值沿用 `notify`。发现可用更新时按渠道和版本合并通知。只有明确选择 `download`，并再次核对偏好、配置版本、检查操作号和有效预览后，才会通过同一后台下载链路保存安装包。安装需要用户手动执行。拒绝、取消或失败后可在设置里手动重查。免编译检查见 `test_original_startup_updates.py`。
 - `AppConfig` 初始渠道为正式版，未知值归一化回正式版。`UpdateService.CheckAsync` 把所选渠道传给 `MirrorChyanUpdate.QueryAsync`；没有可用镜像结果时用应用的网络设置查 GitHub。查询成功但没有更新与查询失败是两件事。
 - 版本查询、安装包下载与[脚本适配数据更新](../scripts/adaptations.mdx)是三条链。脚本下载面板的镜像勾选不控制应用更新。不要为修复更新修改 RDP、代理或其他工具的下载设置。
 - 核对版本、平台、资产类型和下载校验。安装器与绿色 ZIP 分开比较；临时下载文件不算已发布的包。版本一致也不能代替[构建来源验证](../development/checks.mdx)。

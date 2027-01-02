@@ -184,11 +184,8 @@ internal sealed partial class HostState
         finally { await _gate.WaitAsync(); }
 
         bool current = Current();
-        if (ReferenceEquals(_liveStop, stop))
-        {
-            _liveStop = null;
-            if (_inputOperation == c.Operation) _inputOperation = null;
-        }
+        _liveStop = null;
+        _inputOperation = null;
         int previous = review.Control.Spent;
         var result = review.Control.Settle(c.Operation, outcome, batch.Costs, batch.Requested, current, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         bool uncertain = result.Delivery == "unknown";

@@ -28,4 +28,7 @@ public sealed partial class MainViewModel
         // The policy returns new immutable-value entries; no AppConfig or session objects escape.
         return ChannelMenuPolicy.BuildEntries(configured, sessions);
     }
+
+    internal (Task<string> Result, string Correlation) CheckScriptAdaptations(string correlation) =>
+        ScriptAdaptationUpdates.CheckAsync(UpdateNetworkSettings.FromConfig(Config), correlation);
 }

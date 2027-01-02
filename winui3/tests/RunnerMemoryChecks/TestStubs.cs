@@ -78,7 +78,6 @@ namespace Yomori.Services
 
     internal sealed class UpdateNetworkSettings
     {
-        internal System.Threading.CancellationToken Revoked => default;
         internal static UpdateNetworkSettings FromConfig(Yomori.Models.AppConfig _) => new();
     }
 }

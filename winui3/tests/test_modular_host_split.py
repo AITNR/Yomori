@@ -5,14 +5,11 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from _csharp_checks import method, read_csharp
+from _csharp_checks import read_csharp
 
 TESTS = Path(__file__).resolve().parent
 WINUI = TESTS.parent
 ROOT = WINUI.parent
-APP = WINUI / "src/Yomori.App"
-VM = APP / "ViewModels"
-VIEWS = APP / "Views"
 sys.path.insert(0, str(WINUI / "tools"))
 from host_split_inventory import inventory
 
@@ -76,13 +73,10 @@ class HostSplitChecks(unittest.TestCase):
                       "_inputOperation.HasValue", "_config.CheckCurrent()", "_clock.GetElapsedTime(pending.Started)"):
             self.assertIn(guard, check)
         self.assertIn("_entries[pendingExit.Operation].Run?.Batch != c.Target", host)
-        session = read_csharp(VM / "HostSession.cs")
-        accept = method(session, "AcceptAsync")
-        self.assertIn("HasDrafts || _pending != null || view.Unresolved != null || policy.Pending > 0", accept)
-        self.assertLess(accept.index("await ConfirmIdleAsync("), accept.index("if (MustProtect())"))
-        self.assertIn("await _autoExit.ProtectAsync(Endpoint, power.View, token)", accept)
-        self.assertIn('new("cancel-auto-exit",', session)
-        self.assertIn("autoExit && !HasDrafts && !HasPending", method(session, "Offline"))
+        ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        self.assertIn("!_dirty && !_unconfirmed.HasValue && _channelPage?.EditingChannel != true", ui)
+        self.assertIn('new("cancel-auto-exit", Target: batch), View.Position.Epoch', ui)
+        self.assertIn("if (CanExit()) { _allowClose = true; Close(); }", ui)
 
     def test_workspace_handshake_checks_paired_build_before_sending_commands(self):
         src = WINUI / "src"
@@ -109,18 +103,16 @@ class HostSplitChecks(unittest.TestCase):
 
     def test_workspace_channel_management_is_scoped_to_the_configuration_copy(self):
         src = WINUI / "src"
-        ui = read_csharp(VM / "HostPageModels.Channels.Commands.cs")
-        for forbidden in ("CreateLocalUserDialog", "AgentAutoStartTask", "RdpCredentialStore", "ConfigManager"):
+        ui = read_csharp(src / "Yomori.App/Views/ChannelsPage.Workspace.cs")
+        for forbidden in ("InitializeComponent(", "App.Channels", "VM.", "CreateLocalUserDialog", "AgentAutoStartTask", "RdpCredentialStore"):
             self.assertNotIn(forbidden, ui)
-        self.assertIn('new Command("channel-prompt", Revision: view.Revision', ui)
-        self.assertIn('new("configure-channel", Guid.NewGuid(), view.Revision', ui)
         config = (src / "Yomori.Infrastructure.Windows/WorkspaceConfiguration.cs").read_text("utf8")
         edit = config.split("public void ConfigureChannel", 1)[1].split("public void CheckChannel", 1)[0]
         for check in ("CheckCurrent()", "ChannelRemovalFiles.LockSettings", "source.Digest != Version", "rows.Length != 1"):
             self.assertLess(edit.index(check), edit.index("LegacyQueueSource.AtomicWrite"))
         self.assertIn("source.IsCurrent", edit)
         self.assertNotIn('row["password"]', edit)
-        self.assertIn('Version: view.Profile!.Version', ui)
+        self.assertIn('Version: profile.Version', ui)
 
     def test_observer_cannot_control_or_displace_the_primary_viewer(self):
         src = WINUI / "src"
@@ -138,19 +130,19 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("CanInput => !_observer", tile)
 
     def test_workspace_task_page_reuses_only_the_view_and_checks_current_identity(self):
-        page = read_csharp(VIEWS / "TaskWorkspacePage.xaml.cs")
-        self.assertIn("ICalendarPage VM => App.Calendar;", page)
-        self.assertIn('VM.TrackTaskDraft("library",', page)
-        self.assertNotIn("MainViewModel", page)
-        calendar = read_csharp(VIEWS / "TaskWorkspacePage.Calendar.cs")
-        self.assertLess(calendar.index("await VM.CheckCalendarSlotAsync("), calendar.index("await VM.StartCalendarSlotAsync("))
-        source = read_csharp(VM / "HostPageModels.Tasks.Preview.cs")
-        start = source.index('await _session.SendForEpochAsync(new("start"')
-        for check in ('_session.QueryAsync(new("preflight"', 'reply.Position.Epoch != basis.Epoch',
-                      'TaskCheck(doc.Revision) != basis', 'key != Current?.TodayKey',
-                      '_taskPreview != new TaskPreview(basis, key, slotId, channelId)', '_session.HasDrafts'):
-            self.assertLess(source.index(check), start)
-        self.assertIn('basis.Epoch', source[start:])
+        views = WINUI / "src/Yomori.App/Views"
+        page = (views / "TaskWorkspacePage.Workspace.cs").read_text("utf8")
+        for forbidden in ("VM.", "App.Calendar", "TaskEditorControl", "TaskLibrarySession", "CalendarEditor", "MainViewModel"):
+            self.assertNotIn(forbidden, page)
+        self.assertIn("LocalNavigation.IsEnabled = LocalFilter.IsEnabled = LocalImport.IsEnabled = false", page)
+        constructor = (views / "TaskWorkspacePage.xaml.cs").read_text("utf8")
+        self.assertGreater(constructor.index("_localForm = new();"), constructor.index("public TaskWorkspacePage()"))
+        window = (views / "WorkspaceWindow.Pages.cs").read_text("utf8")
+        action = window.split("private async Task WorkspaceTaskActionAsync", 1)[1]
+        for check in ("RequireClean()", "basis.Position.Epoch", "basis.Revision != View.Revision", "basis.TodayKey != View.TodayKey",
+                      "basis.Profile?.Version", "q.Channel == channel && q.Enabled", "_taskPage != page"):
+            self.assertLess(action.index(check), action.index('SendAsync(new("start"'))
+        self.assertIn("Channel: channel, Scope: basis.TodayKey", action)
 
     def test_prepared_graphics_worker_wakes_for_renewals_without_starving_the_pump(self):
         worker = (WINUI / "src/Yomori.Infrastructure.Windows/GraphicsWorker.cs").read_text("utf8")
@@ -163,24 +155,21 @@ class HostSplitChecks(unittest.TestCase):
         self.assertNotIn('Task.WhenAny(next, Task.Delay(50))', worker)
         self.assertIn('message.Issued >= 6000', worker)
 
-    def test_idle_poll_skips_busy_commands_and_refreshes_on_gaps(self):
-        session = read_csharp(VM / "HostSession.cs")
-        watch = method(session, "WatchAsync")
-        self.assertLess(watch.index('if (!_gate.Wait(0)) continue;'), watch.index('await PollAsync(Current, token);'))
-        self.assertIn('finally { _gate.Release(); }', watch)
-        poll = method(session, "PollAsync")
-        self.assertIn('new("changes", After: after), after.Epoch, token', poll)
-        self.assertLess(poll.index('reply.Position.Epoch != after.Epoch'), poll.index('if (Closing(reply))'))
-        self.assertIn('reply.Error != null || reply.Position != after || reply.Changes is not { Length: 0 }', poll)
-        self.assertTrue(poll.endswith('await RefreshCoreAsync(token);'))
+    def test_idle_poll_does_not_block_actions_or_replace_a_newer_snapshot(self):
+        ui = (WINUI / "src/Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        poll = ui.split("private async Task PollAsync()", 1)[1].split("private async Task RefreshAsync()", 1)[0]
+        self.assertNotIn("GuardAsync(PollAsync", ui)
+        self.assertLess(poll.index('_checkingChanges = true'), poll.index('new("changes"'))
+        self.assertLess(poll.index('!ReferenceEquals(_view, basis)'), poll.index('if (r.Error?.Code'))
+        self.assertLess(poll.index('if (!refresh'), poll.index('await GuardAsync(async'))
+        self.assertIn('finally { _checkingChanges = false; }', poll)
 
     def test_published_edits_and_package_updates_survive_projection_failures(self):
         src = WINUI / "src"
-        send = method(read_csharp(VM / "HostSession.Commands.cs"), "SendForEpochAsync")
-        self.assertLess(send.index('Endpoint.Journal.Save(_pending);'), send.index('await RefreshCoreAsync(token, epoch)'))
-        accept = method(read_csharp(VM / "HostSession.cs"), "AcceptAsync")
-        self.assertLess(accept.index('ValidateSnapshot(view, Current)'), accept.index('ClearPending();'))
-        self.assertIn('accepted.Epoch == epoch && view.Unresolved != accepted.Operation', accept)
+        ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        for boundary in ("_acceptedAwaitingRefresh = _unconfirmed.HasValue;", "_acceptedAwaitingRefresh = true;"):
+            pending = ui.split(boundary, 1)[1]
+            self.assertLess(pending.index("await RefreshAsync();"), pending.index("_unconfirmed = null;"))
         packages = (src / "Yomori.Infrastructure.Windows/WorkspacePackages.cs").read_text("utf8")
         self.assertLess(packages.index('published = resultCode is "installed"'), packages.index('workspace.RefreshManaged()'))
         self.assertIn('if (published)', packages.split('catch (Exception error)', 1)[1])
@@ -191,24 +180,17 @@ class HostSplitChecks(unittest.TestCase):
 
     def test_today_edits_pin_the_resolved_rule_and_reject_stale_drags(self):
         src = WINUI / "src"
-        page = read_csharp(VIEWS / "TaskWorkspacePage.Queues.cs")
-        for token in ("_drag = (Key, _slotIndex, c, n)", "from.Key != Key || from.Slot != _slotIndex",
-                      "drag.DropCompleted += (_, _) => _drag = null", "Move(from.Queue, from.Row, c, n)"):
+        page = (src / "Yomori.App/Views/TaskWorkspacePage.Workspace.cs").read_text("utf8")
+        for token in ("source.Slot != slot", "source.Index < before ? before - 1", "source.Basis",
+                      "FromChannel: source.Channel", "previous.Position.Epoch", "_dayDrag = null"):
             self.assertIn(token, page)
         self.assertNotIn("GetTextAsync", page)
-        validate = method(read_csharp(VM / "HostSession.Commands.cs"), "Validate")
-        self.assertIn('c.ExpectedDay != view.TodayKey || c.Scope != view.TodayScope', validate)
         host = (src / "Yomori.Host/HostState.cs").read_text("utf8").split("private Reply Write(", 1)[1]
         for guard in ("c.ExpectedDay != today", "c.Scope != _calendar.Read().EffectiveScope(today)"):
             self.assertLess(host.index(guard), host.index("Save(entry)"))
-        # Conflict and restart journeys run in the original UI driver. The editor must
-        # also reject a stale in-memory draft before it reaches the pipe.
-        editor = read_csharp(VM / "HostPageModels.Tasks.cs")
-        self.assertIn('new(v.Position.Epoch, v.Revision, p.Version)', editor)
-        self.assertIn('_taskEditors.Add(editor, TaskCurrentBasis());', editor)
-        self.assertIn('var basis = TaskCurrentBasis(); if (basis != _taskBasis || revision != basis.Revision || '
-                      'editor != null && (!_taskEditors.TryGetValue(editor, out var original) || original != basis)) '
-                      'throw TaskConflict();', method(editor, 'TaskCheck'))
+        probe = (TESTS / "check_workspace_ui.py").read_text("utf8")
+        self.assertLess(probe.index("probe(first, 'draft')"), probe.index("probe(second, 'winner')"))
+        self.assertLess(probe.index("probe(first, 'conflict')"), probe.index("second.kill()"))
 
     def test_workspace_joins_only_matching_calendar_pages_and_pins_the_edit_target(self):
         src = WINUI / "src"
@@ -218,47 +200,16 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("page.Revision != basis.Revision || page.TodayKey != basis.TodayKey", collector)
         self.assertLess(collector.index("page.Revision != basis.Revision"), collector.index("tasks.AddRange(page.Tasks)"))
         self.assertLess(collector.index("page.Revision != basis.Revision"), collector.index("archived.AddRange(page.Archived ?? [])"))
-        self.assertIn("return (basis with { Tasks = tasks.ToArray(), Archived = archived.ToArray(), Today = slots.ToArray() }, observation)", collector)
-        self.assertLess(collector.index('var observation = reply.Id;'), collector.index('for (int offset = Protocol.PageSize'))
-        self.assertIn('if (!reply.More) return (basis, observation);', collector)
-        self.assertIn('Client.ReadObservedSnapshotAsync(ct)', read_csharp(VM / 'HostSession.Windows.cs'))
-        editor = read_csharp(VM / 'HostPageModels.Tasks.cs')
-        read = method(editor, 'TaskReadAsync')
-        for check in ('generation != _taskGeneration', 'basis != TaskCurrentBasis()', 'reply.Position.Epoch != basis.Epoch',
-                      'reply.Revision != basis.Revision', 'part.Version != basis.Version', 'part.Offset != offset',
-                      'TaskEditorWire.Digest(bytes) != first.Digest'):
-            self.assertIn(check, read)
-        self.assertIn('TaskWriteAsync(basis, new("task-edit", Guid.NewGuid(), basis.Revision, target, Enabled: true, '
-                      'Version: basis.Version, TaskEdit: change), accept);', ' '.join(editor.split()))
-        self.assert_task_write_guard(method(editor, 'TaskWriteAsync'))
-
-    def assert_task_write_guard(self, write):
-        self.assertTrue(write.startswith('if (TaskCheck(basis.Revision) != basis) throw TaskConflict();'))
-        self.assertEqual(write.count('_session.SendForEpochAsync('), 1)
-        self.assertEqual(write.count('accept?.Invoke('), 1)
-        # The snapshot and the reply can go stale independently. Only a profile write
-        # may change the configuration version before the refreshed draft is accepted.
-        for step in ('var reply = CheckTaskReply(await _session.SendForEpochAsync(command, basis.Epoch));',
-                     'var current = TaskCurrentBasis();',
-                     'if (current.Epoch != basis.Epoch || reply.Position.Epoch != basis.Epoch || '
-                     'reply.Revision != current.Revision || command.Method != "profile" && current.Version != basis.Version) '
-                     'throw TaskConflict();',
-                     'await TaskEnsureReadAsync(current);',
-                     'if (!TaskReady || current != _taskBasis) throw TaskConflict();',
-                     'accept?.Invoke(reply);'):
-            _, found, write = write.partition(step)
-            self.assertTrue(found, f'Missing or out of order: {step}')
-
-    def test_task_write_rejects_stale_receipts_and_early_acceptance(self):
-        write = method(read_csharp(VM / 'HostPageModels.Tasks.cs'), 'TaskWriteAsync')
-        self.assert_task_write_guard(write)
-        for guard in ('current.Epoch != basis.Epoch || ', 'reply.Position.Epoch != basis.Epoch || ',
-                      'reply.Revision != current.Revision || ', ' && current.Version != basis.Version',
-                      'if (!TaskReady || current != _taskBasis) throw TaskConflict(); '):
-            with self.subTest(guard=guard), self.assertRaises(AssertionError):
-                self.assert_task_write_guard(write.replace(guard, ''))
-        with self.assertRaises(AssertionError):
-            self.assert_task_write_guard(write.replace('var current =', 'accept?.Invoke(reply); var current ='))
+        self.assertIn("return basis with { Tasks = tasks.ToArray(), Archived = archived.ToArray(), Today = slots.ToArray() }", collector)
+        ui = (src / "Yomori.App/Views/WorkspaceWindow.cs").read_text("utf8")
+        self.assertIn("await _client.ReadSnapshotAsync(_closed.Token)", ui)
+        self.assertIn("_draftTask = SelectedTask?.Id;", ui)
+        self.assertLess(ui.index("id != _draftTask"), ui.index('new Command("save-task"'))
+        for check in ("draft.Epoch != View.Position.Epoch", "draft.Version != View.Profile?.Version",
+                      "draft.Scope != _scope", "draft.Slot != EditingSlot?.Id", "draft.Channel != TargetChannel"):
+            self.assertLess(ui.index(check), ui.index('new Command("create-entry"'))
+        self.assertIn("_tasks.IsEnabled = false;", ui)
+        self.assertIn("_tasks.IsEnabled = true; LoadTaskFields();", ui)
 
     def test_soak_summary_requires_complete_matching_run(self):
         import json
@@ -281,80 +232,10 @@ class HostSplitChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(lines(rows), "smoke")
 
-    def assert_calendar_idle_guard(self, tick):
-        self.assertEqual(tick.count('_calendar.AdvanceAsync('), 1)
-        self.assertIn('if (!_config.WizardPending && !_inputOperation.HasValue && !WebInputFrozen && '
-                      '!_repairOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && '
-                      '(_approvedProgramCount > 0 && (_allowLocal || _agent != null) || HasActivePlanApproval)) '
-                      'await _calendar.AdvanceAsync(', tick)
-
-    def test_calendar_guard_rejects_missing_inverted_or_detached_checks(self):
-        tick = method(read_csharp(WINUI / 'src/Yomori.Host/HostState.cs', keep_literals=False), 'TickAsync')
-        self.assert_calendar_idle_guard(tick)
-        approved = '_approvedProgramCount > 0 && (_allowLocal || _agent != null)'
-        grouped = f'({approved} || HasActivePlanApproval)'
-        # A bare OR at the end would bypass wizard, input, repair and shutdown guards.
-        for changed in (approved, approved + ' || HasActivePlanApproval', 'HasActivePlanApproval',
-                        grouped.replace('_approvedProgramCount > 0', '_verifiedPrograms != null'),
-                        grouped.replace('_approvedProgramCount > 0', '_approvedProgramCount >= 0')):
-            with self.subTest(changed=changed), self.assertRaises(AssertionError):
-                self.assert_calendar_idle_guard(tick.replace(grouped, changed))
-        for guard in ('!_config.WizardPending', '!_inputOperation.HasValue', '!WebInputFrozen', '!_repairOperation.HasValue',
-                      '!_maintenance', '!_blocked', '!ShuttingDown'):
-            for replacement in ('', guard[1:] + ' && ', guard + ' || '):
-                with self.subTest(guard=guard, replacement=replacement), self.assertRaises(AssertionError):
-                    self.assert_calendar_idle_guard(tick.replace(guard + ' && ', replacement))
-        with self.assertRaises(AssertionError):
-            self.assert_calendar_idle_guard(tick.replace('await _calendar.', 'return; await _calendar.'))
-
-    def test_plan_approval_rechecks_current_data_before_claim(self):
-        host = read_csharp(WINUI / 'src/Yomori.Host/HostState.cs')
-        setup = method(host, 'HostState').partition('if (_activePlans is { } plans) ')[2]
-        calendar, owner, _ = setup.partition('_owner = new(_calendar,')
-        self.assertTrue(owner and calendar.startswith('_calendar = new('))
-        self.assertEqual(calendar.count('_calendar ='), 1)
-        for callback in ('ValidatePlanClaim', 'CheckPlanVersion'):
-            self.assertIn(f'{callback} = {callback}', calendar)
-        runtime = read_csharp(WINUI / 'src/Yomori.Host/HostState.PlanRuntime.cs')
-        self.assertIn('ValidatePlanClaim(_calendar.Read(), Today, c.Target); return true;',
-                      method(runtime, 'AllowsScheduledStart'))
-        validate = method(runtime, 'ValidatePlanClaim')
-        self.assertIn('grant.Version != _config.Version || doc.Revision != grant.Revision || '
-                      'PlanDigest(doc) != grant.CalendarDigest) throw new InvalidDataException();', validate)
-        self.assertIn('if (day != Today || !grant.Plans.Any(p => p.Scope == doc.EffectiveScope(day) && p.Slot == slot)) '
-                      'throw new InvalidOperationException(', validate)
-        local = read_csharp(WINUI / 'src/Yomori.Infrastructure.Windows/LocalCalendar.cs')
-        self.assertIn('var doc = Read(); CheckPlanVersion?.Invoke(doc);', method(local, 'AdvanceAsync'))
-        claim = method(local, 'Claim')
-        self.assertIn('var guard = ValidatePlanClaim;', claim)
-        self.assertIn('!automatic || channel != null || day != null || rule != null', claim)
-        self.assertLess(claim.index('config.PinCurrent()'), claim.index('guard?.Invoke(doc, today, slot)'))
-        self.assertLess(claim.index('guard?.Invoke(doc, today, slot)'), claim.index('_store.TryClaimMany('))
-        self.assertIn('validateCurrent: guard == null ? null : current => guard(current, today, slot)', claim)
-        store = method(read_csharp(APP / 'Services/CalendarStore.cs'), 'TryClaimMany')
-        self.assertIn('using var held = AcquireLock(); var data = Read(); '
-                      'if (data.Revision != expectedRevision) return new List<CalendarRun>(); '
-                      'validateCurrent?.Invoke(data);', store)
-        self.assertIn('ValidatePlanClaim?.Invoke(Read(), today, work.Slot);', method(local, 'CanResume'))
-
-    def test_scheduler_counts_only_authorized_images_for_the_current_configuration(self):
-        approvals = read_csharp(WINUI / "src/Yomori.Host/HostState.ProgramApprovals.cs")
-        restore = method(approvals, "RestoreProgramApprovals")
-        authorize = restore.index('_workspace.AuthorizeInstalledPrograms(manifest.Images);')
-        for check in ('manifest.Root != _workspace.Root', 'manifest.Local != local', 'manifest.Agent != agent',
-                      'manifest.Expires <= now', 'manifest.Revision != _calendar.Revision',
-                      'manifest.Version != _config.Version', '!candidates.Contains(image.Path)'):
-            self.assertLess(restore.index(check), authorize)
-        self.assertLess(authorize, restore.index('_approvedProgramCount = manifest.Images.Length;'))
-
     def test_workspace_repair_requires_idle_peer_and_durable_confirmation(self):
-        read = lambda path: read_csharp(WINUI / "src" / path)
+        read = lambda path: (WINUI / "src" / path).read_text("utf8")
         host = read("Yomori.Host/HostState.cs")
-        self.assert_calendar_idle_guard(method(host, "TickAsync"))
-        self.assertIn("private bool WebInputFrozen => _webInputHold.Frozen;", read("Yomori.Host/HostState.WebInput.cs"))
-        write = method(host, "Write")
-        self.assertLess(write.index('if (c.Method == "start" && WebInputFrozen) return Busy(id);'),
-                        write.index("_owner.Start("))
+        self.assertIn("!_inputOperation.HasValue && !_repairOperation.HasValue", host)
         repair = read("Yomori.Host/HostState.AgentRepair.cs")
         for guard in ["prompt.Peer != peer", "prompt.Token != c.Instance", "prompt.Created >= 60000",
                       "_config.IsConfiguredChannel", "agent.SeparateSession", "!agent.Online", "_config.PinCurrent()"]:
@@ -374,9 +255,8 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn('c.Method is "start" or "surface-prepare" or "surface-connect" or "open-desktop" or "package-install"', write)
         self.assertIn('c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual")', write)
         self.assertNotIn('"complete-wizard"', (src / "Yomori.Host/HostState.Mcp.cs").read_text("utf8"))
-        wizard = read_csharp(VM / "HostPageModels.Wizard.cs")
-        self.assertLess(wizard.index("basis.Profile?.Policy?.WizardPending != true"), wizard.index('new Command("complete-wizard"'))
-        self.assertIn('now.Profile?.Policy?.WizardPending == false', wizard)
+        wizard = (src / "Yomori.App/Views/WorkspaceWindow.Wizard.cs").read_text("utf8")
+        self.assertLess(wizard.index("if (!pending) return;"), wizard.index('new Command("complete-wizard"'))
         for forbidden in ("MarkCompleted(", "AppPaths.", "TrySetTelemetryUpload", "Process.Start("):
             self.assertNotIn(forbidden, wizard)
 
@@ -421,44 +301,55 @@ class HostSplitChecks(unittest.TestCase):
                 retire_portable(target, retired)
             target.rename.assert_called_once_with(retired)
 
-    def test_original_settings_use_versioned_commands_and_keep_section_animations(self):
-        settings = read_csharp(VIEWS / 'SettingsPage.xaml.cs')
-        self.assertIn('ISettingsPage VM => App.Settings;', settings)
-        self.assertIn('CancelSectionAnimation();', settings)
-        self.assertIn('StartSectionEntranceAnimation(entering)', settings)
-        self.assertIn('await Preferences.SetSettingsBooleanAsync(command)', settings)
-        profile = read_csharp(VM / 'HostPageModels.Settings.cs')
-        self.assertIn('SendSettingsAsync(basis, new("profile", Guid.NewGuid()', profile)
-        self.assertIn('_session.SendForEpochAsync(command, basis.Position.Epoch)', profile)
-        self.assertIn('_session.SetDraft("settings." + owner, dirty)', profile)
+    def test_settings_sections_share_controls_without_production_checks(self):
+        views = WINUI / "src/Yomori.App/Views"
+        settings = (views / "SettingsPage.Workspace.cs").read_text("utf8")
+        for forbidden in ("InitializeComponent(", "VM.", "App.Settings", "OnPageLoaded", "InitializeSkydive(", "AppPaths."):
+            self.assertNotIn(forbidden, settings)
+        self.assertIn("CancelSectionAnimation();", settings)
+        self.assertIn("StartSectionEntranceAnimation(selected)", settings)
+        profile = (views / "WorkspaceWindow.Profile.cs").read_text("utf8")
+        self.assertIn("new Views.SettingsPage(sections)", profile)
+        self.assertIn("Version: View.Profile!.Version", profile)
+        controls = "".join(f.read_text("utf8") for f in views.glob("WorkspaceWindow*.cs"))
+        for key in ("general", "updates", "logs", "privacy", "channels", "notifications"):
+            self.assertIn(f'Section("{key}",', profile)
+        for toggle in ("_scriptMirror", "_notifications", "_taskNotices", "_channelNotices", "_historyModel", "_loginTray"):
+            self.assertEqual(controls.count(f"Children.Add({toggle});"), 1)
+            self.assertEqual(controls.count(f"{toggle}.Toggled +="), 1)
 
-    def test_home_uses_host_snapshot_and_the_original_drawer(self):
-        self.assertIn('Home = new HomePageModel(PageModels, BooleanSettings);', read_csharp(APP / 'App.xaml.cs'))
-        source = read_csharp(VM / 'HostPageModels.Shell.cs')
-        self.assertIn('view?.Profile?.Channels', source)
-        self.assertIn('view?.Surfaces?.FirstOrDefault', source)
-        for forbidden in ('Process.Start', 'AppPaths.', 'MainViewModel', 'File.Read', 'App.ViewModel'):
+    def test_home_uses_workspace_snapshot_without_local_execution_or_preferences(self):
+        app = WINUI / "src/Yomori.App"
+        launch = (app / "App.xaml.cs").read_text("utf8").split("if (Program.HostWorkspace is Guid workspace)", 1)[1].split("return;", 1)[0]
+        self.assertIn("Home = _workspaceWindow.Home;", launch)
+        self.assertNotIn("MainViewModel", launch)
+        source = (app / "ViewModels/WorkspaceHomeSource.cs").read_text("utf8")
+        self.assertIn('Start() => navigate("date-orchestration")', source)
+        for forbidden in ("SendAsync(", "Process.Start", "AppPaths.", "MainViewModel", "File.Read", "App.ViewModel"):
             self.assertNotIn(forbidden, source)
-        page = read_csharp(VIEWS / 'HomePage.xaml.cs')
-        self.assertIn('HomePageModel VM => App.Home;', page)
-        self.assertIn('await VM.SetSettingsBooleanAsync(command)', page)
-        self.assertNotIn('IsWorkspace', page)
-        self.assertIn('home.DeactivateHome();', read_csharp(VIEWS / 'MainWindow.xaml.cs'))
+        page = (app / "Views/HomePage.xaml.cs").read_text("utf8")
+        window = (app / "Views/WorkspaceWindow.Home.cs").read_text("utf8")
+        self.assertIn("home.DeactivateHome();", window.split("window.Closed +=", 1)[1].split('_pages.Remove("home")', 1)[0])
+        self.assertIn("if (VM.IsWorkspace) return;", page.split("private void SyncDrawerSwitches()", 1)[1].split("VM.SettingsSnapshot", 1)[0])
+        self.assertIn("StageRoot.ContextFlyout = null;", page)
+        self.assertNotIn("Unloaded += OnWorkspaceUnloaded;", page)
 
-    def test_history_keeps_original_pages_but_invalidates_reads_on_epoch_change(self):
-        source = read_csharp(VM / 'HostPageModels.History.cs')
-        stats = read_csharp(VM / 'HostPageModels.HistoryStats.cs')
-        for api in ('"stats-page"', '"script-lines"', '"findings"', '"release-findings"',
-                    '_session.SendForEpochAsync(command, epoch)'):
-            self.assertIn(api, source + stats)
-        for forbidden in ('AppPaths.', 'MainViewModel', 'File.Read', 'TaskLogModel.', 'App.ViewModel'):
-            self.assertNotIn(forbidden, source + stats)
-        self.assertLess(source.index('if (epoch != _historyEpoch)'), source.index('_historyLifetime.Cancel();'))
-        self.assertIn('epoch == _historyEpoch && epoch == Current?.Position.Epoch', source)
-        for name in ('Logs', 'Stats'):
-            code = read_csharp(VIEWS / f'{name}Page.xaml.cs')
-            self.assertIn(f'I{name}Page VM => App.{name};', code)
-            self.assertNotIn('_workspaceSource', code)
+    def test_workspace_pages_are_instance_scoped_and_close_on_epoch_change(self):
+        app = WINUI / "src/Yomori.App"
+        source = (app / "ViewModels/WorkspacePageSource.cs").read_text("utf8")
+        for api in ('"stats-page"', '"script-lines"', '"findings"', '"release-findings"', 'client.SendAsync(command, epoch, ct)'):
+            self.assertIn(api, source)
+        for forbidden in ("AppPaths.", "MainViewModel", "File.Read", "TaskLogModel.", "App.ViewModel"):
+            self.assertNotIn(forbidden, source)
+        window = (app / "Views/WorkspaceWindow.cs").read_text("utf8")
+        self.assertIn("_view.Position.Epoch != view.Position.Epoch) CloseWorkspacePages()", window)
+        pages = (app / "Views/WorkspaceWindow.Pages.cs").read_text("utf8")
+        for name in ("Logs", "Stats"):
+            self.assertIn(f"new Views.{name}Page(source)", pages)
+            code = (app / f"Views/{name}Page.xaml.cs").read_text("utf8")
+            self.assertLess(code.index("_workspaceSource = source;"), code.index("InitializeComponent();"))
+            self.assertIn(f"_workspaceSource ?? App.{name}", code)
+        self.assertIn("source.Dispose()", pages)
 
     def test_manual_gestures_are_scoped_to_a_live_foreground_viewer(self):
         src = WINUI / "src"
@@ -478,11 +369,7 @@ class HostSplitChecks(unittest.TestCase):
         self.assertIn("pointer.Binding != c.Binding", host)
         self.assertIn("finally { up = send(false); }", guard)
         self.assertIn("ManualInput.Current(input, message.Peer)", read("Yomori.Infrastructure.Windows/GraphicsWorker.cs"))
-        capture = read("Yomori.App/Views/MstscaxCaptureView.xaml.cs")
-        model = read("Yomori.App/ViewModels/HostPageModels.Graphics.cs")
-        self.assertIn("VM.CanClaim(this, tile) && Hwnd != 0 && GetForegroundWindow().ToInt64() == Hwnd", capture)
-        self.assertIn("!owner.Observer && GraphicsOwns(owner, tile)", model)
-        self.assertIn("!GraphicsLocked(tile.Target.Channel)", model)
+        self.assertIn("allowInput && !multi", read("Yomori.App/Views/WorkspaceDisplay.cs"))
         self.assertNotIn("manual-input", read("Yomori.Host/HostState.Mcp.cs"))
 
     def test_mcp_preview_version_and_conditional_result(self):
@@ -663,19 +550,19 @@ class HostSplitChecks(unittest.TestCase):
     def test_hold_and_shortcuts_share_the_scoped_keyboard_path(self):
         src = WINUI / "src"
         read = lambda path: (src / path).read_text(encoding="utf-8")
-        ui = read("Yomori.App/Views/MstscaxCaptureView.xaml.cs")
+        ui = read("Yomori.App/Views/WorkspaceDisplay.Input.cs")
         worker = read("Yomori.Infrastructure.Windows/GraphicsWorker.cs")
         gate = read("Yomori.Infrastructure.Windows/ManualInput.cs")
         for kind in ('"ctrl-key"', '"shift-key"', '"hold-key"'):
             for source in (ui, worker, gate):
                 self.assertIn(kind, source)
-        for check in ("PreviewKeyUp +=", "_heldKey == (int)e.Key", "e.KeyStatus.WasKeyDown", "Pressed(VirtualKey.Menu)",
-                      "Pressed(VirtualKey.RightWindows)", "!Current(tile, generation)", "!Pressed((VirtualKey)key)"):
+        for check in ("root.PreviewKeyUp", "heldKey == 0", "e.KeyStatus.WasKeyDown", "Modified(VirtualKey.Menu)",
+                      "Modified(VirtualKey.RightWindows)", "generation != issued", "!Modified((VirtualKey)key)"):
             self.assertIn(check, ui)
         self.assertIn("HeldGesture.Chord(Current", worker)
         self.assertIn("target.InputLocked || !Created", worker)
         self.assertIn("session.Target.InputLocked", read("Yomori.Host/HostState.Input.cs"))
-        self.assertIn("Enabled: true, InputLocked: false", read("Yomori.App/ViewModels/HostPageModels.Graphics.cs"))
+        self.assertIn("?.InputLocked == false", read("Yomori.App/Views/WorkspaceWindow.Graphics.cs"))
         self.assertIn('action != "move" && Key(action == "down")', worker)
         self.assertNotIn("SendInput(", worker)
 
@@ -712,16 +599,13 @@ class HostSplitChecks(unittest.TestCase):
                 self.assertNotIn("Yomori.App", graph[name])
             sources = {p.resolve() for p in project.parent.rglob("*.cs") if not {"bin", "obj"}.intersection(p.parts)}
             for item in xml.iter("Compile"):
-                for include in item.get("Include", "").split(";"):
-                    if not include.strip():
-                        continue
-                    linked = (project.parent / include.strip().replace("\\", "/")).resolve()
+                if "Include" in item.attrib:
+                    linked = (project.parent / item.attrib["Include"].replace("\\", "/")).resolve()
                     self.assertTrue(linked.is_file(), linked)
                     self.assertNotIn(linked, sources)
                     sources.add(linked)
-                for pattern in item.get("Remove", "").split(";"):
-                    if pattern.strip():
-                        sources.difference_update(p.resolve() for p in project.parent.glob(pattern.strip().replace("\\", "/")))
+                if "Remove" in item.attrib:
+                    sources.difference_update(p.resolve() for p in project.parent.glob(item.attrib["Remove"].replace("\\", "/")))
             for path in sources:
                 # Standalone Watchdog embeds three existing diagnostic sources independently.
                 if path in owners and "Yomori.Watchdog" in (owners[path], name):

@@ -206,8 +206,6 @@ public sealed class SetPausedFrame : AgentFrame
 {
     [JsonPropertyName("paused")]
     public bool Paused { get; set; }
-    [JsonPropertyName("pauseRevision")]
-    public long? PauseRevision { get; set; }
 }
 
 internal sealed class CaptureLogErrorFrame : AgentFrame
@@ -226,10 +224,6 @@ public sealed class StatusFrame : AgentFrame
     internal string SourceGeneration { get; set; } = "";
     [JsonPropertyName("terminalOutcome")]
     public string TerminalOutcome { get; set; } = "";
-    [JsonPropertyName("paused")]
-    public bool? Paused { get; set; }
-    [JsonPropertyName("pauseRevision")]
-    public long? PauseRevision { get; set; }
 
     [JsonPropertyName("agentUser")]
     public string AgentUser { get; set; } = "";
@@ -606,7 +600,6 @@ public static class AgentProtocol
                 break;
             case SetPausedFrame f:
                 fields["paused"] = f.Paused;
-                if (f.PauseRevision.HasValue) fields["pauseRevision"] = f.PauseRevision.Value;
                 break;
             case CaptureLogErrorFrame f:
                 fields["taskName"] = f.TaskName;
@@ -615,8 +608,6 @@ public static class AgentProtocol
                 break;
             case StatusFrame f:
                 if (!string.IsNullOrEmpty(f.TerminalOutcome)) fields["terminalOutcome"] = f.TerminalOutcome;
-                if (f.Paused.HasValue) fields["paused"] = f.Paused.Value;
-                if (f.PauseRevision.HasValue) fields["pauseRevision"] = f.PauseRevision.Value;
                 fields["agentUser"] = f.AgentUser;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["phase"] = f.Phase;

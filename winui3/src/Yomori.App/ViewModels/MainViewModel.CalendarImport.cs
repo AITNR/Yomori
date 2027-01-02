@@ -7,7 +7,7 @@ namespace Yomori.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    QueueUpgradeResult ILegacyCalendarPage.ImportHistoricalQueue(string path, long expectedRevision, QueueIdentityDecisions? choices)
+    QueueUpgradeResult ICalendarPage.ImportHistoricalQueue(string path, long expectedRevision, QueueIdentityDecisions? choices)
     {
         if (IsRunning || IsRdpBusy || _applyingConfig || _savingChannelRemoval || _channelChangeBlocked ||
             _configManager.StartupQueueUpgrade?.Complete == false || StartPending || ScriptTransferGate.BlocksStart ||
@@ -19,8 +19,8 @@ public sealed partial class MainViewModel
         return result;
     }
 
-    QueueUpgradeResult? ILegacyCalendarPage.PendingQueueMigration => _configManager.StartupQueueUpgrade is { Complete: false } pending ? pending : null;
-    QueueIdentityView? ILegacyCalendarPage.InspectQueueIdentities(string? selectedFile)
+    QueueUpgradeResult? ICalendarPage.PendingQueueMigration => _configManager.StartupQueueUpgrade is { Complete: false } pending ? pending : null;
+    QueueIdentityView? ICalendarPage.InspectQueueIdentities(string? selectedFile)
     {
         string? file = selectedFile;
         if (file is null && _configManager.StartupQueueUpgrade is { Complete: false, Backup: string backup })
@@ -29,7 +29,7 @@ public sealed partial class MainViewModel
         return LegacyQueueIdentity.Inspect(LegacyQueueSource.Capture(file), CalendarPlans.Read());
     }
 
-    QueueUpgradeResult ILegacyCalendarPage.ResolveInstalledQueue(QueueIdentityDecisions choices)
+    QueueUpgradeResult ICalendarPage.ResolveInstalledQueue(QueueIdentityDecisions choices)
     {
         if (IsRunning || StartPending || IsRdpBusy || _applyingConfig || ScriptTransferGate.BlocksStart)
             return new(false, false, null, new[] { "当前正在执行或保存，未修改迁移决定。" });

@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -21,29 +20,6 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
     private static readonly Regex DeviceName = new(@"\A(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?\z",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    // Relay only the verified envelope. A cache file might have changed after activation.
-    internal ReadOnlyMemory<byte> Envelope { get; private init; }
-
-    internal static byte[] ReadPublicKey(Assembly assembly)
-    {
-        try
-        {
-            var base64 = assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
-                .FirstOrDefault(attribute => attribute.Key == "YomoriAdaptationPublicKey")?.Value;
-            if (string.IsNullOrEmpty(base64)) return Array.Empty<byte>();
-            var bytes = Convert.FromBase64String(base64);
-            using var key = ECDsa.Create();
-            key.ImportSubjectPublicKeyInfo(bytes, out var length);
-            if (length != bytes.Length || key.KeySize != 256) throw new CryptographicException("适配公钥格式无效。");
-            return bytes;
-        }
-        catch (Exception error) when (error is CryptographicException or FormatException or ArgumentException or InvalidOperationException or NotSupportedException)
-        {
-            FailureLog.Write("script-adaptation.read-public-key", error);
-            return Array.Empty<byte>();
-        }
-    }
-
     internal static ScriptAdaptationPackage Read(ReadOnlyMemory<byte> bytes, byte[] publicKey, Version appVersion,
         LaunchPresetLibrary baseline)
     {
@@ -56,7 +32,7 @@ internal sealed record ScriptAdaptationPackage(LaunchPresetLibrary Library, stri
         Require(library.Schema == 1 && library.Rev > 0 && library.Rev >= baseline.Rev && Version.TryParse(library.MinAppVersion, out var minimum)
             && minimum <= version, "适配包版本与当前程序不兼容。");
         ValidateLibrary(library, baseline);
-        return new ScriptAdaptationPackage(library, HashPayload(payload)) { Envelope = bytes };
+        return new ScriptAdaptationPackage(library, HashPayload(payload));
     }
 
     internal static string HashPayload(JsonElement payload) =>

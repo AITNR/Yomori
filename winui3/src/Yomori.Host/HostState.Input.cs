@@ -49,15 +49,6 @@ internal sealed partial class HostState
                 session.Target.InputLocked || session.Target.Version != _config.Version || !ManualInput.Current(gesture, peer))
                 return Failure(id, "denied", "input", "当前窗口、授权或目标已经变化。", "请重新核对画面。");
             bool follow = gesture.Kind is "track" or "release";
-            if (WebInputFrozen && _webInput?.Occupied != true) return Busy(id);
-            if (gesture.Kind is "claim" or "claim-relative" && _webInput?.Occupied == true)
-            {
-                if (_entries.ContainsKey(c.Operation) || _webInputOperations.Contains(c.Operation) ||
-                    !InputSurfaceReady(session, c.Lease, c.Binding) ||
-                    !await _webInput.TakeOverLockedAsync() || wait.IsCancellationRequested ||
-                    _viewers.GetValueOrDefault(c.Instance) != peer || _surfaces.GetValueOrDefault(c.Instance) != session ||
-                    session.Target.Version != _config.Version || !ManualInput.Current(gesture, peer)) return Busy(id);
-            }
             if (ShuttingDown || _blocked || _maintenance || _repairOperation.HasValue || (!follow && _inputOperation.HasValue) || _active.HasValue || _packages.Busy) return Busy(id);
             if (!follow && _entries.ContainsKey(c.Operation)) return Failure(id, "conflict", "input", "已处理过此输入。", "请查询原操作。");
             ExpireManualGrant();
@@ -131,11 +122,8 @@ internal sealed partial class HostState
         await _gate.WaitAsync();
         try
         {
-            if (_webInput?.Occupied != true && _inputOperation == c.Operation)
-            {
-                _inputOperation = null;
-                _pointer = null;
-            }
+            _inputOperation = null;
+            _pointer = null;
             var result = delivery switch
             {
                 "queued" => entry with { State = "queued" },

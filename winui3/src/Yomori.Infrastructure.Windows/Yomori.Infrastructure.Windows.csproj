@@ -6,7 +6,6 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Yomori.App/Services/OrchestrationBackup.cs" Link="Services/OrchestrationBackup.cs" />
     <ProjectReference Include="../Yomori.Core/Yomori.Core.csproj" />
     <ProjectReference Include="../Yomori.Transport/Yomori.Transport.csproj" />
     <ProjectReference Include="../Yomori.Application/Yomori.Application.csproj" />

@@ -1,11 +1,9 @@
-using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
-using Yomori.Contracts;
 using Yomori.Models;
 using Yomori.Services;
-using Yomori.ViewModels;
+using Yomori.UseCases.Skydive;
 
 namespace Yomori.Views;
 
@@ -18,22 +16,18 @@ public sealed partial class SettingsPage
         tag.StartsWith(SkydiveRoute, StringComparison.Ordinal) ? tag[SkydiveRoute.Length..] :
         tag.StartsWith(LegacySkydiveRoute, StringComparison.Ordinal) ? tag[LegacySkydiveRoute.Length..] : null;
 
-    private ISkydivePage SkyPage => VM;
-    private SkydiveConfig SkyConfig => SkyPage.SkySettings;
+    private string? _skyHint;
+    private CodexAccount? _skyAccount;
+    private RdpChannel[] _skyChannels = [];
+    private SkydiveProfile? _skyProfile;
+    private bool _skySync, _skyActive, _skyStopping;
+    private int _skyEpoch;
+    private readonly DispatcherTimer _skyTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private CodexSessionCoordinator SkySession => VM.CodexSessions;
+    private SkydiveConfig SkyConfig => VM.SkySettings;
+    private bool SkyIdle => SkyConfig.Enabled && _skyActive && !_skyStopping && !SkySession.Busy && !SkySession.HeaderOwns && !SkySession.Blocked;
     private RdpChannel? SkySelectedChannel => SkyChannel.SelectedItem as RdpChannel;
     private string SkyEffortId => (SkyEffort.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
-    private bool SkyIdle => _skyActive && !_unloaded && !_skySaving && _skyOperation == null && !SkyPage.SkyBusy &&
-        _skyEditor != null && SkyPage.SkyBasis is { } basis && _skyEditor.Epoch == basis.Epoch && _skyEditor.Version == basis.Version;
-    private SkyEditorBasis? _skyEditor;
-    private SkydiveConfig _skyProfiles = new();
-    private SkydiveProfile? _skyProfile;
-    private CodexAccount? _skyAccount;
-    private string? _skyHint;
-    private bool _skySync, _skyActive, _skySaving, _skyDirty, _skyEngineDirty;
-    private CancellationTokenSource? _skyOperation;
-    private int _skyGeneration;
-    private int _voiceDeviceList;
-    private ToggleSwitch? _skySwitch;
 
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
@@ -45,7 +39,6 @@ public sealed partial class SettingsPage
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
-        App.Session.CancelPermissionReview();
         LeaveSkydive();
         base.OnNavigatedFrom(e);
     }
@@ -54,175 +47,183 @@ public sealed partial class SettingsPage
     {
         if (FindName("SkydiveNav") is ListViewItem item)
             item.Visibility = SkyConfig.Enabled ? Visibility.Visible : Visibility.Collapsed;
-        if (_skySwitch != null) SkySync(() =>
-        {
-            _skySwitch.IsEnabled = !_skySaving && SkyPage.SkyBasis != null;
-            _skySwitch.IsOn = SkyConfig.Enabled;
-        });
     }
 
-    private async void OnSkydiveEnabledToggled(object sender, RoutedEventArgs e)
+    private void OnSkydiveEnabledToggled(object sender, RoutedEventArgs e)
     {
-        if (sender is not ToggleSwitch toggle) return;
-        _skySwitch = toggle;
-        if (_skySync || _syncing || _unloaded || !IsLoaded || toggle.IsOn == SkyConfig.Enabled) return;
-        await SaveSkyAsync("sky-enabled", toggle.IsOn);
+        if (_syncing || _unloaded || sender is not ToggleSwitch toggle || toggle.IsOn == SkyConfig.Enabled) return;
+        var previous = SkyConfig;
+        var next = previous.Copy();
+        next.Enabled = toggle.IsOn;
+        if (!next.Enabled)
+        {
+            _skyHint = null;
+            LeaveSkydive();
+            App.MainWindow?.RevokeSkydive();
+        }
+        var id = Guid.NewGuid().ToString("N")[..12];
+        bool saved = VM.SaveSkydive(previous, next, id);
+        ShowSaveStatus(saved, id);
+        if (!saved)
+        {
+            var syncing = _syncing;
+            _syncing = true;
+            try { toggle.IsOn = SkyConfig.Enabled; }
+            finally { _syncing = syncing; }
+            return;
+        }
+        SyncSkydiveNav();
+        App.MainWindow?.RefreshSkydiveAccess();
     }
 
     private void InitializeSkydive()
     {
-        _skySwitch = FindName("SkyEnabledSwitch") as ToggleSwitch ?? _skySwitch;
-        Loaded += (_, _) =>
-        {
-            VM.PropertyChanged -= SkyChanged;
-            VM.PropertyChanged += SkyChanged;
-            SyncSkydiveNav();
-            if (_currentSection == "skydive") EnterSkydive();
-        };
-        Unloaded += (_, _) => VM.PropertyChanged -= SkyChanged;
         SkyChannel.DisplayMemberPath = nameof(RdpChannel.DisplayName);
-        SkyControlEnabled.Toggled += async (_, _) => await ToggleSkyAsync("sky-control", SkyControlEnabled);
-        SkyExternalEnabled.Toggled += async (_, _) => await ToggleSkyAsync("sky-external", SkyExternalEnabled);
-        SkyVoiceEnabled.Toggled += async (_, _) => await ToggleSkyAsync("sky-voice", SkyVoiceEnabled);
-        SkyRefreshInputs.Click += async (_, _) => await RefreshVoiceDevicesAsync();
-        SkyMicrophone.SelectionChanged += async (_, _) =>
+        void SaveControl(bool external)
+        {
+            if (_skySync) return;
+            var next = SkyConfig.Copy();
+            if (external) next.ExternalEnabled = next.ControlEnabled && SkyExternalEnabled.IsOn;
+            else
+            {
+                next.ControlEnabled = SkyControlEnabled.IsOn;
+                if (!next.ControlEnabled) next.ExternalEnabled = false;
+            }
+            if (SkyIdle && SkySession.Preview == null) SaveSkyConfig(next);
+            SkySync(() => { SkyControlEnabled.IsOn = SkyConfig.ControlEnabled; SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled; });
+            UpdateSky();
+        }
+        SkyControlEnabled.Toggled += (_, _) => SaveControl(false);
+        SkyExternalEnabled.Toggled += (_, _) => SaveControl(true);
+        SkyVoiceEnabled.Toggled += async (_, _) =>
+        {
+            if (_skySync || !_skyActive) return;
+            var next = SkyConfig.Copy();
+            next.VoiceEnabled = SkyVoiceEnabled.IsOn;
+            if (!SkyIdle || SkySession.Preview != null || !SaveSkyConfig(next))
+            {
+                SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
+                return;
+            }
+            await RefreshVoiceDevicesAsync();
+        };
+        SkyRefreshInputs.Click += async (_, _) =>
+        {
+            if (SkyIdle && SkySession.Preview == null) await RefreshVoiceDevicesAsync();
+        };
+        SkyMicrophone.SelectionChanged += (_, _) =>
         {
             if (_skySync || !SkyIdle || !SkyConfig.VoiceEnabled || SkyMicrophone.SelectedItem is not SkyAudioInput device) return;
-            await SaveSkyAsync("sky-device", name: device.Id);
+            var next = SkyConfig.Copy();
+            next.MicrophoneId = device.Id;
+            if (!SaveSkyConfig(next))
+            {
+                SkySync(() => SkyMicrophone.SelectedItem = (SkyMicrophone.ItemsSource as SkyAudioInput[])?.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId));
+                return;
+            }
+            SkyVoiceStatus.Text = device.Line ? "已选择声卡线路输入，可能包含硬件混音。请确认接线与声卡路由。当前未采集。" :
+                "已记住设备。当前没有采集声音。";
         };
-        SkySaveEngine.Click += async (_, _) =>
+        SkySaveEngine.Click += (_, _) =>
         {
-            if (!SkyIdle) return;
-            var model = SkyRealtimeModel.Text.Trim();
-            try { SkydiveEngine.Validate(model, SkyEffortId); }
+            if (!SkyIdle || SkySession.Preview != null) return;
+            var next = SkyConfig.Copy();
+            next.RealtimeModel = SkyRealtimeModel.Text.Trim();
+            next.ReasoningEffort = SkyEffortId;
+            try { SkydiveEngine.Validate(next.RealtimeModel, next.ReasoningEffort); }
             catch (CodexFailure ex)
             {
-                if (FailureLog.HandledRouteTraceEnabled)
-                    FailureLog.Write("catch-route.normal.sky.settings-engine-validation.a5becab7", handledRoute: true);
+                FailureLog.Write("sky.settings-invalid", code: (int)CodexIssue.EngineModel, level: FailureLog.Level.Warning);
                 SkyEngineStatus.Text = ex.Message;
                 return;
             }
-            if (await SaveSkyAsync("sky-engine", name: model + ":" + SkyEffortId))
-                SkyEngineStatus.Text = "连接设置已保存。";
+            SkyEngineStatus.Text = SaveSkyConfig(next) ? "连接设置已保存。" : "保存失败，仍使用原设置。";
         };
-        SkyLogin.Click += async (_, _) => await SkyAccountOperationAsync(SkyAccountAction.Login);
-        SkyLogout.Click += async (_, _) => await SkyAccountOperationAsync(SkyAccountAction.Logout);
-        SkyCheck.Click += async (_, _) => await SkyAccountOperationAsync(_skyAccount == null ? SkyAccountAction.Query : SkyAccountAction.Check);
-        SkyProfiles.SelectionChanged += async (_, _) =>
+        SkyLogin.Click += (_, _) => SkyAccountAction(SkyAction.Login);
+        SkyLogout.Click += (_, _) => SkyAccountAction(SkyAction.Logout);
+        SkyCheck.Click += (_, _) => SkyAccountAction(SkyAction.Check);
+        SkyProfiles.SelectionChanged += (_, _) =>
         {
-            if (_skySync || !SkyIdle || SkyProfiles.SelectedItem is not SkydiveProfile next || next.Id == _skyProfile?.Id) return;
+            if (_skySync || !_skyActive || SkyProfiles.SelectedItem is not SkydiveProfile next || next.Id == _skyProfile?.Id) return;
             SkySync(() => SkyProfiles.SelectedItem = _skyProfile);
-            if (await SkyDiscardAsync()) LoadSkyProfile(next);
+            RequestSkySwitch(next.Name, () => LoadSkyProfile(next));
         };
-        SkyNew.Click += async (_, _) => { if (SkyIdle && await SkyDiscardAsync()) LoadSkyProfile(null, SkySelectedChannel?.Id); };
-        SkyDelete.Click += async (_, _) =>
+        SkyNew.Click += (_, _) => RequestSkySwitch("新配置", () => LoadSkyProfile(null, SkySelectedChannel?.Id));
+        SkyDelete.Click += (_, _) =>
         {
-            if (!SkyIdle || _skyProfile is not { } item || !await SkyConfirmAsync($"删除「{item.Name}」及其常用指令？", "删除")) return;
-            await SaveSkyAsync("sky-profile", name: JsonSerializer.Serialize(new SkyProfileEdit(item.Id, null)));
+            if (_skyProfile is not { } profile || !SkyIdle) return;
+            ConfirmSkyChange($"删除配置「{profile.Name}」及其常用指令？", "删除", () =>
+            {
+                var next = SkyConfig.Copy();
+                next.Profiles.RemoveAll(p => p.Id == profile.Id);
+                if (next.DriveProfileId == profile.Id) next.DriveProfileId = "";
+                if (SaveSkyConfig(next)) LoadSkyProfile(null, profile.ChannelId);
+            });
         };
         SkyChannel.SelectionChanged += (_, _) =>
         {
-            if (!_skySync) EndLocalSky();
             if (_skySync || !SkyIdle) return;
+            ClearSkyPreview(clearList: true);
             SkyTask.Text = "";
-            SkyEditStatus.Text = "请核对目标通道并重新填写指令。";
-            SkyEditChanged();
+            SkyEditStatus.Text = "请核对目标通道，保存配置后可重复使用。";
+            UpdateSky();
         };
-        SkySave.Click += async (_, _) => await SaveSkyProfileAsync(SkyTask.Text.Trim());
-        SkyForget.Click += async (_, _) => await SaveSkyProfileAsync("");
-        SkyName.TextChanged += (_, _) => SkyEditChanged();
-        SkyExe.TextChanged += (_, _) => SkyEditChanged();
-        SkyTask.TextChanged += (_, _) => SkyEditChanged();
-        SkyStrategy.SelectionChanged += (_, _) => SkyEditChanged();
-        SkyHorizontal.ValueChanged += (_, _) => SkyEditChanged();
-        SkyVertical.ValueChanged += (_, _) => SkyEditChanged();
-        SkyInvert.Toggled += (_, _) => SkyEditChanged();
-        SkyRealtimeModel.TextChanged += (_, _) => SkyEditChanged(true);
-        SkyEffort.SelectionChanged += (_, _) => SkyEditChanged(true);
-        WireLocalSky();
-        SkyStop.Click += (_, _) => { EndLocalSky(); _skyOperation?.Cancel(); SkyPage.StopSky(); };
-        SkyReload.Click += async (_, _) =>
+        SkySave.Click += (_, _) => SaveSkyProfile(SkyTask.Text.Trim());
+        SkyUseExe.Click += (_, _) => { if (_skyWindow != null) SkyExe.Text = _skyWindow.Exe; };
+        SkyForget.Click += (_, _) => SaveSkyProfile("");
+        SkyRefresh.Click += (_, _) => BeginSky(SkyAction.List);
+        SkyWindows.SelectionChanged += (_, _) => SelectSkyWindow();
+        SkyPreview.Click += (_, _) => BeginSky(SkyAction.Preview);
+        SkyTask.TextChanged += (_, _) => { if (!_skySync && _skyActive) UpdateSky(); };
+        SkyTestEnabled.Toggled += (_, _) =>
         {
-            if ((_skyDirty || _skyEngineDirty) && !await SkyConfirmAsync("重新读取将丢弃未保存的窗口和模型设置。", "重新读取")) return;
-            await ReloadSkyAsync();
-        };
-        SkyOpenSurface.Click += async (_, _) =>
-        {
-            if (!SkyIdle || SkySelectedChannel is not { } channel) return;
-            if (_skyDirty || _skyEngineDirty) { SkyResult.Text = "请先保存修改，或重新读取配置。"; return; }
-            EndLocalSky();
-            int generation = _skyGeneration;
-            try { await SkyPage.OpenSkyGraphicsAsync(channel.Id); }
-            catch (Exception error)
+            if (!_skyActive) return;
+            if (SkyTestEnabled.IsOn && (!SkyIdle || !SkySession.CanTest || VM.IsSurfaceInputLocked(SkySelectedChannel?.Id)))
             {
-                if (_skyActive && generation == _skyGeneration)
-                {
-                    FailureLog.Write("sky.settings-open-graphics", code: error.HResult, localOnly: true, coalesce: true);
-                    SkyResult.Text = "无法打开画面，请检查通道和后台图形授权。";
-                }
+                SkyTestEnabled.IsOn = false;
+                SkyResult.Text = "请解除本通道手动输入锁，并重新预览同次构建的专用测试窗口。";
             }
+            UpdateSky();
         };
-    }
-
-    private void SkyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
-    {
-        if (_unloaded || e.PropertyName is not (nameof(ISkydivePage.SkyBasis) or nameof(ISkydivePage.SkyBusy))) return;
-        SyncSkydiveNav();
-        if (!_skyActive) return;
-        if (_skyLocal != null && !LocalSkyCurrent(_skyLocal)) EndLocalSky();
-        if (!_skySaving && !SkyIdle && _skyEditor != null &&
-            (SkyPage.SkyBasis?.Epoch != _skyEditor.Epoch || SkyPage.SkyBasis?.Version != _skyEditor.Version))
+        SkyTestStart.Click += (_, _) => { if (SkyTestEnabled.IsOn && SkyTestStart.IsEnabled) BeginSky(SkyAction.Test); };
+        SkyStop.Click += (_, _) => StopSky("已停止。请重新预览后再开始。");
+        SkyCancelChange.Click += (_, _) => HideSkyChange();
+        SkyConfirmChange.Click += (_, _) =>
         {
-            _skyOperation?.Cancel();
-            _skyAccount = null;
-            SkyAccount.Text = "后台或配置已变化，请重新读取后核对。";
-            SkyResult.Text = "已保留当前草稿，暂停提交。";
-        }
-        UpdateSky();
+            var change = _skyChange;
+            HideSkyChange();
+            if (change != null) StopSky("", change);
+        };
+        _skyTimer.Tick += (_, _) => WatchSkyTarget();
     }
 
-    private void SkyEditChanged(bool engine = false)
+    private int _voiceDeviceList;
+    private async Task RefreshVoiceDevicesAsync()
     {
-        if (_skySync || !_skyActive || _unloaded) return;
-        if (engine) _skyEngineDirty = true; else _skyDirty = true;
-        SkyPage.SkyDraft(_skyDirty || _skyEngineDirty);
-        UpdateSky();
-    }
-
-    private async Task<bool> SkyConfirmAsync(string text, string button)
-    {
-        int generation = _skyGeneration;
-        var basis = SkyPage.SkyBasis;
+        int request = ++_voiceDeviceList;
+        SkyRefreshInputs.Visibility = SkyMicrophone.Visibility = SkyConfig.VoiceEnabled ? Visibility.Visible : Visibility.Collapsed;
+        SkySync(() => SkyMicrophone.ItemsSource = null);
+        SkyVoiceStatus.Text = SkyConfig.VoiceEnabled ? "正在列出主控录音设备…" : "语音已关闭，开启后可在连接中点麦克风。";
+        if (!SkyConfig.VoiceEnabled) return;
         try
         {
-            var dialog = new ContentDialog { XamlRoot = XamlRoot, Title = "Skydive", Content = text,
-                PrimaryButtonText = button, CloseButtonText = "取消", DefaultButton = ContentDialogButton.Close };
-            return await dialog.ShowAsync() == ContentDialogResult.Primary && _skyActive && !_unloaded &&
-                generation == _skyGeneration && basis != null && basis == SkyPage.SkyBasis;
+            var items = await SkydiveMicrophone.ListAsync();
+            if (!_skyActive || request != _voiceDeviceList || !SkyConfig.VoiceEnabled) return;
+            var chosen = items.FirstOrDefault(x => x.Id == SkyConfig.MicrophoneId);
+            SkySync(() => { SkyMicrophone.ItemsSource = items; SkyMicrophone.SelectedItem = chosen; });
+            SkyVoiceStatus.Text = items.Length == 0 ? "没有可用的录音输入，请检查设备后刷新。文字模式仍可使用。" :
+                chosen?.Line == true ? "已选择声卡线路输入，可能包含硬件混音。请确认接线和声卡路由。" :
+                chosen != null ? "只有本轮授权并点亮麦克风才会发送声音。" :
+                SkyConfig.MicrophoneId.Length != 0 ? "上次设备不可用，请重新选择。不会自动改用其他设备。" :
+                items.Any(x => x.Line && (x.SystemDefault || x.Communications)) ? "默认设备包含声卡线路输入，可能含硬件混音。请在上方手动选择。" :
+                "请选择录音设备。未指定时只会尝试通讯默认麦克风。";
         }
-        catch (Exception error)
+        catch (Exception)
         {
-            if (_skyActive && !_unloaded && generation == _skyGeneration && error is not OperationCanceledException)
-                FailureLog.Write("sky.settings-confirm-dialog", code: error.HResult, localOnly: true, coalesce: true);
-            return false;
+            FailureLog.Write("sky.mic-list", code: 1, level: FailureLog.Level.Warning, localOnly: true);
+            if (_skyActive && request == _voiceDeviceList) SkyVoiceStatus.Text = "无法读取麦克风列表，请检查系统权限和同版本组件。";
         }
     }
-
-    private Task<bool> SkyDiscardAsync() => _skyDirty ? SkyConfirmAsync("切换配置将丢弃当前窗口草稿。", "切换") : Task.FromResult(true);
-
-    private async Task ToggleSkyAsync(string key, ToggleSwitch toggle)
-    {
-        if (_skySync || !_skyActive) return;
-        if (SkyIdle) await SaveSkyAsync(key, toggle.IsOn);
-        else SyncSkySwitches();
-    }
-
-    private void SyncSkySwitches() => SkySync(() =>
-    {
-        SkyControlEnabled.IsOn = SkyConfig.ControlEnabled;
-        SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled;
-        SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled;
-    });
 
     private void SkySync(Action set)
     {
@@ -231,87 +232,47 @@ public sealed partial class SettingsPage
         try { set(); } finally { _skySync = previous; }
     }
 
-    private void EnterSkydive()
+    private async void EnterSkydive()
     {
-        if (_skyActive || _unloaded || !SkyConfig.Enabled) return;
+        if (!SkyConfig.Enabled || _skyActive || _unloaded) return;
         _skyActive = true;
-        _ = ReloadSkyAsync();
+        int epoch = ++_skyEpoch;
+        _skyStopping = true;
+        UpdateSky();
+        await SkySession.Settled;
+        if (!SkyConfig.Enabled || !_skyActive || epoch != _skyEpoch) return;
+        _skyChannels = VM.SkyChannels.Where(c => c != null && RdpTargets.IsLocal(c.Host)).ToArray();
+        SkySync(() => { SkyControlEnabled.IsOn = SkyConfig.ControlEnabled; SkyExternalEnabled.IsOn = SkyConfig.ExternalEnabled; });
+        SkySync(() => SkyVoiceEnabled.IsOn = SkyConfig.VoiceEnabled);
+        _ = RefreshVoiceDevicesAsync();
+        SkyRealtimeModel.Text = SkyConfig.RealtimeModel;
+        SkyEffort.SelectedItem = SkyEffort.Items.OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag as string == SkyConfig.ReasoningEffort);
+        SkyEngineStatus.Text = "顶部启动使用已保存的模型和推理强度。";
+        SkySync(() => SkyChannel.ItemsSource = _skyChannels);
+        _skyStopping = false;
+        var hint = _skyHint;
+        _skyHint = null;
+        var matches = SkyConfig.Profiles.Where(p => hint == null || SameSkyChannel(p.ChannelId, hint)).ToArray();
+        LoadSkyProfile(matches.FirstOrDefault(p => p.Id == SkyConfig.DriveProfileId) ?? (matches.Length == 1 ? matches[0] : null), hint);
+        if (matches.Length > 1 && _skyProfile == null) SkyEditStatus.Text = "有多份窗口配置，请从上方列表选择，或填写新配置。";
+        _skyTimer.Start();
+        SkyAccountAction(SkyAction.Restore);
     }
 
     private void LeaveSkydive()
     {
         if (!_skyActive) return;
         _skyActive = false;
-        EndLocalSky();
-        ++_skyGeneration;
         ++_voiceDeviceList;
-        _skyOperation?.Cancel();
-        _skyOperation = null;
+        ++_skyEpoch;
+        _skyTimer.Stop();
+        if (!SkySession.HeaderOwns) _ = SkySession.StopAsync();
         _skyAccount = null;
-        _skyEditor = null;
-        _skyProfiles = new();
-        _skyProfile = null;
-        SkyPage.SkyDraft(false);
-        _skyEngineDirty = _skyDirty = false;
+        _skyAction = SkyAction.None;
+        HideSkyChange();
         SkyLiveBar.Visibility = Visibility.Collapsed;
         SkyTask.Text = SkyAccount.Text = "";
-        SkyProfiles.ItemsSource = SkyChannel.ItemsSource = null;
-    }
-
-    private async Task ReloadSkyAsync()
-    {
-        if (!_skyActive || _skyOperation != null || _skySaving || SkyPage.SkyBasis is not { } basis) return;
-        EndLocalSky();
-        int generation = ++_skyGeneration;
-        var timeout = TimeSpan.FromSeconds(25);
-        long deadline = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
-        using var cancel = new CancellationTokenSource(timeout);
-        _skyOperation = cancel;
-        _skyAccount = null;
-        UpdateSky();
-        try
-        {
-            var profiles = await SkyPage.ReadSkyProfilesAsync(basis, cancel.Token);
-            if (!_skyActive || generation != _skyGeneration || cancel.IsCancellationRequested) return;
-            _skyEditor = basis;
-            _skyProfiles = profiles;
-            SyncSkySwitches();
-            SyncSkyEngine();
-            SkySync(() => SkyChannel.ItemsSource = SkyPage.SkyChannels);
-            var hint = _skyHint;
-            _skyHint = null;
-            var matches = profiles.Profiles.Where(p => hint == null || SameSkyChannel(p.ChannelId, hint)).ToArray();
-            LoadSkyProfile(matches.FirstOrDefault(p => p.Id == profiles.DriveProfileId) ?? (matches.Length == 1 ? matches[0] : null), hint);
-            SkyResult.Text = "";
-            _ = RefreshVoiceDevicesAsync();
-        }
-        catch (Exception error)
-        {
-            if (generation == _skyGeneration)
-            {
-                // Stop and the read deadline share this source. Suppress early, locally requested cancellation.
-                if (error is not OperationCanceledException || !cancel.IsCancellationRequested || Environment.TickCount64 >= deadline)
-                    FailureLog.Write("sky.settings-reload", code: error.HResult, localOnly: true, coalesce: true);
-                SkyResult.Text = "未能完整读取窗口配置，请检查后台并重新读取。";
-            }
-            return;
-        }
-        finally
-        {
-            if (generation == _skyGeneration) { _skyOperation = null; UpdateSky(); }
-        }
-        if (_skyActive && generation == _skyGeneration) await SkyAccountOperationAsync(SkyAccountAction.Query);
-    }
-
-    private void SyncSkyEngine()
-    {
-        SkySync(() =>
-        {
-            SkyRealtimeModel.Text = SkyConfig.RealtimeModel;
-            SkyEffort.SelectedItem = SkyEffort.Items.OfType<ComboBoxItem>().FirstOrDefault(item => item.Tag as string == SkyConfig.ReasoningEffort);
-        });
-        _skyEngineDirty = false;
-        SkyPage.SkyDraft(_skyDirty);
+        ResetSkyVisuals(clearList: true);
     }
 
     private string SkyCurrentTemplate => _skyProfile?.TemplateFor(SkySelectedChannel?.Id) ?? "";
@@ -320,13 +281,11 @@ public sealed partial class SettingsPage
 
     private void LoadSkyProfile(SkydiveProfile? profile, string? hint = null)
     {
-        EndLocalSky();
-        _skyDirty = false;
-        SkyPage.SkyDraft(_skyEngineDirty);
+        ClearSkyPreview(clearList: true);
         _skyProfile = profile;
         SkySync(() =>
         {
-            SkyProfiles.ItemsSource = _skyProfiles.Profiles.OrderByDescending(p => hint != null && SameSkyChannel(p.ChannelId, hint)).ToArray();
+            SkyProfiles.ItemsSource = SkyConfig.Profiles.OrderByDescending(p => hint != null && SameSkyChannel(p.ChannelId, hint)).ToArray();
             SkyProfiles.SelectedItem = profile;
             SkyName.Text = profile?.Name ?? "";
             SkyExe.Text = profile?.ProcessExe ?? "";
@@ -335,23 +294,33 @@ public sealed partial class SettingsPage
             SkyVertical.Value = profile?.Vertical ?? 100;
             SkyInvert.IsOn = profile?.Invert == true;
             string channel = profile?.ChannelId ?? hint ?? "";
-            SkyChannel.SelectedItem = SkyPage.SkyChannels.FirstOrDefault(c => SameSkyChannel(c.Id, channel));
+            SkyChannel.SelectedItem = _skyChannels.FirstOrDefault(c => SameSkyChannel(c.Id, channel));
             SkyTask.Text = SkyCurrentTemplate;
         });
         SkyEditStatus.Text = profile != null && SkySelectedChannel == null ? "原通道已不存在或不是本机通道，请重新选择。" :
-            profile != null && profile.Id == _skyProfiles.DriveProfileId ? "共享前需要再次确认本次指令和权限。" : "保存后可在开始共享前选择是否使用本次指令。";
+            profile != null && profile.Id == SkyConfig.DriveProfileId ? "悬浮岛正在使用此配置。" : "选择配置后，点击保存才会用于悬浮岛。";
         UpdateSky();
     }
 
-
-    private async Task SaveSkyProfileAsync(string template)
+    private bool SaveSkyConfig(SkydiveConfig next)
     {
-        if (!SkyIdle) return;
-        if (template.Length > 800 || template.Any(char.IsControl)) { SkyEditStatus.Text = "实时任务最多 800 字，请移除换行等控制字符。"; return; }
+        if (!SkyConfig.Enabled || !_skyActive || !next.Enabled) return false;
+        var previous = SkyConfig;
+        var id = Guid.NewGuid().ToString("N")[..12];
+        bool saved = VM.SaveSkydive(previous, next, id);
+        ShowSaveStatus(saved, id);
+        if (!saved) SkyEditStatus.Text = "保存失败，原配置已恢复。请重试。";
+        return saved;
+    }
+
+    private void SaveSkyProfile(string template)
+    {
+        if (!SkyIdle || SkySession.Preview != null) return;
+        if (template.Length > 800) { SkyEditStatus.Text = "实时任务最多 800 字，请缩短指令。"; return; }
         var name = SkyName.Text.Trim();
         var exe = SkyExe.Text.Trim();
         if (SkySelectedChannel is not { } channel) { SkyEditStatus.Text = "请先选择所属通道。"; return; }
-        if (name.Length == 0 || _skyProfiles.Profiles.Any(p => p.Id != _skyProfile?.Id && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
+        if (name.Length == 0 || SkyConfig.Profiles.Any(p => p.Id != _skyProfile?.Id && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)))
         { SkyEditStatus.Text = "请填写未使用的配置名称。"; return; }
         if (exe.Length != 0 && !SkydiveConfig.ValidExe(exe)) { SkyEditStatus.Text = "请填写进程名（如 game.exe），不要填写路径。"; return; }
         if (SkyHorizontal.Value is not (>= 10 and <= 200) || SkyVertical.Value is not (>= 10 and <= 200))
@@ -365,9 +334,23 @@ public sealed partial class SettingsPage
             Horizontal = (int)SkyHorizontal.Value, Vertical = (int)SkyVertical.Value, Invert = SkyInvert.IsOn,
             InstructionTemplate = template
         };
-        var value = new SkyWindowProfile(profile.Id, profile.Name, profile.ChannelId, profile.ProcessExe, profile.Strategy,
-            profile.Horizontal, profile.Vertical, profile.Invert, profile.InstructionTemplate);
-        await SaveSkyAsync("sky-profile", name: JsonSerializer.Serialize(new SkyProfileEdit(profile.Id, value)), select: profile.Id);
+        var next = SkyConfig.Copy();
+        if (template.Length > 0) next.DriveProfileId = profile.Id;
+        else if (next.DriveProfileId == profile.Id) next.DriveProfileId = "";
+        int index = next.Profiles.FindIndex(p => p.Id == profile.Id);
+        if (index < 0) next.Profiles.Add(profile); else next.Profiles[index] = profile;
+        if (!SaveSkyConfig(next)) return;
+        _skyProfile = next.Profiles.First(p => p.Id == profile.Id);
+        SkySync(() =>
+        {
+            SkyProfiles.ItemsSource = next.Profiles.ToArray();
+            SkyProfiles.SelectedItem = _skyProfile;
+            SkyName.Text = name;
+            SkyExe.Text = exe;
+            if (template == "") SkyTask.Text = "";
+        });
+        SkyEditStatus.Text = template.Length > 0 ? "已保存，顶部 Skydive 将使用此任务。" : "此配置没有指令，不会用于启动。";
+        UpdateSky();
     }
 
     internal static string MaskSkyAccount(CodexAccount account)
@@ -376,4 +359,59 @@ public sealed partial class SettingsPage
         return id.Length < 5 ? "***" : $"{id[0]}***{id[^2..]}";
     }
 
+    private void SkyAccountAction(SkyAction action)
+    {
+        if (action == SkyAction.Logout && SkySession.Preview != null)
+            ConfirmSkyChange("停止当前窗口并注销所有窗口共用的账号？", "停止并注销", () => BeginSky(action));
+        else BeginSky(action);
+    }
+
+    private async Task ReadSkyAccountAsync(SkyAction action, CancellationToken ct)
+    {
+        var previous = _skyAccount;
+        if (action == SkyAction.Logout) SkyTask.Text = "";
+        _skyAccount = null;
+        SkyAccount.Text = action switch
+        {
+            SkyAction.Login => "正在登录，请在浏览器中完成授权。",
+            SkyAction.Logout => "正在注销 Yomori 专用账号…",
+            _ => "正在检查已保存的登录状态…"
+        };
+        using var client = await SkySession.ConnectAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (action == SkyAction.Logout)
+        {
+            if (previous == null) throw new CodexFailure("请先确认要注销的账号。", CodexIssue.Account);
+            await client.LogoutAsync(previous, ct);
+            ct.ThrowIfCancellationRequested();
+            SkyAccount.Text = "已注销 Yomori 专用账号。";
+            return;
+        }
+        var account = action == SkyAction.Login
+            ? await client.LoginAsync(uri => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true }), ct)
+            : await client.AccountAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (account == null)
+        {
+            SkyAccount.Text = $"[SKY-{(int)CodexIssue.Account}] " + (previous == null ? "尚未登录。登录一次即可在多个窗口间切换。" : "登录已失效，请重新登录。");
+            return;
+        }
+        if (previous != null && previous.Identity != account.Identity)
+            throw new CodexFailure("账号已变化，请重新核对专用登录。", CodexIssue.AccountChanged);
+        if (previous != null && previous.Workspace != account.Workspace)
+            throw new CodexFailure("登录工作区已变化，请重新核对专用登录。", CodexIssue.Workspace);
+        _skyAccount = account;
+        SkyAccount.Text = $"已登录 ChatGPT · {MaskSkyAccount(account)}";
+        if (action != SkyAction.Check) return;
+        account.RequireWorkspace();
+        var engine = new SkydiveEngine(account.Workspace!, SkyRealtimeModel.Text.Trim(), SkyEffortId);
+        SkydiveEngine.Validate(engine.Model, engine.Effort);
+        void Check()
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!_skyActive || _skyAccount != account || SkySession.HeaderOwns || _skyAction != SkyAction.Check ||
+                engine.Model != SkyRealtimeModel.Text.Trim() || engine.Effort != SkyEffortId) throw SkyReceipt.Invalid();
+        }
+        await SkySession.CheckMediaAsync(client, account, engine, Check, text => SkyAccount.Text = text, ct);
+    }
 }

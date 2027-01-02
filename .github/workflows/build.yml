@@ -42,9 +42,6 @@ on:
       artifact_name:
         description: 上传的 artifact 名（供调用方下载）
         value: ${{ jobs.package.outputs.artifact_name }}
-      artifact_id:
-        description: 本次 app-package 的制品 ID
-        value: ${{ jobs.package.outputs.artifact_id }}
       # ⚠️ 少了这一条，调用方拿到的 setup_name 就是空字符串（job 级 output 不会自动透出）
       setup_name:
         description: 安装程序文件名（setup.exe；与绿色版 ZIP 一起上传）
@@ -74,7 +71,6 @@ jobs:
       - name: 下载并验证共享 FreeRDP 桥接
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw '原生层提交与本次运行不一致' }
           ./winui3/tools/stage_shared_rdp.ps1 -OutDir native-out
 
       - name: 上传原生层产物
@@ -103,7 +99,6 @@ jobs:
       zip_name: ${{ steps.pack.outputs.zip_name }}
       setup_name: ${{ steps.setup.outputs.setup_name }}
       artifact_name: app-package
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       # 版本号兜底要从已有的正式版 tag（vX.Y.Z）推算，所以这份 checkout 必须带全量 tag：
       # 默认 fetch-depth 1 是不取 tag 的，`git tag` 会返回空 → 又退回写死的号。
@@ -118,9 +113,6 @@ jobs:
       - name: 校验 CI 与打包静态约定
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw '桌面提交与本次运行不一致' }
-          python -B winui3/tests/test_original_delivery.py
-          if ($LASTEXITCODE) { throw '原版 WinUI 交付边界回归失败' }
           ./winui3/tests/verify_skydive_payloads.ps1
           python winui3/tests/verify_packaging.py
           if ($LASTEXITCODE -ne 0) { throw 'CI 与打包静态回归失败' }
@@ -262,14 +254,6 @@ jobs:
           if ($LASTEXITCODE) { throw 'Skydive native build' }
           python -B winui3/tests/skydive_encoder_smoke.py sky-native/Release/YomoriSkydive.dll --allow-missing-hardware
           if ($LASTEXITCODE) { throw 'Skydive native encoding regression' }
-          dotnet run --project winui3/tests/WebCaptureEncoderChecks -c Release -- --native sky-native/Release/YomoriSkydive.dll --allow-missing-hardware | Tee-Object -Variable windowEncoding
-          if ($LASTEXITCODE) { throw '单窗口编码器验证失败' }
-          if ($windowEncoding -match '^WebCaptureEncoderChecks SKIP native hardware,') {
-            Write-Host '::warning::缺少 D3D11 视频设备或 H.264 硬件编码器，未验证单窗口硬件编码。'
-            '单窗口硬件编码 SKIP（无可用硬件）' >> $env:GITHUB_STEP_SUMMARY
-          } elseif ($windowEncoding -match '^WebCaptureEncoderChecks PASS native ') {
-            '单窗口硬件编码 PASS' >> $env:GITHUB_STEP_SUMMARY
-          } else { throw '缺少单窗口硬件编码检查结果' }
           rustup toolchain install 1.95.0 --profile minimal --no-self-update
           if ($LASTEXITCODE) { throw 'Skydive toolchain' }
           $manifest = 'winui3/skydive-rs/Cargo.toml'
@@ -339,27 +323,11 @@ jobs:
           }
           Copy-Item -LiteralPath $env:YOMORI_SKY_PEER_PATH, 'sky-native/Release/YomoriSkydive.dll', 'Skydive-NOTICES.txt' -Destination ci-build -ErrorAction Stop
 
-      - name: 验证 RDP Wrapper 嵌入清单和首次部署目录权限
+      - name: 验证 RDP Wrapper 首次部署目录权限
         shell: pwsh
         run: |
-          $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path 'ci-build/Yomori.Shared.Windows.dll').Path)
+          $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path 'ci-build/Yomori.dll').Path)
           $wrapper = $assembly.GetType('Yomori.Services.RdpBundledWrapper', $true)
-          if ($wrapper.Assembly -ne $assembly -or $assembly.GetName().Name -cne 'Yomori.Shared.Windows') {
-            throw 'RdpBundledWrapper 不属于 Yomori.Shared.Windows'
-          }
-          $stream = $wrapper.Assembly.GetManifestResourceStream('Yomori.RdpWrapper.manifest.json')
-          if (!$stream) { throw 'RDP Wrapper 内嵌清单缺失' }
-          try {
-            $embeddedHash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
-          } finally {
-            $stream.Dispose()
-          }
-          $source = Join-Path $env:RdpWrapperPackageDir 'manifest.json'
-          $deployed = 'ci-build/rdp-wrapper/manifest.json'
-          if ($embeddedHash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -or
-              $embeddedHash -ne (Get-FileHash -LiteralPath $deployed -Algorithm SHA256).Hash) {
-            throw 'RDP Wrapper 内嵌清单与本次构建或部署清单不一致'
-          }
           $prepare = $wrapper.GetMethod('PrepareDirectory', [Reflection.BindingFlags]'NonPublic, Static').CreateDelegate([Action[string, bool]])
           $scratch = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ('rdp-wrapper-acl-' + [guid]::NewGuid().ToString('N')))).FullName
           $existing = Join-Path $scratch 'existing'
@@ -517,23 +485,17 @@ jobs:
           }
           Get-ChildItem $targets | Select-Object FullName, Length
 
-      - uses: ./.github/actions/remote-web-checks
-
-      - name: 构建同版本工作区后端、命令行客户端、WebBridge 和 Web
+      - name: 构建同版本工作区后端与命令行客户端
         shell: pwsh
         run: |
           $self = '${{ inputs.self_contained }}'
-          foreach ($item in @(@('Host', 'server'), @('Control', 'client'), @('WebBridge', 'webbridge'), @('Web', 'web'))) {
+          foreach ($item in @(@('Host', 'server'), @('Control', 'client'))) {
             $project = "Yomori.$($item[0])"
             $out = "ci-backend/$($item[1])"
-            # 单文件发布会推断被引用的 WebBridge 自包含，显式传递同一发布模式。
-            dotnet publish "winui3/src/$project/$project.csproj" -c Release -r win-x64 --self-contained $self -p:PublishSelfContained=$self -o $out `
+            dotnet publish "winui3/src/$project/$project.csproj" -c Release -r win-x64 --self-contained $self -o $out `
               -p:Version=${{ steps.ver.outputs.version }} -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None
             if ($LASTEXITCODE -ne 0 -or !(Test-Path "$out/$project.exe")) { throw "$project 构建失败" }
           }
-          python -B winui3/tests/test_modular_host_delivery.py --backend ci-backend
-          if ($LASTEXITCODE) { throw '独立 Host 与 Control 发布目录验证失败' }
-
       - name: 打包主控和会话代理
         id: pack
         shell: pwsh
@@ -547,7 +509,6 @@ jobs:
             'winui3/tools/package_release.py',
             '--build-dir', 'ci-build',
             '--backend-dir', 'ci-backend',
-            '--web-dist', 'web/remote-client/dist',
             '--assets', 'assets',
             # Rust 代理是默认实现，必需（package_release.py 把 --agent-rust-dir 定为 required）
             '--agent-rust-dir', 'winui3/agent-rs/target/release',
@@ -614,27 +575,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '编译器模板清单补丁失败（见上一行输出）' }
           "inno_dir=$work" >> $env:GITHUB_OUTPUT
         id: inno
-
-      - name: 回归安装器工作区 Web 文件清单
-        shell: pwsh
-        env:
-          INNO_DIR: ${{ steps.inno.outputs.inno_dir }}
-        run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'installer-workspace-web'
-          $iscc = Join-Path $env:INNO_DIR 'ISCC.exe'
-          python -X utf8 -B winui3/tests/check_installer_workspace_web.py $iscc $archive
-          if ($LASTEXITCODE -ne 0) { throw "安装器工作区 Web 回归失败（exit $LASTEXITCODE）" }
-
-      - name: 归档安装器回归报告（不上传合成安装包）
-        if: ${{ !cancelled() && steps.inno.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: installer-workspace-web-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/installer-workspace-web/summary.json
-            ${{ runner.temp }}/installer-workspace-web/*/result.json
-          retention-days: ${{ inputs.retention_days }}
-          if-no-files-found: error
 
       # 装版之前再核一遍"真的是自包含"。
       # package_release.py 已经查过 runtimeconfig，这里查的是**发布步骤本身有没有跑成** ——
@@ -710,7 +650,6 @@ jobs:
           $isccArgs = @(
             'winui3/tools/installer.iss',
             "/DMyAppVersion=${{ steps.ver.outputs.version }}",
-            "/DVerifyOriginalDesktop=1",
             "/DSrcDir=$(Join-Path $env:GITHUB_WORKSPACE 'dist\app')",
             "/DOutDir=$(Join-Path $env:GITHUB_WORKSPACE 'dist')",
             "/DIconFile=$(Join-Path $env:GITHUB_WORKSPACE 'assets\icon.ico')",
@@ -747,10 +686,6 @@ jobs:
         timeout-minutes: 10
         run: |
           $setup = Join-Path $env:GITHUB_WORKSPACE 'dist/${{ steps.setup.outputs.setup_name }}'
-          $version = '${{ steps.ver.outputs.version }}'
-          if ([Diagnostics.FileVersionInfo]::GetVersionInfo($setup).ProductVersion -cne $version) {
-            throw '安装包产品版本与本次构建不符'
-          }
           $app = Join-Path $env:RUNNER_TEMP 'Yomori 自选安装目录'
           $model = Join-Path $app 'assets/task-log-model'
           $exe = Join-Path $app 'Yomori.exe'
@@ -786,11 +721,7 @@ jobs:
             if (Test-Path -LiteralPath $model) { throw "安装验证 $case 发现随包模型目录" }
             ./winui3/tools/stage_shared_rdp.ps1 -VerifyDir $app -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json' -VerifyVcRuntime
             Write-Host "安装验证 $case：核对核心程序集和依赖清单"
-            ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyDir $app `
-                -Version $version -HeadSha $env:GITHUB_SHA -SelfContained:([bool]::Parse('${{ inputs.self_contained }}'))
-            if (!(Select-String -LiteralPath $log -Pattern 'install\.deploy-agent exit=(0|4)\b' -Quiet)) {
-              throw "安装验证 $case 未确认代理已部署"
-            }
+            ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyDir $app
           }
 
           if (Test-Path -LiteralPath $defaultExe) { throw '安装验证需要干净的默认目录' }
@@ -824,9 +755,6 @@ jobs:
             }
             Write-Host "安装目录独立后端 PID=$($backend.Id) tray=$($snapshot.TrayInstalled)"
             Install-AndVerify 'busy-host' -expectedExitCode 7
-            $alternate = Join-Path $env:RUNNER_TEMP 'Yomori 跨目录测试'
-            Install-AndVerify 'busy-registered-host' -explicitDir $alternate -expectedExitCode 7
-            if (Test-Path -LiteralPath (Join-Path $alternate 'Yomori.exe')) { throw '跨目录绕过了后端占用检查' }
             foreach ($method in 'prepare-shutdown', 'shutdown') {
               & $control $workspaceId $method
               if ($LASTEXITCODE) { throw "后端命令失败 $method" }
@@ -836,43 +764,6 @@ jobs:
             if (!$backend.HasExited) { $backend.Kill(); $backend.WaitForExit() }
             $backend.Dispose()
           }
-          # Hold each file independently after Host exits. No Web listener or device is started.
-          foreach ($relative in 'webbridge\Yomori.WebBridge.exe', 'web\Yomori.Web.exe') {
-            $image = Join-Path $app $relative
-            $lock = [IO.File]::OpenRead($image)
-            try {
-              $case = 'busy-' + [IO.Path]::GetFileNameWithoutExtension($relative)
-              Install-AndVerify $case -expectedExitCode 7
-              $log = Join-Path $env:RUNNER_TEMP "yomori-install-$case.log"
-              if (!(Select-String -LiteralPath $log -SimpleMatch "install.host-lock $relative" -Quiet)) {
-                throw "未确认该组件阻止了覆盖安装：$relative"
-              }
-            } finally { $lock.Dispose() }
-          }
-          # The app copy and the deployed agent are different files. Hold each one
-          # without launching a live session or connecting to any remote account.
-          $agentRoot = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Yomori'
-          $agent = Join-Path $agentRoot 'agent\Yomori.Agent.exe'
-          $spare = Join-Path $agentRoot 'agent_b\Yomori.exe'
-          if (Test-Path -LiteralPath $spare) { throw '安装验证需要空闲的备用代理目录' }
-          $null = New-Item -ItemType Directory -Path (Split-Path $spare) -Force
-          [IO.File]::WriteAllText($spare, 'inert legacy copy')
-          try {
-            foreach ($image in $exe, $control, $agent, $spare) {
-              $case = 'locked-' + (Split-Path (Split-Path $image) -Leaf)
-              $lock = [IO.File]::OpenRead($image)
-              try {
-                Install-AndVerify $case -expectedExitCode 7
-                $log = Join-Path $env:RUNNER_TEMP "yomori-install-$case.log"
-                $relative = if ($image -in $agent,$spare) {
-                  [IO.Path]::GetRelativePath($agentRoot, $image)
-                } else { [IO.Path]::GetRelativePath($app, $image) }
-                if (!(Select-String -LiteralPath $log -SimpleMatch "install.host-lock $relative" -Quiet)) {
-                  throw "未在覆盖前阻断占用：$case"
-                }
-              } finally { $lock.Dispose() }
-            }
-          } finally { Remove-Item -LiteralPath $spare -Force }
           Install-AndVerify 'overwrite'
 
           $missing = Join-Path $env:RUNNER_TEMP 'Yomori 未连接的安装目录'
@@ -897,8 +788,7 @@ jobs:
         shell: pwsh
         run: |
           ./winui3/tools/stage_shared_rdp.ps1 -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' -Manifest 'winui3/src/Yomori.RdpNative/build/Release/shared-rdp-files.json' -VerifyVcRuntime
-          ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}' `
-              -Version '${{ steps.ver.outputs.version }}' -HeadSha $env:GITHUB_SHA -SelfContained:([bool]::Parse('${{ inputs.self_contained }}'))
+          ./winui3/tools/verify_modular_artifacts.ps1 -SourceDir 'dist/app' -VerifyZip 'dist/${{ steps.pack.outputs.zip_name }}'
 
       - name: 比对代理绑定和归档测试窗
         shell: pwsh
@@ -924,26 +814,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "VC++ 运行库路径或锁测试失败，退出码 $LASTEXITCODE" }
 
       - name: 上传发布包
-        id: upload
         uses: actions/upload-artifact@v4
         with:
           name: app-package
           path: |
-            dist/${{ steps.pack.outputs.zip_name }}
-            dist/${{ steps.setup.outputs.setup_name }}
-          retention-days: ${{ inputs.retention_days }}
-          if-no-files-found: error
-
-      - name: 核对并记录两份交付包的版本、字节数和 SHA-256
-        env:
-          PACKAGE_VERSION: ${{ steps.ver.outputs.version }}
-          PACKAGE_ID: ${{ steps.upload.outputs.artifact-id }}
-          PACKAGE_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
-        run: python -X utf8 -B winui3/tests/check_original_delivery.py record
-      - uses: actions/upload-artifact@v4
-        with:
-          name: original-delivery-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: ${{ runner.temp }}/original-delivery.json
+            dist/*.zip
+            dist/*.exe
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
 

@@ -1,10 +1,8 @@
-# 历史方案 · 双击 Yomori 默认进入独立工作区
+# 双击 Yomori 默认进入独立工作区
 
-> **历史方案，已由[原版 WinUI 前端计划](yomori-original-winui-host-frontend-plan.md#实施记录)取代。** 当前候选只打开或唤醒原版 `MainWindow`。正常启动 `Yomori.exe` 先核对绑定、接入已有 Host，确认未运行后才启动配套后台。`--legacy-ui` 只提示入口已合并。旧通知只定位已有数据。下文的独立窗口、首开空库、手动启动后台及旧主控入口仅用于追溯升级来源。当前操作见[使用指南](yomori-host-workspace-guide.md)，S9 仍待验。
+PR #58 · 基线 `8db3a985b` · 用户已确认，实施中。用户明确要求默认进入前后端分离模式，无需命令行。本次只调整 Windows 桌面入口，不涉及并行 Web 改动。参见[使用指南](yomori-host-workspace-guide.md)和[分离计划](yomori-frontend-backend-separation-plan.md)第 11.173 节。
 
-PR #58 · 基线 `8db3a985b` · 当时已确认的入口设计。用户明确要求默认进入前后端分离模式，无需命令行。本次只调整 Windows 桌面入口，不涉及并行 Web 改动。参见[使用指南](yomori-host-workspace-guide.md)和[分离计划](yomori-frontend-backend-separation-plan.md)第 11.173 节。
-
-原方案规定，双击 `Yomori.exe`、桌面或开始菜单快捷方式，或安装完成后点启动，直接打开前后端分离界面。首次打开使用新的空工作区，以后记住同一编号。已有后台就尝试接入，离线时显示「启动独立后端」。打开界面不会自动启动后台、勾选权限或执行任务。
+双击 `Yomori.exe`、桌面或开始菜单快捷方式，或安装完成后点启动，直接打开前后端分离界面。首次打开使用新的空工作区，以后记住同一编号。已有后台就尝试接入，离线时显示「启动独立后端」。打开界面不会自动启动后台、勾选权限或执行任务。
 
 ## 1. 启动分流
 

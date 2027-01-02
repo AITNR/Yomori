@@ -18,11 +18,6 @@ internal sealed record CalendarImportPreview(CalendarDocument Document, string S
 {
     internal IReadOnlyList<string> Conflicts { get; init; } = Array.Empty<string>();
     internal bool CanRetire => Conflicts.Count == 0;
-    // Startup needs structured diagnostics. Never infer permission to remap from localized text.
-    internal bool IdentityConflict { get; init; }
-    internal bool OtherConflict { get; init; }
-    internal bool RuleDifferences { get; init; }
-    internal bool RuleShapeConflict { get; init; }
 }
 
 internal static class CalendarImport
@@ -106,7 +101,6 @@ internal static class CalendarImport
             if (id.Length > 0) legacyMap[pair.Key] = id;
         }
 
-        var identityErrors = 0;
         var taskDefinitions = new Dictionary<TaskConfig, string>(ReferenceEqualityComparer.Instance);
         var occurrences = new Dictionary<string, int>(IdCompare);
         var missingOccurrences = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -194,10 +188,7 @@ internal static class CalendarImport
 
                 if (retireLegacyQueues && (existing.Archived ||
                     !existingById.TryGetValue(definitionId, out var owned) || owned.Count != 1))
-                {
-                    identityErrors++;
                     conflicts.Add($"任务 {row.Task.DisplayName} 对应已归档或不唯一的定义；请先确认。");
-                }
                 taskDefinitions[row.Task] = definitionId;
                 report.ExistingTasks++;
                 if (!SameTask(existing.Task, row.Task))
@@ -280,9 +271,6 @@ internal static class CalendarImport
                 : "旧日历七天模板不同，保留为独立星期安排，之后可逐项恢复继承每日。");
         }
         var hadCurrentRules = HasAnyRules(document);
-        bool ruleShapeConflict = false;
-        var convertedQueues = ConvertLegacyQueues(
-            taskList, scopeList, taskDefinitions, libraryIds, report);
         if (hasLegacyCalendarRules)
         {
             if (!document.Migrated && !hadCurrentRules)
@@ -311,22 +299,7 @@ internal static class CalendarImport
             }
             else
             {
-                // An identical manual queue appended by a prior conversion is an expected
-                // addition. Never discount an edited slot or an unrelated existing rule.
-                var comparison = document;
-                if (retireLegacyQueues && weekSame && convertedQueues.Queues.Count > 0 &&
-                    SameSlots(document.Daily.Where(s => IdCompare.Equals(s.Id, convertedQueues.Id)).ToList(), [convertedQueues]))
-                {
-                    comparison = document.Copy();
-                    comparison.Daily.RemoveAll(s => IdCompare.Equals(s.Id, convertedQueues.Id));
-                }
-                CompareLegacyRules(comparison, weekSame, legacyDaily, legacyWeekSlots, legacyDays, report);
-                if (retireLegacyQueues && report.RuleDiffs.Count > 0)
-                {
-                    var structural = new ImportReport();
-                    CompareLegacyRules(comparison, weekSame, legacyDaily, legacyWeekSlots, legacyDays, structural, ignoreTaskIds: true);
-                    ruleShapeConflict = structural.RuleDiffs.Count > 0;
-                }
+                CompareLegacyRules(document, weekSame, legacyDaily, legacyWeekSlots, legacyDays, report);
             }
         }
         else if (hasLegacyData && !document.Migrated && !hadCurrentRules)
@@ -336,6 +309,8 @@ internal static class CalendarImport
 
         ConvertLegacyRuns(legacyCalendar.Runs, tasksByLegacyId, document, today, report);
 
+        var convertedQueues = ConvertLegacyQueues(
+            taskList, scopeList, taskDefinitions, libraryIds, report);
         if (includeQueues)
         {
             if (convertedQueues.Queues.Count == 0)
@@ -383,12 +358,6 @@ internal static class CalendarImport
         var summary = BuildSummary(report, includeQueues, document.Migrated, unresolvedRefs);
         if (retireLegacyQueues)
         {
-            var other = conflicts.Count != identityErrors || report.MissingTaskRefs.Count > 0 ||
-                report.AmbiguousTaskRefs.Count > 0 || report.InvalidDateKeys.Count > 0 ||
-                report.InvalidLibraryIds.Count > 0 || report.RunDiffs.Count > 0 ||
-                (unresolvedRefs.Count > 0 && FindUnresolvedRuleReferences(current).Count > 0);
-            var identity = identityErrors > 0 || report.MissingTaskIds.Count > 0 || report.DuplicateTaskIds.Count > 0 ||
-                report.DifferentTasks.Count > 0 || report.TaskCollisions.Count > 0 || report.SkippedUnidentifiedTasks.Count > 0;
             void Flag(string message, IEnumerable<string> items) =>
                 conflicts.AddRange(items.Select(item => $"{message}：{item}"));
             Flag("旧任务缺少唯一 ID", report.MissingTaskIds);
@@ -404,16 +373,9 @@ internal static class CalendarImport
             Flag("派发历史冲突", report.RunDiffs);
             Flag("无法解析的引用", unresolvedRefs);
             if (conflicts.Count != 0)
-                return new CalendarImportPreview(current.Copy(), summary)
-                {
-                    Conflicts = conflicts.AsReadOnly(), IdentityConflict = identity, OtherConflict = other,
-                    RuleDifferences = report.RuleDiffs.Count > 0, RuleShapeConflict = ruleShapeConflict
-                };
+                return new CalendarImportPreview(current.Copy(), summary) { Conflicts = conflicts.AsReadOnly() };
         }
-        return new CalendarImportPreview(document, summary)
-        {
-            RuleDifferences = report.RuleDiffs.Count > 0, RuleShapeConflict = ruleShapeConflict
-        };
+        return new CalendarImportPreview(document, summary);
     }
 
     internal static string Backup(
@@ -812,24 +774,24 @@ internal static class CalendarImport
         List<CalendarSlot>? legacyDaily,
         IReadOnlyList<List<CalendarSlot>> legacyWeek,
         IReadOnlyDictionary<string, List<CalendarSlot>> legacyDays,
-        ImportReport report, bool ignoreTaskIds = false)
+        ImportReport report)
     {
-        if (weekSame && legacyDaily is { Count: > 0 })
+        if (weekSame)
         {
             if (document.Daily.Count == 0)
                 report.RuleDiffs.Add(document.Migrated
                     ? "每日规则当前为空，未自动恢复旧规则"
                     : "每日规则未写入：当前已有其他规则，保留现有继承关系");
-            else if (!SameSlots(document.Daily, legacyDaily ?? new List<CalendarSlot>(), ignoreTaskIds))
+            else if (!SameSlots(document.Daily, legacyDaily ?? new List<CalendarSlot>()))
                 report.RuleDiffs.Add("每日规则已存在且与旧日历不同，未覆盖");
         }
-        else if (!weekSame)
+        else
         {
             for (var day = 0; day < 7; day++)
             {
                 if (!document.Week.TryGetValue(day, out var current))
                     report.RuleDiffs.Add($"{DailyCalendar.WeekNames[day]}规则未写入");
-                else if (!SameSlots(current, legacyWeek[day], ignoreTaskIds))
+                else if (!SameSlots(current, legacyWeek[day]))
                     report.RuleDiffs.Add($"{DailyCalendar.WeekNames[day]}规则已存在且不同，未覆盖");
             }
         }
@@ -838,14 +800,14 @@ internal static class CalendarImport
         {
             if (!document.Days.TryGetValue(pair.Key, out var current))
                 report.RuleDiffs.Add($"{pair.Key} 的指定日期规则未写入");
-            else if (!SameSlots(current, pair.Value, ignoreTaskIds))
+            else if (!SameSlots(current, pair.Value))
                 report.RuleDiffs.Add($"{pair.Key} 的指定日期规则已存在且不同，未覆盖");
         }
     }
 
     private static bool SameSlots(
         IReadOnlyList<CalendarSlot>? left,
-        IReadOnlyList<CalendarSlot>? right, bool ignoreTaskIds = false)
+        IReadOnlyList<CalendarSlot>? right)
     {
         left ??= Array.Empty<CalendarSlot>();
         right ??= Array.Empty<CalendarSlot>();
@@ -891,8 +853,7 @@ internal static class CalendarImport
                         if (!ReferenceEquals(p, r)) return false;
                         continue;
                     }
-                    var compareId = !ignoreTaskIds || string.IsNullOrEmpty(p.TaskId) || string.IsNullOrEmpty(r.TaskId);
-                    if (compareId && !IdCompare.Equals(p.TaskId, r.TaskId)
+                    if (!IdCompare.Equals(p.TaskId, r.TaskId)
                         || p.Enabled != r.Enabled
                         || p.WaitSeconds != r.WaitSeconds
                         || !string.Equals(WaitTimings.Normalize(p.WaitTiming),

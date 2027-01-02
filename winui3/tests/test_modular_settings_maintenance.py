@@ -35,26 +35,13 @@ class SettingsMaintenanceBoundaryChecks(unittest.TestCase):
                       "await SettingsMaintenanceCommands.ExportDiagnosticAsync(lease, destination);"]),
                       ("OnImportTaskLogModel", ["await DialogHelper.PickOpenFileAsync(",
                       "if (string.IsNullOrEmpty(path) || !IsCurrentLoad(generation)) return;",
-                      'await VM.MaintenanceAsync("model", path)'])):
+                      "await SettingsMaintenanceCommands.ImportLogModelAsync(path);"])):
             body = method(page, fn)
             self.assertEqual([body.index(t) for t in tokens], sorted(body.index(t) for t in tokens))
         prune = method(page, "OnExternalLogPrune")
         self.assertIn("sender is not Button { IsEnabled: true }", prune)
         self.assertIn("VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles", prune)
         self.assertIn("PruneExternalLogsAsync(lease, keep, button, DispatcherQueue, _loadGeneration)", prune)
-        self.assertIn('SettingsMaintenanceCommands.TryBegin(MaintenanceAction.ExternalLogPrune)', prune)
-        cleanup = method(page, 'PruneExternalLogsAsync')
-        self.assertIn('await VM.MaintenanceAsync("prune", keep.ToString())', cleanup)
-        self.assertIn('!IsCurrentLoad(generation) || !lease.IsLatest', cleanup)
-        model = read_csharp(APP / 'ViewModels/HostPageModels.Settings.Network.cs')
-        self.assertIn('ConfirmSettingsRequestAsync(now, action, value', model)
-        host = method(read_csharp(APP.parent / 'Yomori.Host/HostState.Settings.cs'), 'SettingsRequestAsync')
-        for before, after in [('approval.Peer != peer', 'SettingsLogUsage(keep)'),
-                              ('keep == _config.Preferences.ExternalLogKeepFiles', 'SettingsLogUsage(keep)'),
-                              ('Workspace.CheckPath(value)', 'await TaskLogModelPackage.PrepareImportAsync(value, wait)'),
-                              ('await TaskLogModelPackage.PrepareImportAsync(value, wait)', 'if (!CurrentImport())'),
-                              ('await stopping;', 'prepared.Commit(wait)')]:
-            self.assertLess(host.index(before), host.index(after))
 
     def test_models_and_dump_read_back_live_not_intent(self):
         page = read_csharp(PAGE)

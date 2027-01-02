@@ -30,13 +30,6 @@ STATE = "Services/SurfaceState.cs"
 COORDINATOR = "Services/SurfaceCoordinator.cs"
 LEASE = "Services/SurfaceWindowLease.cs"
 VM = "ViewModels/MainViewModel.cs"
-HOST_GRAPHICS = "ViewModels/HostPageModels.Graphics.cs"
-HOST_COMMANDS = "ViewModels/HostPageModels.Graphics.Commands.cs"
-HOST_LAYOUT = "ViewModels/HostPageModels.Graphics.Layout.cs"
-CONTRACTS = "ViewModels/SurfacePageContracts.cs"
-REMOTE_HOST = "Services/RemoteMstscaxSurface.cs"
-HOST_MAIN = "Services/RdpHostMain.cs"
-HOST_IPC = "Services/MstscaxHostIpc.cs"
 
 
 @cache
@@ -1536,72 +1529,81 @@ def changed_method_source(file, method, old, new):
 class SurfaceLifecycleChecks(unittest.TestCase):
     def test_page_reentry_and_navigation_cleanup(self):
         check(PAGE, "OnNavigatedTo", "ActivateSurfaces()")
-        check(PAGE, "OnNavigatedFrom", "CloseCellFullScreens()", "DeactivateSurfaces()")
-        check(PAGE, "ActivateSurfaces", "var pageGeneration = Interlocked.Increment(ref _pageGeneration)",
-              "VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested",
-              "VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested",
-              "_pageAlive = true", "SyncLayoutModeFromModel()", "LayoutSurfaces()",
-              "_refreshTimer?.Stop()", "DispatcherQueue.CreateTimer()",
-              "pageGeneration == Volatile.Read(ref _pageGeneration)", "_refreshTimer.Start()")
-        page_source = source(PAGE)
-        self.assertIn("private void OnSurfaceRefreshRequested()", page_source)
-        self.assertIn("DispatcherQueue.TryEnqueue(() =>", page_source)
-        self.assertIn("var pageGeneration = Volatile.Read(ref _pageGeneration);", page_source)
-        self.assertIn("if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration) && !_savingLayout)", page_source)
-        self.assertIn("SyncLayoutModeFromModel();", page_source)
-        self.assertIn("LayoutSurfaces();", page_source)
-        check(PAGE, "DeactivateSurfaces", "_pageAlive = false", "Increment(ref _pageGeneration)",
-              "EndSwapDrag()", "_refreshTimer?.Stop()", "_refreshTimer = null",
-              "VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested",
-              "CancelPromoteAnimation()", "CancelSurfaceLayoutAnimation()", "cell.Detach()",
+        check(PAGE, "OnNavigatedFrom", "DeactivateSurfaces()")
+        for event, handler in (("VM.SurfaceRefreshRequested", "OnSurfaceRefreshRequested"),
+                               ("VM.EmbedClientChanged", "OnEmbedClientChanged"),
+                               ("LayoutUpdated", "OnLayoutUpdatedForHosts"),
+                               ("MstscaxHostTarget.SizeChanged", "OnHostSizeChanged")):
+            with self.subTest(event=event):
+                check(PAGE, "ActivateSurfaces", f"{event} -= {handler}", f"{event} += {handler}")
+                check(PAGE, "DeactivateSurfaces", f"{event} -= {handler}")
+        check(PAGE, "ActivateSurfaces", "_pageAlive = true", "LayoutSurfaces()", "_refreshTimer.Start()")
+        check(PAGE, "OnEmbedClientChanged", "if (_pageAlive)", "LayoutSurfaces()", under="TryEnqueue(() =>")
+        check(PAGE, "DeactivateSurfaces", "_pageAlive = false", "Increment(ref _freezeCacheGeneration)",
+              "_refreshTimer?.Stop()", "cell.CaptureView.Detach()", "cell.SetClient(null)",
               absent=("DisposeSurface(", "CloseMstscaxChannel(", "Disconnect("))
-        check("Views/RdpSurfaceCell.xaml.cs", "Detach", "DisplayView.Detach()",
-              "HideFreezeFrame()", "_freeze = null")
+        check("Views/RdpSurfaceCell.xaml.cs", "SetClient", "ReferenceEquals(_client, client)",
+              "if (client is null)", "SurfaceView.DetachClient()", "else", "SurfaceView.AttachClient(client)")
 
     def test_switches_use_layout_preferences_and_detach_before_reassignment(self):
-        check(PAGE, "PromoteToMain", "SaveLayoutChangeAsync(() => VM.SaveMainAsync(channelId))",
+        check(PAGE, "PromoteToMain", "if (!VM.TrySaveRdpSurfaceMainChannel(channelId)) return;",
               "RelayoutWithFlip(")
-        check(SWAP, "SwapSlots", "SaveLayoutChangeAsync(() => VM.SwapAsync(CurrentLayoutMode, GridPageSize, _gridPage, visible, from, to))",
+        check(SWAP, "SwapSlots", "if (!VM.TrySwapRdpSurfaceSlots(CurrentLayoutMode, GridPageSize, _gridPage, visible, from, to)) return;",
               "RelayoutWithFlip(")
-        layout_source = source(HOST_LAYOUT)
-        self.assertIn("Task<bool> IMultiViewPage.SaveMainAsync(string id) => SaveGraphicsLayoutAsync(", layout_source)
-        self.assertIn("GraphicsIds.Contains(id) ? p with { SurfaceMainChannel = id } : null", layout_source)
-        self.assertIn("Task<bool> IMultiViewPage.SwapAsync(string layout, int pageSize, int pageIndex, IReadOnlyList<string> visible, int from, int to) =>",
-                      layout_source)
-        self.assertIn("SaveGraphicsLayoutAsync(p => ((IMultiViewPage)this).CaptureRdpSurfaceOrder(layout).Exchange(GraphicsIds, pageSize, pageIndex, visible, from, to)",
-                      layout_source)
-        self.assertIn("SurfaceSlotOrder = result.Order.ToArray(), SurfaceMainChannel = result.NewMain ?? p.SurfaceMainChannel",
-                      layout_source)
+        check("ViewModels/MainViewModel.RdpPageUiBoundary.cs", "TrySaveRdpSurfaceMainChannel",
+              "CommitRdpUiPreference(", "window.SurfaceMainChannel = channelId", "window.SurfaceMainChannel = previous")
+        check("ViewModels/MainViewModel.RdpPageUiBoundary.cs", "TrySwapRdpSurfaceSlots",
+              "CaptureRdpSurfaceOrder(layout).Exchange(", "if (swap is not { } result) return false;",
+              "CommitRdpUiPreference(", "window.SurfaceSlotOrder = result.Order", "window.SurfaceMainChannel = result.NewMain",
+              "window.SurfaceSlotOrder = formerOrder", "window.SurfaceMainChannel = formerMain")
         check(PAGE, "RelayoutWithFlip", "FreezeWithCache(", "LayoutSurfaces()", "PlayPromoteAnimation(")
-        layout_page = source(PAGE)
-        self.assertIn("private void LayoutSurfaces()", layout_page)
-        self.assertIn("if (!_pageAlive || _savingLayout)", layout_page)
-        self.assertIn("!string.Equals(cell.ChannelId, id, StringComparison.OrdinalIgnoreCase)", layout_page)
-        self.assertIn("cell.Detach();", layout_page)
-        self.assertIn("cell.Assign(id, VM.ChannelDisplayName(id));", layout_page)
-        self.assertIn("cell.ShowSurface(window, multi: true);", layout_page)
-        self.assertIn("FreezeWithCache(blurFreeze: true)", layout_page)
-        self.assertIn("PlayPromoteAnimation(before, freeze ? () => UnfreezeHosts() : (Action?)null)", layout_page)
+        check(PAGE, "LayoutSurfaces", "if (!_pageAlive)", "!string.Equals(cell.ChannelId, id,",
+              "cell.SetClient(null)", "cell.CaptureView.Attach(id)", "VM.GetSurfaceClient(id)")
+        check(PAGE, "ProcessFreezeFramesAsync", "!CanPublishFreezeFrame(attempt, cell)", "return false",
+              "VM.TryPublishSurfaceFreeze(cell.Capture, sharp, blurred)")
 
     def test_freeze_frames_are_owned_by_the_current_connection_and_window(self):
+        cache_file = "Services/SurfaceFreezeCache.cs"
         cell_file = "Views/RdpSurfaceCell.xaml.cs"
-        freeze_file = "Views/SurfacePopOut.cs"
-        check(cell_file, "ShowSurface", "var key = VM.Identity(_channelId)",
-              "if (key != _key || VM.IsSurfacePoppedOut(_channelId) != popup) Detach()",
-              "DisplayView.Attach(target, window, multi, popup)",
-              "else DisplayView.Detach()", "if (multi) RefreshFreeze()")
-        check(freeze_file, "RefreshFreeze", "tile.CaptureSource",
-              "NativeMethods.IsWindow(hwnd)", "GetWindowThreadProcessId(hwnd, out var pid)",
-              "pid == key.Pid", "DisplayView.Display == tile", "_key == key",
-              "VM.Identity(key.Channel) == key", "_freeze = new(key, sharp, blurred)")
-        check(freeze_file, "Freeze", "if (!HasFreeze || _freeze is not { } image) return",
-              "HideFreezeFrame()", "SharpFrame.Source = image.Sharp",
-              "FreezeFrame.Source = image.Blurred", "_freezeTransition = new Storyboard()")
-        check(freeze_file, "HideFreezeFrame", "_freezeTransition?.Stop()",
-              "SharpFrame.Visibility = FreezeFrame.Visibility = Visibility.Collapsed",
-              "SharpFrame.Source = FreezeFrame.Source = null", "FreezeFrame.Opacity = 0")
-        self.assertIn("private bool GraphicsCurrent(SurfaceIdentityKey key) => GraphicsKey(key.Channel) == key && GraphicsLive(GraphicsSurface(key.Channel));",
-                      source(HOST_GRAPHICS))
+        check(cache_file, "SameSource",
+              "ReferenceEquals(left.Surface, right.Surface)",
+              "left.ConnectionInstance == right.ConnectionInstance",
+              "left.ControlHwnd == right.ControlHwnd")
+        check(cache_file, "Begin", "current(channelId)", "PruneLocked(channelId, identity)",
+              "identity is null ? null : new Capture(channelId, identity, ++_sequence)")
+        check(cache_file, "Publish", "current(capture.ChannelId)", "PruneLocked(capture.ChannelId, identity)",
+              "if (!SameSource(identity, capture.Source)) return false;",
+              "previous.Captured.Sequence >= capture.Sequence) return false;",
+              "_frames[capture.ChannelId] = new Frame(capture, sharp, blurred)")
+        check(cache_file, "TryRead", "PruneLocked(channelId, current(channelId))",
+              "_frames.TryGetValue(channelId, out frame!)")
+        check(cache_file, "PruneLocked", "!SameSource(previous.Captured.Source, current)",
+              "_frames.Remove(channelId)")
+        check(VM, "CurrentFreezeIdentity", "!IsMstscaxMode", "GetConnectedSurfaceTarget(channelId)",
+              "target.Connection is not IMstscaxSurface surface", "var hwnd = surface.ControlHwnd",
+              "new(surface, target.ConnectStartedAt, hwnd)")
+        check(VM, "DisposeMstscaxSurface", "_mstscaxTargets.TryRemove(channelId, out _)",
+              "_surfaceFreezeCache.Forget(channelId)")
+        check(VM, "TryCloseMstscaxChannel", "_mstscaxTargets.TryRemove(key, out _)", "_surfaceFreezeCache.Forget(key)")
+        check(CHANNEL_PAGE, "RefreshFreezeCache", "var channelId = _channelId",
+              "var pageGeneration = Volatile.Read(ref _pageGeneration)", "VM.BeginSurfaceFreezeCapture(channelId)",
+              "var controlHwnd = capture.Source.ControlHwnd", "CaptureScreenSnapshot(rect, controlHwnd)",
+              "await DecodeFreezeImageAsync(pair.Value.Blurred)", "pageGeneration != Volatile.Read(ref _pageGeneration)",
+              "!string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase)",
+              "MstscaxVisibilityGate.IsSuspended", "return;", "VM.TryPublishSurfaceFreeze(capture, sharp, blurred)")
+        check(PAGE, "CollectCells", "VM.BeginSurfaceFreezeCapture(channelId)", "capture?.Source.ControlHwnd",
+              "new FreezeCell(slot, cell, channelId, surface, controlHwnd, content, window, capture)")
+        check(CHANNEL_PAGE, "FreezeWithCache", "VM.TryReadSurfaceFreeze(_channelId, out var frame)",
+              "_displayedFreeze = frame", "ShowFreezeTransition(frame.Sharp, frame.Blurred)")
+        check(PAGE, "FreezeWithCache", "VM.TryReadSurfaceFreeze(channelId, out var frame)",
+              "cell.ShowBlurFreeze(frame)", "cell.ShowFreezeTransition(frame)",
+              texts={PAGE: source(PAGE)[source(PAGE).index("private void FreezeWithCache(bool blurFreeze)"): ]})
+        for file in (CHANNEL_PAGE, cell_file):
+            check(file, "UpdateDialogBlur", "!VM.TryReadSurfaceFreeze(_channelId, out var frames)",
+                  "_dialogBlurFade?.Stop()", "_dialogBlurSource = null")
+        check(CHANNEL_PAGE, "RefreshSurface", "!VM.IsCurrentSurfaceFreeze(_channelId, frame)",
+              "UnfreezeHosts()", "HideFreezeTransition()")
+        check(cell_file, "ApplyMstscaxChrome", "!VM.IsCurrentSurfaceFreeze(_channelId, frame)", "HideFreezeFrame()")
 
     def test_view_detaches_consumers_without_disposing_the_borrowed_client(self):
         check(VIEW, "AttachClient", "DetachClient()", "HookClient(_client)", "AddFrameConsumer()",
@@ -1702,32 +1704,20 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "finally", "ycn_rdp_avc444_release_v1(")
 
     def test_capture_view_unsubscribes_and_cannot_unbind_another_panel(self):
-        check(CAPTURE_VIEW, "MstscaxCaptureView", "Unloaded += (_, _) => Detach()",
-              "LostFocus += (_, _) =>", "_watch.Tick += (_, _) => CheckDisplay()",
-              "PreviewKeyDown += OnKeyDownForHost")
-        check(CAPTURE_VIEW, "Attach", "if (_tile != null && key.Matches(_tile.Epoch, _tile.Target)",
-              "VM.Owns(this, _tile)", "Detach()", "IsPopup = popup", "Observer = observer",
-              "VM.Attach(this, key, observer)", "_tile = tile", "HostingWindow = window",
-              "window.Activated += OnActivated", "tile.Picture.PointerPressed += OnPress",
-              "_watch.Start()")
-        check(CAPTURE_VIEW, "Detach", "if (_tile is not { } tile) return",
-              "Revoke()", "_watch.Stop()", "HostingWindow.Activated -= OnActivated",
-              "tile.Picture.PointerPressed -= OnPress", "_tile = null", "Mount.Children.Clear()",
-              "Overlay.Children.Clear()", "_ = VM.DetachAsync(this, tile)")
-        host = source(HOST_GRAPHICS)
-        self.assertIn("WorkspaceTile? ICaptureView.Attach(MstscaxCaptureView owner, SurfaceIdentityKey key, bool observer)", host)
-        self.assertIn("_graphicsHidden || _graphicsClosing || !GraphicsCurrent(key)", host)
-        self.assertIn("_graphicsOwners.ContainsKey(key.Channel)", host)
-        self.assertIn("MstscaxCaptureWindow.Contains(key.Channel) != owner.IsPopup", host)
-        self.assertIn("new WorkspaceTile(_session.GraphicsClient, key.Epoch, surface, observer", host)
-        self.assertIn("_graphicsOwners.Add(key.Channel, (owner, tile))", host)
-        self.assertIn("Task ICaptureView.DetachAsync(MstscaxCaptureView owner, WorkspaceTile tile)", host)
-        self.assertIn("pair != (owner, tile)", host)
-        self.assertIn("_graphicsOwners.Remove(id)", host)
-        self.assertIn("await Task.WhenAll(inputRelease, tile.DetachAsync())", host)
-        self.assertIn("if (!tile.Released) throw", host)
-        self.assertIn("_graphicsUnconfirmed[SurfaceIdentityKey.Of(tile.Epoch, tile.Target)]", host)
-        self.assertIn("_graphicsRetiring.Remove(id)", host)
+        check(CAPTURE_VIEW, "MstscaxCaptureView", "VM.EmbeddedRdpFpsChanged += OnFpsSettingChanged",
+              "if (_attached) Attach(_channelId)", under="Loaded += (_, _) =>")
+        check(CAPTURE_VIEW, "MstscaxCaptureView", "VM.EmbeddedRdpFpsChanged -= OnFpsSettingChanged",
+              "StopFpsTimer()", under="Unloaded += (_, _) =>")
+        check(CAPTURE_VIEW, "Attach", "ReferenceEquals(_session.BoundPanel, CapturePanel)",
+              "_session.Unbind(CapturePanel)", "GetOrCreateCaptureSession(", "session.Bind(CapturePanel)")
+        check(CAPTURE_VIEW, "Attach", "_session.Faulted -= OnSessionFaulted", "_frames.Release(_session)",
+              "_session.Unbind(CapturePanel)", "session.Faulted += OnSessionFaulted", "ReferenceEquals(_session, session)",
+              "_frames.Bind(session,", "session.FramePresented += Presented", "session.FramePresented -= Presented",
+              "session.Bind(CapturePanel)")
+        check(CAPTURE_VIEW, "Detach", "ReleaseRemoteInput()", "_session.Faulted -= OnSessionFaulted",
+              "_frames.Release(_session)", "_session.Unbind(CapturePanel)")
+        check(CAPTURE_VIEW, "OnSessionFaulted", "TryEnqueue(", "!ReferenceEquals(_session, failedSession)",
+              "!ReferenceEquals(failedSession.BoundPanel, CapturePanel)", "return;", "DisposeCaptureSession(")
         check(WGC, "Unbind", "!ReferenceEquals(_panel, panel)", "return;", "StopCapture()", "_panel = null")
         check(WGC, "RetargetWindow", "Unbind(panel)", "_sourceHwnd = sourceHwnd", "Bind(panel)")
 
@@ -1749,49 +1739,61 @@ class SurfaceLifecycleChecks(unittest.TestCase):
         check(WGC, "OnFirstFrameTimeout", "!ReferenceEquals(sender, _firstFrameTimer)",
               "_firstFrameLate = true", "Record(acquired == 0", absent=("Fault(", "StopCapture(", "FallbackAsync("))
         check(WGC, "CreateDevice", "DriverType.Hardware", "if (rc.Failure", "DriverType.Warp")
-        check(CAPTURE_VIEW, "Attach", "VM.Attach(this, key, observer)", "_tile = tile",
-              "tile.Target.Mode", "!observer", "tile.MonitorPicture(true)")
-        self.assertIn("private bool GraphicsCurrent(SurfaceIdentityKey key) => GraphicsKey(key.Channel) == key && GraphicsLive(GraphicsSurface(key.Channel));",
-                      source(HOST_GRAPHICS))
-        check(HOST_MAIN, "RunCoreLocked", "var surface = new MstscaxSurface(s_channelId)",
-              "s_captureMode = HasSwitch(args, PresentationCaptureSwitch)",
-              "surface.CreateHost(channel.DesktopWidth, channel.DesktopHeight, ownerHwnd, presentation",
-              "if (s_captureMode)", "surface.IsCloaked", "StartIpc(surface, args)",
-              "StartParentProcessWatch(args)", "RunMessageLoop(surface)", "surface.Dispose()")
-        host_main = source(HOST_MAIN)
-        self.assertIn("GetOption(args, ParentPidSwitch)", host_main)
-        self.assertIn("parent.WaitForExit()", host_main)
-        self.assertIn('PostIpcMessage(HostNative.WmQuit, "rdp-host.post-parent-exit")', host_main)
+        check(CAPTURE_VIEW, "Attach", "if (session.Bind(CapturePanel))", "_bindAttempts = 0", "else",
+              "if (_bindAttempts == MaxBindAttempts && target is not null && session.LastFailedMount is { IsEmpty: false } failedMount)",
+              "if (StillCurrent())",
+              "OfferFreeRdpFallbackAsync(channelId, session, failedMount, target, StillCurrent)")
+        check(VM, "OfferFreeRdpFallbackAsync", "!failedSession.IsForSurface(surface)", "!IsCurrentFailure()",
+              "SurfaceFallbackState.Offered", "ShowMessageAsync(",
+              "result != ContentDialogResult.Primary", "return;", "!IsCurrentFailure()",
+              "return;", "TrySaveAnnouncedEdit(", "ClientMode = ClientModes.Embedded", "return;",
+              "TryCloseMstscaxChannel(channelId, target)", "ConnectChannelSurfaceCore(channel, closeExistingMstscax: false)")
 
-    def test_host_release_fence_rechecks_same_identity_before_reuse(self):
-        host = source(HOST_GRAPHICS)
-        self.assertIn("Task ICaptureView.DetachAsync(MstscaxCaptureView owner, WorkspaceTile tile)", host)
-        self.assertIn("if (!tile.Released) throw", host)
-        self.assertIn("_graphicsUnconfirmed[SurfaceIdentityKey.Of(tile.Epoch, tile.Target)]", host)
-        self.assertIn("tile.RendererReleased ? tile.ReleaseCheck : null", host)
-        self.assertIn('Report("原画面释放未确认，已停止使用旧绑定。请核对后台连接。")', host)
-        self.assertIn("_graphicsRetiring.Remove(id)", host)
-        self.assertIn("if (!_graphicsClosing) RefreshGraphics()", host)
-        self.assertIn("if (GraphicsSnapshot == null || _graphicsClosing) continue", host)
-        self.assertIn("GraphicsKey(key.Channel) != key", host)
-        self.assertIn("GraphicsSurface(key.Channel)?.Mounted == false", host)
-        self.assertIn("_graphicsRechecking.Add(key)", host)
-        self.assertIn("RecheckGraphicsReleaseAsync(key, command)", host)
-        self.assertIn("private async Task RecheckGraphicsReleaseAsync(SurfaceIdentityKey key, Command check)", host)
-        self.assertIn("GraphicsSnapshot?.Position.Epoch != key.Epoch", host)
-        self.assertIn("await _session.RefreshAsync()", host)
-        self.assertIn("GraphicsSurface(key.Channel)?.Mounted != false", host)
-        self.assertIn('key.Mode == "direct_gpu" && check.Binding != Guid.Empty', host)
-        self.assertIn('reply.ObjectId == "released"', host)
-        self.assertIn('reply.ObjectId != "retiring"', host)
-        self.assertIn("_graphicsUnconfirmed.Remove(key)", host)
-        check(HOST_COMMANDS, "GraphicsSendAsync", "GraphicsSnapshot?.Position.Epoch != epoch",
-              "_session.SendForEpochAsync(command, epoch, ct)",
-              "reply.Position.Epoch != epoch || GraphicsSnapshot?.Position.Epoch != epoch",
-              "throw new InvalidOperationException")
-        check(HOST_GRAPHICS, "ReleaseGraphicsAsync", "_graphicsClosing = true",
-              "MstscaxCaptureWindow.CloseAll()", "RefreshGraphics()",
-              "Task.WhenAll(_graphicsRetiring.Values.ToArray()).WaitAsync(TimeSpan.FromSeconds(12))")
+    def test_explicit_fallback_owns_failed_mount_target_and_accepted_decision(self):
+        check(WGC, "Fault", "_lastFailedMount = _surfaceMount", "StopCapture()")
+        check(WGC, "Bind", "_lastFailedMount = default", "_mountLease.Mount(null,")
+        check(WGC, "MarkFallbackOutcome", "!failedMount.IsEmpty && failedMount == _lastFailedMount",
+              "_surfaceState.SetRetiredFallback(failedMount, outcome)")
+        check(COORDINATOR, "SetRetiredFallback", "if (_active || token.IsEmpty || token != _currentToken) return false;",
+              "outcome == SurfaceFallbackState.Offered", "_state.FallbackState != SurfaceFallbackState.None",
+              "_state.FallbackState != SurfaceFallbackState.Offered",
+              "SurfaceFallbackState.Declined or SurfaceFallbackState.Unavailable or SurfaceFallbackState.Accepted",
+              "_state = _state with { FallbackState = outcome }")
+        check(CAPTURE_VIEW, "Attach", "var target = VM.GetConnectedSurfaceTarget(channelId)",
+              "session.Bind(CapturePanel)", "session.LastFailedMount is { IsEmpty: false } failedMount", "var offer = new object()", "_fallbackOffer = offer",
+              "ReferenceEquals(_fallbackOffer, offer) && _attached && IsLoaded",
+              "string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase)",
+              "_bindAttempts == MaxBindAttempts && !session.IsRunning",
+              "MstscaxCaptureWindow.OwnsView(channelId, this)", "if (StillCurrent())",
+              "OfferFreeRdpFallbackAsync(channelId, session, failedMount, target, StillCurrent)")
+        check(CAPTURE_VIEW, "Detach", "_fallbackOffer = null", "_attached = false")
+        check(CAPTURE_VIEW, "OnSessionFaulted", "var failedRevision = failedSession?.StallPreviewRevision",
+              "failedSession.StallPreviewRevision != failedRevision", "return;", "VM.DisposeCaptureSession(")
+        check(VM, "OfferFreeRdpFallbackAsync", "result != ContentDialogResult.Primary",
+              "SurfaceFallbackState.Declined", "return;", "!IsCurrentFailure()",
+              "!RdpSettings.Channels.Contains(channel)", "!MatchesConfiguredTarget(channel)", "return;",
+              "TrySaveAnnouncedEdit(", "return;", "!TryCloseMstscaxChannel(channelId, target)",
+              "return;", "SurfaceFallbackState.Accepted", "ConnectChannelSurfaceCore(channel, closeExistingMstscax: false)")
+        # Require the full source-identity predicate used on both sides of the prompt.
+        check(VM, "OfferFreeRdpFallbackAsync", "IsMstscaxCaptureMode && viewStillCurrent()",
+              "GetConnectedSurfaceTarget(channelId) == target",
+              "failedSession.IsCurrentFallbackFailure(failedMount, surface.CaptureHwnd)",
+              "!_channelCapture.TryGetValue(channelId, out var current)",
+              "ReferenceEquals(current, failedSession) && !current.IsRunning",
+              "RdpTargets.Normalize(configured.Host), target.Host", "configured.User.Trim(), target.User")
+        check(VM, "TryCloseMstscaxChannel", "lock (GetChannelMstscaxLock(key))",
+              "current != expected", "ReferenceEquals(currentSurface, expected.Connection)",
+              "return false;", "_channelMstscax.TryRemove(key, out surface)",
+              "_channelCapture.TryGetValue(key, out var capture)", "capture.IsForSurface(surface)", "captured = capture;",
+              "if (captured is not null) DisposeCaptureSession(key, captured)",
+              absent=("DisposeCaptureSession(key);",))
+        check(VM, "TryCloseMstscaxChannel", "_channelCapture.TryGetValue(key, out var capture)",
+              "capture.IsForSurface(surface)", "captured = capture;",
+              under="lock (GetChannelMstscaxLock(key))")
+        self.assertIn("!failedMount.IsEmpty && failedMount == _lastFailedMount && _lastFault is not null && !IsRunning",
+                      source(WGC))
+        check(VM, "ConnectChannelSurfaceCore", "if (!closeExistingMstscax)", "return;",
+              "CloseMstscaxChannel(channelId)")
 
     def test_wgc_stop_retires_callbacks_before_releasing_pool_and_swap_chain(self):
         check(WGC, "Bind", "_item.Closed += OnItemClosed", "Direct3D11CaptureFramePool.Create(",
@@ -2602,34 +2604,38 @@ class SurfaceLifecycleChecks(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     first_frame_state_guard({file: changed(file, edits)})
 
-    def test_page_generation_and_popout_callbacks_cannot_touch_a_new_mount(self):
+    def test_return_timer_and_popout_callbacks_cannot_touch_a_new_mount(self):
         check(PAGE, "ActivateSurfaces", "Interlocked.Increment(ref _pageGeneration)",
-              "_pageAlive = true", "pageGeneration == Volatile.Read(ref _pageGeneration)",
-              "LayoutSurfaces()", "_refreshTimer.Start()")
-        page_source = source(PAGE)
-        self.assertIn("DispatcherQueue.TryEnqueue(() =>", page_source)
-        self.assertIn("var pageGeneration = Volatile.Read(ref _pageGeneration);", page_source)
-        self.assertIn("if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration) && !_savingLayout)", page_source)
+              "_pageAlive = true", "StartCacheTimer(pageGeneration)", "BeginReturnTransitions(pageGeneration)",
+              "pageGeneration == Volatile.Read(ref _pageGeneration)", "_refreshTimer.Start()")
+        check(PAGE, "BeginReturnTransitions", "TimeSpan.FromMilliseconds(840)",
+              "tick = (sender, _) =>", "!_pageAlive",
+              "pageGeneration != Volatile.Read(ref _pageGeneration)",
+              "!ReferenceEquals(sender, _returnTimer)", "_hostsFrozen = false", "UnfreezeHosts()")
         check(PAGE, "DeactivateSurfaces", "_pageAlive = false",
-              "Interlocked.Increment(ref _pageGeneration)", "_refreshTimer?.Stop()",
-              "VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested", "cell.Detach()")
-        self.assertIn("private void OnCellPopOut(object? sender, string channelId) => VM.OpenWindow(channelId, false);",
-                      source(PAGE))
-        check(CHANNEL_PAGE, "OnNavigatedTo", "_pageAlive = true", "++_pageGeneration",
-              "VM.SurfaceRefreshRequested += RefreshSurface", "_refreshTimer.Start()")
-        check(CHANNEL_PAGE, "OnNavigatedFrom", "_pageAlive = false", "++_pageGeneration",
-              "_lifetime?.Cancel()", "VM.SurfaceRefreshRequested -= RefreshSurface",
-              "_refreshTimer.Tick -= OnRefreshTick", "Cell0.Detach()")
-        channel_source = source(CHANNEL_PAGE)
-        self.assertIn("var generation = _pageGeneration;", channel_source)
-        self.assertIn("if (!_pageAlive || generation != _pageGeneration || _renderedCommandId != batch) return;", channel_source)
-        check(CHANNEL_WINDOW, "Refresh", "if (_closed || App.SurfaceCell.Identity(Key.Channel) != Key) return",
-              "_cell.ShowSurface(this, popup: true)")
-        check('Views/MstscaxCaptureWindow.cs', 'Open',
-              'if (existing.Key == key) { existing.Show(fullScreen); return; }',
-              'Windows.Add(key.Channel, window)',
-              'if (Windows.GetValueOrDefault(key.Channel) != window) return',
-              'Windows.Remove(key.Channel)')
+              "Interlocked.Increment(ref _pageGeneration)", "_returnTimer?.Stop()",
+              "_returnTimer.Tick -= _returnTimerTick", "_returnTimer = null", "_returnTimerTick = null",
+              "UnfreezeHosts()", "cell.CaptureView.Detach()", "cell.SetClient(null)")
+        for page, refresh in ((PAGE, 'LayoutSurfaces'), (CHANNEL_PAGE, 'RefreshSurface')):
+            check(page, 'OnCellPopOut', 'SurfacePopOut.Open(VM, channelId, Volatile.Read(ref _pageGeneration),',
+                  'generation => _pageAlive && generation == Volatile.Read(ref _pageGeneration),', refresh)
+            self.assertNotIn('new RdpChannelWindow(', source(page))
+        check(PAGE, 'OnCellPopOut', 'VM.IsMstscaxCaptureMode', 'MstscaxCaptureWindow.Show(', 'return;', 'SurfacePopOut.Open(')
+        check('Views/SurfacePopOut.cs', 'Open', 'var connectionInstance = client.ConnectionInstance;',
+              'var windowTarget = SurfaceIdentity.NewWindowTarget()',
+              'SurfaceWindowLease.Shared.TryAcquire(channelId, connectionInstance, windowTarget, out var leaseOwner)',
+              'page.MarkSurfacePoppedOut(channelId, true)', 'refresh()',
+              'new RdpChannelWindow(client, channelId, windowTarget)',
+              'window.Closed +=', 'ReturnSurface()', 'window.Activate()')
+        check(CHANNEL_PAGE, "BeginReturnTransition", "if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))",
+              "return;", "_hostsFrozen = false", "HideFreezeTransition()")
+        check(CHANNEL_PAGE, "StartFreezeCacheTimer", "pageGeneration == Volatile.Read(ref _pageGeneration)",
+              "RefreshFreezeCache()")
+        check(CHANNEL_PAGE, "OnFreezeKeyTick", "if (!_pageAlive || !ReferenceEquals(sender, _freezeKeyWatcher))",
+              "sender.Stop()", "return;")
+        check(CHANNEL_PAGE, "ShowFreezeTransition", "pageGeneration = Volatile.Read(ref _pageGeneration)",
+              "if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))", "return;",
+              "MstscaxSharpFrame.Visibility = Visibility.Collapsed")
 
     def test_popup_lease_is_owned_by_channel_connection_and_window_target(self):
         self.assertIn("Dictionary<(string ChannelId, long ConnectionInstance, string WindowTarget), object>",
@@ -2691,30 +2697,41 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "view?.DetachClient()")
         for page in (PAGE, CHANNEL_PAGE):
             check(page, "DeactivateSurfaces" if page == PAGE else "OnNavigatedFrom",
-                  "Cell0.Detach()" if page == CHANNEL_PAGE else "cell.Detach()")
+                  "Cell0.SetClient(null)" if page == CHANNEL_PAGE else "cell.SetClient(null)")
 
     def test_popup_construction_activation_and_close_failures_compensate(self):
-        window = compact_source(CHANNEL_WINDOW, keep_strings=True)
+        window = compact_source(CHANNEL_WINDOW)
         cs.require_in_order(
             window,
-            "internalRdpChannelWindow(SurfaceIdentityKeykey,stringname)",
-            'Title=$"Yomori·{name}"', "AppWindow.Resize(", "Content=_cell",
-            "_cell.Assign(key.Channel,name)", "_cell.SetSwapEnabled(false)",
-            "_cell.FullScreenRequested+=", "_cell.DisconnectRequested+=async", "Closed+=(_,_)=>",
-            "_closed=true", "_timer.Stop()", "App.Capture.SurfaceRefreshRequested-=Refresh",
-            "_cell.Detach()", "App.Capture.SurfaceRefreshRequested+=Refresh",
+            "publicRdpChannelWindow(RdpEmbeddedClientclient,stringchannelId,stringwindowTarget)",
+            "try{", "View.AttachClient(client)", "AppWindow.Resize(",
+            "WindowNative.GetWindowHandle(this)", "if(hwnd==IntPtr.Zero)throw",
+            "View.SetIndependentWindow(true)", "Closed+=",
+            "catch(Exceptionerror)", "TryRun(", "View.DetachClient", "Close();", "throw;",
             where="Views/RdpChannelWindow.cs / constructor",
         )
-        check('Views/MstscaxCaptureWindow.cs', 'Open',
-              'Windows.TryGetValue(key.Channel, out var existing)',
-              'existing.Key == key', 'existing.Show(fullScreen)', 'existing.Close()',
-              'new RdpChannelWindow(key, name)', 'Windows.Add(key.Channel, window)',
-              'if (Windows.GetValueOrDefault(key.Channel) != window) return',
-              'Windows.Remove(key.Channel)', 'window.Show(fullScreen)',
-              'catch (Exception error)', 'Windows.GetValueOrDefault(key.Channel)?.Close()',
-              'App.Capture.ReportDisplay(', 'changed()')
-        check(CHANNEL_WINDOW, "Refresh", "if (_closed || App.SurfaceCell.Identity(Key.Channel) != Key) return",
-              "_cell.ShowSurface(this, popup: true)")
+        window_with_strings = compact_source(CHANNEL_WINDOW, keep_strings=True)
+        cs.require_in_order(
+            window_with_strings,
+            "rdp-channel-window.closed-mouse-exit",
+            "rdp-channel-window.closed-stop-follow",
+            "rdp-channel-window.closed-reset-independent",
+            "rdp-channel-window.closed-detach-view",
+            "View.DetachClient",
+            where="Views/RdpChannelWindow.cs / Closed",
+        )
+        check('Views/SurfacePopOut.cs', 'Open', 'page.MarkSurfacePoppedOut(channelId, true)', 'refresh()',
+              'new RdpChannelWindow(client, channelId, windowTarget)', 'window.Closed +=', 'window.Activate()',
+              'catch (Exception error)', 'window?.Close()', 'catch (Exception closeError)', 'ReturnSurface()',
+              'void ReturnSurface()', 'try { window?.DetachView(); }', 'catch (Exception error)',
+              'var releasedTarget = window?.WindowTarget ?? windowTarget;',
+              'if (!SurfaceWindowLease.Shared.Release(channelId, connectionInstance, releasedTarget, leaseOwner, out var connectionStillOwned)) return;',
+              'page.GetSurfaceClient(channelId)?.ConnectionInstance == connectionInstance', '!connectionStillOwned',
+              'page.MarkSurfacePoppedOut(channelId, false)', 'if (!current(pageGeneration)) return;', 'refresh()')
+        check(VIEW, "DetachClient", "try", "oldClient.StallPreview?.Invalidate(this)",
+              "finally", "UnhookClient(oldClient)",
+              "oldClient.RemoveFrameConsumer()", "oldClient.SurfaceLifecycle?.Invoke(false)", "_client = null",
+              "ReleaseRenderer(releasingMount, retired: true)")
 
     def test_reconnect_waits_for_teardown_and_rechecks_the_current_target(self):
         check(VM, "TryStartEmbeddedConnect", "await teardown", "generation == conn.ConnectGeneration",
@@ -2729,38 +2746,21 @@ class SurfaceLifecycleChecks(unittest.TestCase):
               "(channelId, expected)", "return;", "Post(session.Dispose,")
 
     def test_window_close_reaches_native_callback_and_host_teardown(self):
-        main = source("Views/MainWindow.xaml.cs")
-        self.assertIn("App.Session.Changed += OnHostChanged", main)
-        self.assertIn("Closed += (_, _) =>", main)
-        self.assertIn('RunWindowCleanup("window.release-ui", () => _ = ReleaseWindowAsync(), correlation)', main)
-        close = source("Views/MainWindow.Close.cs")
-        self.assertIn("App.Session.Changed -= OnHostChanged", close)
-        self.assertIn('RunWindowCleanup("window.stop-sky", VM.StopSky, correlation)', close)
-        self.assertIn('RunWindowCleanup("window.release-graphics-input", App.PageModels.SuspendGraphics, correlation)', close)
-        self.assertIn("await App.PageModels.ReleaseGraphicsAsync().WaitAsync(TimeSpan.FromSeconds(14))", close)
-        self.assertIn("await App.Session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(14))", close)
-        check(HOST_GRAPHICS, "ReleaseGraphicsAsync", "_graphicsClosing = true",
-              "MstscaxCaptureWindow.CloseAll()", "RefreshGraphics()")
-        remote = source(REMOTE_HOST)
-        self.assertIn("_process = Process.Start(", remote)
-        self.assertIn("RdpHostMain.SwitchName", remote)
-        self.assertIn("RdpHostMain.PipeSwitch", remote)
-        self.assertIn("RdpHostMain.ParentPidSwitch", remote)
-        self.assertIn("_process.Exited += OnHostExited", remote)
-        self.assertIn("_process.EnableRaisingEvents = true", remote)
-        self.assertIn('Send(new MstscaxHostIpc.Command { Kind = "shutdown" })', remote)
-        self.assertIn("CloseTransport()", remote)
-        self.assertIn("_process.WaitForExit(", remote)
-        self.assertIn("KillHostProcess()", remote)
-        self.assertIn("RecordHostExit(TryReadExitCode())", remote)
-        self.assertIn("_process?.Dispose()", remote)
-        self.assertIn("_state = MstscaxSurfaceState.Idle", remote)
-        host_main = source(HOST_MAIN)
-        self.assertIn("GetOption(args, ParentPidSwitch)", host_main)
-        self.assertIn("parent.WaitForExit()", host_main)
-        self.assertIn('PostIpcMessage(HostNative.WmQuit, "rdp-host.post-parent-exit")', host_main)
-        check(HOST_IPC, "ReadReady", "ready.Kind", "ready.HostHwnd == 0",
-              "capture && ready.CaptureHwnd == 0", "return ready")
+        for cleanup in ("MstscaxCaptureWindow.CloseAll", "VM.DisposeEmbedClient", "VM.DisposeAllMstscaxSurfaces"):
+            check("Views/MainWindow.xaml.cs", "MainWindow", cleanup, under="Closed += (_, _) =>")
+        check(VM, "DisposeEmbedClient", "ConnectGeneration++", "DisposeSurface(key)")
+        check(VM, "DisposeSurface", "conn.Client = null", "client.Connected -= conn.OnConnected",
+              "client.Disconnected -= conn.OnDisconnected", "client.Dispose()", "await client.Completion")
+        check(CLIENT, "Dispose", "DirectBridge?.Dispose()", "Disconnect()")
+        check(CLIENT, "TryBeginConnection", "_completion.Task.IsCompleted", "_callbackRoot = GCHandle.Alloc(this)")
+        check(CLIENT, "OnNativeDisconnected", "SetFrameBuffer(Array.Empty<byte>())", "finally",
+              "ReleaseCallbackRoot()", "_completion.TrySetResult()")
+        check(CLIENT, "ReleaseCallbackRoot", "_callbackRoot.Free()")
+        check(VM, "DisposeAllMstscaxSurfaces", "DisposeMstscaxSurface(channelId)")
+        check(VM, "DisposeMstscaxSurface", "DisposeCaptureSession(channelId)", "surface?.Dispose()")
+        host = "Services/RemoteMstscaxSurface.cs"
+        check(host, "StartHostProcess", "_process = Process.Start(")
+        check(host, "Dispose", "CloseTransport()", "_process.WaitForExit(", "KillHostProcess()", "_process?.Dispose()")
 
 
 if __name__ == "__main__":

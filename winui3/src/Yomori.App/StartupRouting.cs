@@ -1,75 +1,79 @@
 namespace Yomori;
 
-// The only information a second desktop process can pass to the primary window.
-// No paths, commands, permissions or free-form text cross the activation channel.
-internal readonly record struct DesktopActivation(Guid? Workspace = null, Guid? Batch = null, bool Legacy = false,
-    Guid? ReviewEpoch = null)
-{
-    internal const int Size = 34;
-
-    internal bool IsValid => Workspace != Guid.Empty && Batch != Guid.Empty &&
-        ReviewEpoch != Guid.Empty && (!Batch.HasValue || Workspace.HasValue) && (!Legacy || !Workspace.HasValue) &&
-        (!ReviewEpoch.HasValue || Workspace.HasValue && !Batch.HasValue);
-
-    internal byte[] Encode()
-    {
-        if (!IsValid) throw new ArgumentException("无效的窗口定位请求。");
-        var bytes = new byte[Size];
-        bytes[0] = 1;
-        bytes[1] = (byte)(Legacy ? 1 : ReviewEpoch.HasValue ? 4 : Batch.HasValue ? 3 : Workspace.HasValue ? 2 : 0);
-        Workspace?.TryWriteBytes(bytes.AsSpan(2, 16));
-        (ReviewEpoch ?? Batch)?.TryWriteBytes(bytes.AsSpan(18, 16));
-        return bytes;
-    }
-
-    internal static bool TryDecode(ReadOnlySpan<byte> bytes, out DesktopActivation activation)
-    {
-        activation = default;
-        if (bytes.Length != Size || bytes[0] != 1 || bytes[1] > 4) return false;
-        var workspace = new Guid(bytes.Slice(2, 16));
-        var target = new Guid(bytes.Slice(18, 16));
-        if ((bytes[1] >= 2) != (workspace != Guid.Empty) || (bytes[1] >= 3) != (target != Guid.Empty)) return false;
-        activation = new(workspace == Guid.Empty ? null : workspace, bytes[1] == 3 ? target : null,
-            bytes[1] == 1, bytes[1] == 4 ? target : null);
-        return true;
-    }
-}
-
+/// <summary>在加载旧配置、安装崩溃处理器和启动 XAML 前完成参数校验及工作区恢复。</summary>
 internal static class StartupRouting
 {
-    internal static bool TryParseDesktop(string[] args, out DesktopActivation activation)
+    internal static bool TryParseWorkspace(string[] args, out Guid workspace, out string? run)
     {
-        activation = default;
-        if (args.Length == 0) return true;
-        if (args is ["--legacy-ui"])
-        {
-            activation = new(Legacy: true);
-            return true;
-        }
-        if (args is not ["--host-workspace", var id, ..] || args.Length is not (2 or 4) ||
-            id.Length is not (32 or 36) || !Guid.TryParseExact(id, id.Length == 32 ? "N" : "D", out var workspace) ||
-            workspace == Guid.Empty) return false;
-        if (args.Length == 2)
-        {
-            activation = new(workspace);
-            return true;
-        }
-        if (args[2] == "--review-today")
-        {
-            if (args[3].Length != 32 || !Guid.TryParseExact(args[3], "N", out var epoch) || epoch == Guid.Empty) return false;
-            activation = new(workspace, ReviewEpoch: epoch);
-            return true;
-        }
+        workspace = default;
+        run = null;
+        if (args is not ["--host-workspace", _, ..] || args.Length is not (2 or 4) ||
+            !Guid.TryParse(args[1], out workspace) || workspace == Guid.Empty) return false;
+        if (args.Length == 2) return true;
         if (args[2] != "--show-run" || args[3].Length != 32 ||
-            !Guid.TryParseExact(args[3], "N", out var batch) || batch == Guid.Empty) return false;
-        activation = new(workspace, batch);
+            !Guid.TryParseExact(args[3], "N", out var id) || id == Guid.Empty) return false;
+        run = id.ToString("N");
         return true;
     }
 
-    internal static bool IsModelWorker(string[] args, string option) =>
-        args is [var key, var input, var output, { Length: 64 } digest] && key == option &&
-        long.TryParse(input, out var read) && read > 0 && long.TryParse(output, out var write) && write > 0 &&
-        read != write && digest.All(char.IsAsciiHexDigit);
+    internal enum Answer { Cancel, Yes, No }
+
+    // 启动恢复只允许本次打开。即使用户选择了已有工作区，也不替换损坏或暂时不可读的记录。
+    internal static bool TryResolveDefault(Func<Guid> getOrCreate, Func<IReadOnlyList<Guid>> list,
+        Func<string, Answer> ask, out Guid workspace)
+    {
+        workspace = default;
+        string? failure = null;
+        while (true)
+        {
+            var action = failure == null ? Answer.Yes : ask(failure +
+                "\n\n是：重试读取默认工作区。\n否：选择已有工作区，仅本次打开。\n取消：退出。");
+            if (action == Answer.Cancel) return false;
+            if (action == Answer.Yes)
+            {
+                try
+                {
+                    workspace = getOrCreate();
+                    if (workspace != Guid.Empty) return true;
+                    failure = "默认工作区编号无效。";
+                }
+                catch (Exception error)
+                {
+                    failure = error switch
+                    {
+                        InvalidDataException => "默认工作区记录损坏，已保留原文件。",
+                        TimeoutException => "另一进程正在处理默认工作区，请稍后重试。",
+                        UnauthorizedAccessException => "工作区路径不可用或访问权限不足。",
+                        _ => "无法读取或保存默认工作区编号，请检查目录权限和可用空间。"
+                    };
+                }
+                continue;
+            }
+
+            IReadOnlyList<Guid> ids;
+            try { ids = list(); }
+            catch (Exception)
+            {
+                failure = "无法列出已有工作区，请检查工作区目录和访问权限。";
+                continue;
+            }
+            failure = "没有可选的已有工作区。";
+            for (var i = 0; i < ids.Count; i++)
+            {
+                if (ids[i] == Guid.Empty) continue;
+                var next = i + 1 < ids.Count ? "查看下一个" : "返回";
+                var choice = ask($"已有工作区（{i + 1}/{ids.Count}）\n{ids[i]:N}\n\n" +
+                    $"是：仅本次打开，不更改默认工作区。\n否：{next}。\n取消：退出。");
+                if (choice == Answer.Cancel) return false;
+                if (choice == Answer.Yes)
+                {
+                    workspace = ids[i];
+                    return true;
+                }
+                failure = "未选择工作区，默认记录未更改。";
+            }
+        }
+    }
 
     internal static bool IsLegacyAgent(string[] args)
     {
@@ -137,26 +141,5 @@ internal static class StartupRouting
             return false;
         }
         return args.Length != 0 && (!seen.Contains("--embed-nokeys") || seen.Contains("--embed-vm"));
-    }
-}
-
-// A failed or cancelled offer is retried explicitly, never on every snapshot.
-internal sealed class StartupWizard
-{
-    private Guid _lastOffer;
-    private bool _showing;
-
-    internal async Task<bool?> OfferAsync(Guid epoch, bool retry, Func<Action, Task> show)
-    {
-        if (_showing || epoch == Guid.Empty || (!retry && epoch == _lastOffer)) return null;
-        _lastOffer = epoch;
-        _showing = true;
-        bool completed = false;
-        try
-        {
-            await show(() => completed = true);
-            return completed;
-        }
-        finally { _showing = false; }
     }
 }

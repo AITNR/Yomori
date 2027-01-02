@@ -47,6 +47,16 @@ public sealed partial class HomePage : Page
     public HomePage()
     {
         InitializeComponent();
+        if (Program.HostWorkspace.HasValue)
+        {
+            StageRoot.ContextFlyout = null;
+            HeroQuickGearButton.Visibility = BottomQuickDrawerChip.Visibility = HeroPauseResumeBtn.Visibility = Visibility.Collapsed;
+            HeroStopLabel.Text = "查看运行";
+            HeroStopIcon.Glyph = "";
+            HeroStopButton.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+            Grid.SetColumn(HeroStopButton, 0);
+            Grid.SetColumnSpan(HeroStopButton, 2);
+        }
     }
 
     public HomePageModel VM => App.Home;
@@ -70,7 +80,7 @@ public sealed partial class HomePage : Page
         RefreshAllStageWidgets();
         SyncWallpaperEmptyState();
 
-        if (AutoOpenDrawerOnPreview)
+        if (!VM.IsWorkspace && AutoOpenDrawerOnPreview)
         {
             AutoOpenDrawerOnPreview = false;
             SetQuickDrawerOpen(true, animate: false);
@@ -137,9 +147,6 @@ public sealed partial class HomePage : Page
         if (e.PropertyName is nameof(HomePageModel.StatsAverageText)
             or nameof(HomePageModel.IsRunning)
             or nameof(HomePageModel.CanPause)
-            or nameof(HomePageModel.CanResume)
-            or nameof(HomePageModel.CanStop)
-            or nameof(HostPageModels.ShellWritable)
             or nameof(HomePageModel.PanelCurrentTask)
             or nameof(HomePageModel.PanelProgressText))
         {
@@ -350,7 +357,7 @@ public sealed partial class HomePage : Page
                     VerticalAlignment = VerticalAlignment.Center,
                 },
             };
-            ToolTipService.SetToolTip(avatarBtn, $"{ch.DisplayName} · {stateWord}（点击进入单通道实时画面）");
+            ToolTipService.SetToolTip(avatarBtn, VM.IsWorkspace ? $"{ch.DisplayName} · {stateWord}（查看画面选项）" : $"{ch.DisplayName} · {stateWord}（点击进入单通道实时画面）");
             avatarBtn.Click += (_, _) => VM.Navigate("ch:" + channelId);
             avatarHost.Children.Add(avatarBtn);
 
@@ -411,17 +418,12 @@ public sealed partial class HomePage : Page
 
     private void ShowCalendarTasks()
     {
-        HeroStartLabel.Text = "执行今日安排";
+        HeroStartLabel.Text = VM.IsWorkspace ? "选择今日时段" : "执行今日安排";
         DrawerTasksLabel.Text = "查看今日安排";
         DrawerScopeHeaderText.Text = "今日日历";
-        ToolTipService.SetToolTip(HeroLaunchButton, "按今天所选编排执行；只启动通过预检的通道");
+        ToolTipService.SetToolTip(HeroLaunchButton, VM.IsWorkspace ? "回到工作区选择时段，确认后再启动" : "按今天所选编排执行；只启动通过预检的通道");
         try
         {
-            if (App.Session.Current == null)
-            {
-                HeroTaskCountText.Text = DrawerScopeCountText.Text = App.Session.Status;
-                return;
-            }
             var today = VM.CaptureHomeCalendar();
             var count = today.Count;
             foreach (var caption in today.Rows) AddRow(caption);
@@ -483,9 +485,7 @@ public sealed partial class HomePage : Page
 
         HeroRunningProgressBar.Value = VM.ProgressFraction;
 
-        HeroPauseResumeBtn.IsEnabled = VM.CanPause || VM.CanResume;
-        HeroStopButton.IsEnabled = VM.CanStop;
-        var paused = VM.CanResume;
+        var paused = !VM.CanPause;
         HeroPauseResumeGlyph.Glyph = paused ? "\uE768" : "\uE769";
         HeroPauseResumeText.Text = paused ? "继续" : "暂停";
     }
@@ -510,7 +510,7 @@ public sealed partial class HomePage : Page
         {
             VM.Pause();
         }
-        else if (VM.CanResume)
+        else
         {
             VM.Resume();
         }
@@ -519,7 +519,8 @@ public sealed partial class HomePage : Page
 
     private void OnHeroStopClicked(object sender, RoutedEventArgs e)
     {
-        App.MainWindow?.RetryStop();
+        if (VM.IsWorkspace) VM.Navigate("running");
+        else App.MainWindow?.RetryStop();
     }
 
     // ---------------- 右侧滑出式毛玻璃快捷抽屉 ----------------
@@ -601,9 +602,7 @@ public sealed partial class HomePage : Page
     private void SyncDrawerSwitches()
     {
         if (!_isPageActive) return;
-        var writable = App.PageModels.ShellWritable;
-        DrawerShutdownSwitch.IsEnabled = writable && !_drawerPendingSettings.ContainsKey(SettingKey.ShutdownAfterDone);
-        DrawerTrimRamSwitch.IsEnabled = writable && !_drawerPendingSettings.ContainsKey(SettingKey.TrimWorkingSetOnIdle);
+        if (VM.IsWorkspace) return;
         var snapshot = VM.SettingsSnapshot;
         var wasSyncing = _syncingDrawerSwitches;
         _syncingDrawerSwitches = true;
@@ -660,21 +659,18 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private async void SubmitDrawerSetting(SetSettingsBooleanCommand command, long generation)
+    private void SubmitDrawerSetting(SetSettingsBooleanCommand command, long generation)
     {
         if (!_isPageActive || generation != _drawerNavigationGeneration) return;
         try
         {
-            SyncDrawerSwitches();
-            var result = await VM.SetSettingsBooleanAsync(command);
+            var result = VM.SetSettingsBoolean(command);
             if (!result.Saved && _isPageActive && generation == _drawerNavigationGeneration)
                 ShowWallpaperToast(DispatcherQueue, result.Error);
         }
         catch (Exception error)
         {
             FailureLog.Write("home.drawer-settings", error, command.RequestId);
-            if (_isPageActive && generation == _drawerNavigationGeneration)
-                ShowWallpaperToast(DispatcherQueue, "保存设置失败，已恢复后台记录的选项。");
         }
         finally
         {

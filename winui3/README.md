@@ -1,14 +1,12 @@
 # Yomori · Windows 工程
 
-本分支的[原版 WinUI 与后台使用指南](../docs/yomori-host-workspace-guide.md)说明首次接入、数据找回、本次授权和退出。已发布版本可另查[会话与任务手册](USER_GUIDE.md)。定位实现从[四层九域](../llmdoc/architecture.mdx)开始。需要查旧版实现时用 Git 历史，不按旧版命令构建当前分支。
+新入口的使用方法见[独立工作区指南](../docs/yomori-host-workspace-guide.md)，旧主控见[会话与任务手册](USER_GUIDE.md)。定位实现从[四层九域](../llmdoc/architecture.mdx)开始。需要查旧版实现时用 Git 历史，不按旧版命令构建当前分支。
 
 ## 一、工程入口
 
 | 目录 | 职责 |
 | --- | --- |
-| [Yomori.App](src/Yomori.App/) | 原版 WinUI 主窗口。无参启动和旧快捷方式走同一窗口，页面通过 `HostPageModels` 和 `HostSession` 读取状态、提交操作。 |
-| [Yomori.Host](src/Yomori.Host/) | 配套后台。处理数据迁移、日历调度、批次执行、结算和维护。关闭前端可保留后台。 |
-| [Yomori.Client](src/Yomori.Client/) · [Yomori.Control](src/Yomori.Control/) | 前端与独立控制工具使用同一客户端核对协议、构建、进程和后台代次。使用范围见[本机管道](docs/agent-protocol.md#工作区本机管道)。 |
+| [Yomori.App](src/Yomori.App/) | WinUI 3 前端。无参启动进入独立工作区，`--legacy-ui` 经确认后才初始化旧主控。 |
 | [Yomori.Core](src/Yomori.Core/) | 不依赖 WinUI 的领域规则。依赖方向是 App → Core。 |
 | [agent-rs](agent-rs/) | 目标会话内的 Rust 代理。传输和执行的约定见[代理协议](docs/agent-protocol.md)。 |
 | [Yomori.RdpNative](src/Yomori.RdpNative/) | FreeRDP 原生桥接。实际使用的二进制由[运行时锁与构建记录](../docs/rdp-runtime-release.md)确定。 |
@@ -34,12 +32,9 @@
 
 ```powershell
 python winui3/tools/package_release.py --build-dir ci-build --backend-dir ci-backend `
-  --web-dist web/remote-client/dist `
   --assets assets --agent-rust-dir winui3/agent-rs/target/release `
   --out dist --name $name --version $version
 ```
-
-[分离验证](../.github/workflows/verify-host-split.yml)和[整包验证](../.github/workflows/verify-host-package.yml)分别核对源码与候选包。按[验收矩阵](../docs/yomori-original-winui-host-frontend-plan.md#候选包验收矩阵)记录同一构建的激活、重接、数据恢复、真机与回退证据。源码检查不会放行 S9。
 
 拿到 PR 包时选择对应成功运行的 `app-package`，核验安装程序版本、大小和 SHA-256。验收要区分打包目录、实际安装目录和正在运行的代理副本。详见[开发检查](../llmdoc/development/checks.mdx)。
 

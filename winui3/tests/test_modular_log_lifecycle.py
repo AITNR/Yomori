@@ -26,8 +26,6 @@ APP = Path(__file__).resolve().parents[1] / "src/Yomori.App"
 HOST = "ViewModels/MainViewModel"
 FEEDBACK = 'Application/Feedback/RunLogFeedback'
 DETAIL = "Views/StatsPage.ErrorLog"
-HISTORY = "ViewModels/HostPageModels.HistoryStats"
-FINDINGS = "../Yomori.Infrastructure.Windows/WorkspaceFindings"
 
 
 @dataclass(frozen=True)
@@ -599,25 +597,25 @@ class LogLifecycleChecks(unittest.TestCase):
                             "output.ErrorCaptureId = string.Empty; }")
 
     def test_detail_cache_hit_skips_inference_and_incomplete_results_are_not_saved(self):
-        self.assert_ordered(member(DETAIL, "ShowRunHistoryAsync"), "dialog.Opened +=", "replay = ReplayAsync()",
-                            "await DialogHelper.ShowAsync(dialog)", "reading.Cancel()", "await replay",
-                            "source.HistoryFindingsAsync(run, reading.Token)")
-        view = member(HISTORY, "HistoryFindingsAsync")
-        self.assert_ordered(view, "var lease = Guid.NewGuid()", 'new Command("findings", Target: batch, Lease: lease)',
-                            'phase != "analyzing"', "await Task.Delay(650, token)", "finally",
-                            'new("release-findings", Target: batch, Lease: lease)', "CancellationToken.None")
-        self.assert_ordered(member(FINDINGS, "AnalyzeAsync"), "Workspace.Load<Cache>", "cache.Key == key",
-                            'return new("cached", cache.Rows)', "using var usage = TaskLogModel.Acquire()",
-                            "session.Identity != identity", "ct.ThrowIfCancellationRequested()",
-                            "usage.ActiveSession != session", "Workspace.Save(path, new Cache(key, rows))")
-        self.assert_ordered(member(FINDINGS, "Release"), "replay.Readers.Remove((peer, lease))", "Sweep()")
-        self.assert_ordered(member(FINDINGS, "Sweep"), "replay.Readers.Count > 0", "replay.Stop()", "_jobs.Remove(batch)")
-        for forbidden in ("TaskLogModel.", "AppPaths.", "File.Read", "File.Write", "Workspace.Save"):
-            self.assertNotIn(forbidden, source(DETAIL) + source(HISTORY))
+        lookup = member(DETAIL, "ReadTimelineLogAnalysis")
+        self.assertNotIn("TaskLogModel.Acquire", lookup)
+        self.assert_ordered(lookup, "TaskLogModel.Identity", "LogAnalysisIdentity.For(model)",
+                            "Version = identity.StructureVersion, Identity = identity.Key",
+                            "taskName, log.ScriptPath, log.Original", "File.ReadAllText(path)")
+        self.assert_ordered(member("Views/StatsPage.xaml", "ShowTimelineErrorAsync"), "ReadTimelineLogAnalysis(",
+                            "needsAnalysis = analysis is { Projection: null }", "if (needsAnalysis && analysis is not null)",
+                            "dialog.Opened +=", "projectionLifetime.Cancel()", "await projectionTask")
+        self.assert_ordered(member(DETAIL, "FormatTimelineErrorLogAsync"), "using var usage = TaskLogModel.Acquire()",
+                            "analysis.Model != session.Identity", "if (label is null) completed = false;",
+                            "cancellation.ThrowIfCancellationRequested()", "ready is false || !ReferenceEquals(usage.ActiveSession, session)",
+                            "if (completed && analysis.Identity == LogAnalysisIdentity.For(session.Identity).Key",
+                            "analysis.LabelIdentity == LogAnalysisIdentity.LabelIdentity(log.ScriptPath)",
+                            "SaveTimelineLogAnalysis(analysis.CachePath, projection)")
 
     def assert_identity_check(self) -> None:
         identity = source("LogAnalysisIdentity")
         findings = source("TaskLogFindings")
+        detail = source(DETAIL)
 
         header = re.search(r"internal sealed record LogAnalysisIdentity\((.*?)\)", identity, re.S)
         self.assertIsNotNone(header)
@@ -655,11 +653,18 @@ class LogLifecycleChecks(unittest.TestCase):
                             "string.Equals(entry.Identity, expectedIdentity, StringComparison.Ordinal)",
                             "Complete = false", "Errors = Array.Empty<Finding>()")
         self.assertNotIn("error.CaptureId.Length > 0", live)
-        self.assert_ordered(member(FINDINGS, "Read"), "var identity = TaskLogModel.Identity",
-                            "version = 1, identity, lines", "previous.Key != key", "previous.Stop()",
-                            "AnalyzeAsync(batch, lines, identity, key, known, replay.Cancel.Token)")
-        self.assert_ordered(member(FINDINGS, "AnalyzeAsync"), "cache.Key == key", "session.Identity != identity",
-                            "usage.ActiveSession != session", "Workspace.Save(path, new Cache(key, rows))")
+        lookup = member(DETAIL, "ReadTimelineLogAnalysis")
+        self.assert_ordered(lookup, "LogAnalysisIdentity.For(model)",
+                            "var labelIdentity = LogAnalysisIdentity.LabelIdentity(log.ScriptPath)",
+                            "Version = identity.StructureVersion, Identity = identity.Key, LabelIdentity = labelIdentity",
+                            "taskName, log.ScriptPath, log.Original",
+                            "new TimelineLogAnalysis(path, projection, model, identity.Key, labelIdentity)")
+        fmt = member(DETAIL, "FormatTimelineErrorLogAsync")
+        self.assert_ordered(fmt, "analysis.Model != session.Identity",
+                            "analysis.Identity != LogAnalysisIdentity.For(session.Identity).Key",
+                            "if (completed && analysis.Identity == LogAnalysisIdentity.For(session.Identity).Key",
+                            "analysis.LabelIdentity == LogAnalysisIdentity.LabelIdentity(log.ScriptPath)",
+                            "SaveTimelineLogAnalysis(analysis.CachePath, projection)")
         self.assertIn("TaskLogFindings.RulesFor(session.Identity)", source("TaskLogArchiveReplay"))
         self.assertIn("recorded.Identity == expectedIdentity", source("TaskLogArchiveReplay"))
 
@@ -708,15 +713,18 @@ class LogLifecycleChecks(unittest.TestCase):
              "Complete = false, Errors = entry.Errors.Where(error => error.CaptureId.Length > 0).ToArray()",
              "read-live-keeps-stale-errors"),
             ("TaskLogArchiveReplay", "recorded.Identity == expectedIdentity &&", "", "replay-drops-live-identity"),
-            (FINDINGS, "version = 1, identity, lines", "version = 1, lines", "history-drops-model"),
-            (FINDINGS, "version = 1, identity, lines", "version = 1, identity", "history-drops-input"),
-            (FINDINGS, "cache.Key == key", "true", "history-reuses-unmatched-cache"),
-            (FINDINGS, "session.Identity != identity", "false", "history-drops-session-identity"),
+            (DETAIL, "Version = identity.StructureVersion, Identity = identity.Key, LabelIdentity = labelIdentity",
+             "Version = identity.StructureVersion, LabelIdentity = labelIdentity", "history-drops-identity"),
+            (DETAIL, "LabelIdentity = labelIdentity,", "", "history-drops-label-identity"),
+            (DETAIL, "if (analysis.Identity != LogAnalysisIdentity.For(session.Identity).Key) return null;",
+             "if (false) return null;", "format-drops-identity"),
+            (DETAIL, "analysis.LabelIdentity == LogAnalysisIdentity.LabelIdentity(log.ScriptPath))",
+             "true)", "format-drops-label-identity"),
         ]
         for file, old, new, label in mutations:
             with self.subTest(mutation=label):
                 originals = {name: source(name) for name in
-                             ("LogAnalysisIdentity", "TaskLogFindings", "TaskLogArchiveReplay", FINDINGS)}
+                             ("LogAnalysisIdentity", "TaskLogFindings", "TaskLogArchiveReplay", DETAIL)}
                 changed = originals[file].replace(old, new, 1)
                 self.assertNotEqual(originals[file], changed, old)
 
@@ -808,7 +816,10 @@ class LogLifecycleChecks(unittest.TestCase):
         self.assertEqual(_build_identity(strong, "process-a"), _build_identity(strong, "process-b"))
         self.assertEqual(_build_identity(strong, "process-a"), strong)
 
-    def test_log_analysis_identity_tracks_label_mapping_content(self):
+    def test_history_excerpt_cache_identity_tracks_label_mapping_content(self):
+        lookup = member(DETAIL, "ReadTimelineLogAnalysis")
+        self.assert_ordered(lookup, "LogAnalysisIdentity.LabelIdentity(log.ScriptPath)",
+                            "LabelIdentity = labelIdentity", "taskName, log.ScriptPath, log.Original")
         identity = source("LogAnalysisIdentity")
         for token in ("interface.json", '"tasks"', '"locales"', "zh_cn.json", '"resource"',
                       '"pipeline"', "File.ReadAllBytes"):
@@ -833,15 +844,23 @@ class LogLifecycleChecks(unittest.TestCase):
                 changed[path] = content
                 self.assertNotEqual(_label_mapping_key(changed), original)
 
-    def test_history_cache_writes_are_atomic_and_input_is_bounded(self):
-        self.assertIn("if (_tail.Count >= 500) _tail.Dequeue()", source("../Yomori.Infrastructure.Windows/WorkspaceLogs"))
-        self.assertIn("cache.Rows is { Length: <= 500 }", member(FINDINGS, "AnalyzeAsync"))
-        self.assert_ordered(member("../Yomori.Infrastructure.Windows/Workspace", "Save"),
-                            "FileMode.CreateNew", "stream.Flush(true)", "File.Move(temp, path, true)", "File.Delete(temp)")
+    def test_history_excerpt_cache_write_stays_atomic_and_bounded(self):
+        write = member(DETAIL, "SaveTimelineLogAnalysis")
+        self.assert_ordered(
+            write,
+            "const int maxCachedExcerpts = 64",
+            "var temporary = path +",
+            "File.WriteAllText(temporary, projection)",
+            "File.Move(temporary, path, overwrite: true)",
+            ".OrderByDescending(file => file.LastWriteTimeUtc).Skip(maxCachedExcerpts)",
+            "old.Delete()",
+            "File.Delete(temporary)",
+        )
 
     def test_history_replay_reuses_matching_rows_and_retries_an_incomplete_row(self):
-        self.assert_ordered(member(FINDINGS, "Read"), "_jobs.TryGetValue(batch", "new Replay(key)",
-                            "replay.Readers[(peer, lease)]", "replay.Job.IsCompletedSuccessfully")
+        self.assert_ordered(member("Views/StatsPage.LogAnalysis", "RefreshTimelineFindings"),
+                            "TaskLogArchiveReplay.Load(", "if (archives.Length == 0 || !pending)", "return;",
+                            "TaskLogArchiveReplay.ReplayAsync(")
         self.assert_ordered(member("TaskLogFindings", "ReadScan"), "scan.Creation == creation && scan.Offset <= length",
                             "scan.Rules == Rules", "scan.Anchor == Anchor(path, scan.Offset)", "return new Scan(creation, 0,")
         self.assert_ordered(member("TaskLogArchiveReplay", "ReplayAsync"), "using var usage = TaskLogModel.Acquire()",
@@ -876,7 +895,7 @@ class LogLifecycleChecks(unittest.TestCase):
             r"CaptureTaskScreenshot|RaiseTaskCompleted|FinishRunPart|TryComplete|TryFinalize)\s*\("
             r"|\bNotificationService\."
         )
-        for file in ("ExternalLogPipeline", "TaskLogModel", "TaskLogPanel", "TaskLogArchiveReplay", "TaskLogFindings", DETAIL, HISTORY, FINDINGS):
+        for file in ("ExternalLogPipeline", "TaskLogModel", "TaskLogPanel", "TaskLogArchiveReplay", "TaskLogFindings", DETAIL):
             with self.subTest(file=file):
                 self.assertEqual(forbidden.findall(source(file)), [])
 

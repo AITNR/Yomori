@@ -10,11 +10,9 @@ namespace Yomori.Views;
 public sealed partial class SettingsPage
 {
     // Text 只作草稿。尤其是端口和帧率，不能在每次输入或滚轮事件中重新配置服务。
-    private sealed record NumberField(TextBox Box, int Min, int Max, Func<int> Read, Func<int, Task> Commit);
+    private sealed record NumberField(TextBox Box, int Min, int Max, Func<int> Read, Action<int> Commit);
     private NumberField[] _numberFields = Array.Empty<NumberField>();
     private NumberField? _editingNumber;
-    private readonly System.Collections.Generic.HashSet<NumberField> _conflictingNumbers = new();
-    private long _numberGeneration;
     private int _numberBeforeEdit;
     private int _wheelRemainder;
 
@@ -23,9 +21,9 @@ public sealed partial class SettingsPage
         _numberFields = new[]
         {
             new NumberField(ShutdownDelayBox, 0, 86400, () => VM.CaptureSettingsUiSnapshot().ShutdownDelaySeconds,
-                value => VM.SetShutdownDelaySecondsAsync(value)),
+                value => VM.SetShutdownDelaySeconds(value)),
             new NumberField(ConnectTimeoutBox, Models.RdpConfig.MinConnectTimeout, Models.RdpConfig.MaxConnectTimeout, () => VM.CaptureSettingsUiSnapshot().ConnectTimeoutSeconds,
-                value => VM.SetConnectTimeoutSecondsAsync(value)),
+                value => VM.SetConnectTimeoutSeconds(value)),
             new NumberField(ExternalLogKeepBox, 1, 365, () => VM.CaptureSettingsUiSnapshot().ExternalLogKeepFiles,
                 SaveExternalLogKeep),
             new NumberField(McpPortBox, 1024, 65535, () => VM.CaptureMcpUiSnapshot().Port, SaveMcpPort),
@@ -65,8 +63,6 @@ public sealed partial class SettingsPage
         {
             VM.SettingsNumericValuesChanged -= OnNumberChanged;
             _editingNumber = null;
-            _conflictingNumbers.Clear();
-            VM.SetSettingsDraft("number", false);
         };
     }
 
@@ -76,14 +72,16 @@ public sealed partial class SettingsPage
         foreach (var field in _numberFields)
         {
             var value = field.Read();
-            if (field == _editingNumber && field.Box.IsEnabled) continue;
-            if (field == _editingNumber) _editingNumber = null;
-            if (_conflictingNumbers.Contains(field) && field.Box.IsEnabled &&
-                (!TryReadNumber(field.Box, out var draft) || draft != value)) continue;
-            _conflictingNumbers.Remove(field);
+            if (field == _editingNumber)
+            {
+                if (field.Box.IsEnabled && value == _numberBeforeEdit) continue;
+                // 外部同步优先；仍聚焦时从新值开始下一次编辑。
+                _numberBeforeEdit = value;
+                _wheelRemainder = 0;
+                if (!field.Box.IsEnabled) _editingNumber = null;
+            }
             field.Box.Text = value.ToString(CultureInfo.InvariantCulture);
         }
-        VM.SetSettingsDraft("number", _editingNumber != null || _conflictingNumbers.Count != 0);
     }
 
     private void BeginNumberEdit(NumberField field)
@@ -91,8 +89,6 @@ public sealed partial class SettingsPage
         if (_unloaded || !field.Box.IsEnabled || _editingNumber == field) return;
         EndNumberEdit();
         _editingNumber = field;
-        _numberGeneration = VM.SettingsGeneration;
-        VM.SetSettingsDraft("number", true);
         _numberBeforeEdit = field.Read();
         _wheelRemainder = 0;
         // 等首次鼠标定位光标后再全选；不干扰后续单击和局部选择。
@@ -104,34 +100,22 @@ public sealed partial class SettingsPage
         });
     }
 
-    private async void EndNumberEdit(bool cancel = false, bool moveFocus = false, bool explicitSubmit = false)
+    private void EndNumberEdit(bool cancel = false, bool moveFocus = false)
     {
         if (_editingNumber is not { } field) return;
         _editingNumber = null; // 移焦和回填可能再次引发 LostFocus。
         if (_unloaded) return;
         var box = field.Box;
         var current = field.Read();
-        var conflict = _conflictingNumbers.Remove(field);
-        VM.SetSettingsDraft("number", _conflictingNumbers.Count != 0);
-        if (!cancel && !_syncing && IsLoaded && box.IsEnabled)
+        if (!cancel && !_syncing && IsLoaded && box.IsEnabled && current == _numberBeforeEdit)
         {
             if (!TryReadNumber(box, out var value) || value < field.Min || value > field.Max)
             {
                 ShowSettingsStatus($"请输入 {field.Min}–{field.Max} 的整数，已恢复原值。");
             }
-            else if (value != current && (conflict || value != _numberBeforeEdit))
+            else if (value != current)
             {
-                if (_numberGeneration != VM.SettingsGeneration || current != _numberBeforeEdit || (conflict && !explicitSubmit))
-                {
-                    _conflictingNumbers.Add(field);
-                    VM.SetSettingsDraft("number", true);
-                    ShowSettingsStatus($"后台当前值为 {current}，已保留输入。请重新聚焦后按 Enter 确认，或按 Esc 放弃。");
-                    if (moveFocus && box.FocusState != FocusState.Unfocused) SettingsScroll.Focus(FocusState.Programmatic);
-                    return;
-                }
-                var generation = _loadGeneration;
-                await field.Commit(value);
-                if (!IsCurrentLoad(generation) || _editingNumber == field) return;
+                field.Commit(value);
             }
         }
         box.Text = field.Read().ToString(CultureInfo.InvariantCulture);
@@ -157,7 +141,7 @@ public sealed partial class SettingsPage
             case VirtualKey.Enter:
             case VirtualKey.Escape:
                 e.Handled = true;
-                EndNumberEdit(cancel: e.Key == VirtualKey.Escape, moveFocus: true, explicitSubmit: e.Key == VirtualKey.Enter);
+                EndNumberEdit(cancel: e.Key == VirtualKey.Escape, moveFocus: true);
                 break;
             case VirtualKey.Up:
             case VirtualKey.Down:

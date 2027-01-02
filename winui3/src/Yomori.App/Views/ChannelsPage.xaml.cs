@@ -13,16 +13,27 @@ using Microsoft.UI.Xaml.Media.Animation;
 using Yomori.Helpers;
 using Yomori.Models;
 using Yomori.Services;
-using Yomori.Contracts;
 using Yomori.ViewModels;
 
 namespace Yomori.Views;
 
 /// <summary>
-/// 只在界面持有编辑草稿。连接和授权由当前 Host 会话核对并执行。
+/// 通道管理 · 配置页（菜单和画面归属见 llmdoc/desktop/surface.mdx，
+/// 由原 <c>RdpPage</c> 改造）。
+///
+/// 本页负责<b>配</b>：左边选通道（增删改），右边编辑该通道的名称 / 主机 / 账户 /
+/// 桥目录 / 凭据 / 分辨率。2026-11-12 起「通道预检」与「全局执行与通知设置」整体迁到
+/// <see cref="SettingsPage"/>；每条通道的<b>画面</b>在多画面页
+/// （<see cref="RdpMultiViewPage"/>）与各通道子页（<see cref="RdpChannelPage"/>）里。
+///
+/// 画面控件仍然留在这里（折叠状态）：一是自检模式 <c>--embed-vm</c> 要用，
+/// 二是全屏 / 键盘接管那套逻辑与它绑在一起。
 /// </summary>
 public sealed partial class ChannelsPage : Page
 {
+    /// <summary>自检模式（<c>--embed-vm host user pwd</c>）下才允许本页自己挂画面。</summary>
+    private readonly bool _selfCheckEmbed;
+
     /// <summary>「已保存 HH:MM」状态定时收起（字段持有防 GC）。</summary>
     private DispatcherQueueTimer? _saveStatusTimer;
 
@@ -37,8 +48,21 @@ public sealed partial class ChannelsPage : Page
         CustomResolutionWidthBox.TextChanged += OnCustomResolutionTextChanged;
         CustomResolutionHeightBox.TextChanged += OnCustomResolutionTextChanged;
 
-        ChannelHostBox.TextChanged += (_, _) => ChannelPasswordInput.Password = string.Empty;
-        ChannelUserTextBox.TextChanged += (_, _) => ChannelPasswordInput.Password = string.Empty;
+        _selfCheckEmbed = Program.EmbedVmArgs is not null;
+
+        // 会话处理由任务的收尾行决定，本页不再提供该下拉框（见 llmdoc/tasks/edit.mdx）。
+        // 渲染后端 / 解码方式两个下拉连同「执行与通知」卡一起迁到设置页（SettingsPage），
+        // 它们的 ItemsSource 初始化与选中值同步也在那边，本页不再碰。
+
+        // 画面控件诊断直接进运行日志（便于无人值守验收）
+        EmbedView.DiagnosticLog = VM.AppendLog;
+
+        // 画面上的 F11 请求全屏。全屏编排收在共用类里 ——
+        // 通道页用的是同一份（正常模式下画面在那边，全屏也必须从那边进得去）。
+        _fullScreen = new RdpFullScreenCoordinator(EmbedView, VM.AppendLog, OnFullScreenStateChanged);
+
+        // 内嵌连接实例变化 → 按钮状态与（自检模式下）画面接管
+        VM.EmbedClientChanged += OnEmbedClientChanged;
     }
 
     internal IChannelsPage VM => App.Channels;
@@ -49,24 +73,47 @@ public sealed partial class ChannelsPage : Page
     {
         VM.PropertyChanged += OnViewModelPropertyChanged;
 
-        VM.RefreshChannelReadiness();
+        // 全局预检（RefreshRdpReadiness）与执行 / 通知设置已迁到设置页。
         // 这里只刷「每通道预检」—— 编辑卡里的凭据 / 授权状态也由它带出来。
-
+        VM.RefreshChannelReadiness();
         SyncChannelResolution();
         SyncChannelChrome();
 
         // 目标账户下拉的数据源：只读扫描本机账户（放后台，回来后自己切回 UI 线程）
         ReloadLocalUsers();
 
+        if (VM.ActiveEmbedClient is not null)
+        {
+            ApplyEmbedClientState();
+        }
+
+        // M5/M6 自检通道：--embed-vm 走正式 VM 连接路径（client_mode=embedded →
+        // ConnectSurface → TryStartEmbeddedConnect → EmbedClientChanged → 画面接管）
+        var autoVm = Program.EmbedVmArgs;
+        if (autoVm is { Length: 3 })
+        {
+            CollapseNonEmbedSections();
+            VM.PrepareEmbeddedProbe(autoVm[0], autoVm[1], autoVm[2]);
+            _ = DispatcherQueue.TryEnqueue(() => VM.ConnectSurface());
+        }
     }
 
-    // Text boxes update the shared draft on each keystroke. Navigation never commits it.
-    public void CommitAndFlushBeforeLeaving() => ChannelPasswordInput.Password = string.Empty;
+    public void CommitAndFlushBeforeLeaving()
+    {
+        if (VM.SelectedChannel is { } channel)
+        {
+            if (ChannelNameBox is not null) channel.Name = ChannelNameBox.Text ?? string.Empty;
+            if (ChannelHostBox is not null) channel.Host = ChannelHostBox.Text ?? string.Empty;
+            if (ChannelUserTextBox is { Visibility: Visibility.Visible }) channel.User = ChannelUserTextBox.Text ?? string.Empty;
+            if (ChannelBridgeBox is not null) channel.BridgePath = ChannelBridgeBox.Text ?? string.Empty;
+        }
+        VM.FlushAutoSave();
+    }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
-        ++_localUserScanSequence;
-        ChannelPasswordInput.Password = string.Empty;
+        VM.FlushAutoSave();
+
         // 页面卸载后动画回调不能再碰控件
         CancelChannelEditorAnimation();
         _saveStatusTimer?.Stop();
@@ -74,6 +121,11 @@ public sealed partial class ChannelsPage : Page
         // 页面切换（Frame.Navigate 每次新建实例）：解除订阅。
         // 内嵌连接归 VM 持有，不受页面生命周期影响。
         VM.PropertyChanged -= OnViewModelPropertyChanged;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+        // 只解绑订阅，不结束全屏：全屏窗口是独立窗口，切页不该把它关掉
+        _fullScreen?.Detach();
+        EmbedView.DetachClient();
+        _embedStatsTimer?.Stop();
     }
 
     /// <summary>通道编辑卡入场动画挂字段保活（Storyboard 不自持引用）。</summary>
@@ -85,7 +137,6 @@ public sealed partial class ChannelsPage : Page
         switch (e.PropertyName)
         {
             case nameof(IChannelsPage.SelectedChannel):
-                ChannelPasswordInput.Password = string.Empty;
                 if (!ReferenceEquals(_resolutionChannel, VM.SelectedChannel))
                 {
                     SyncChannelResolution();
@@ -97,11 +148,6 @@ public sealed partial class ChannelsPage : Page
                 // 只有真正换选中通道才播；Channels / ActiveSession 那些 1Hz 刷新别反复闪
                 PlayChannelEditorEntrance();
                 break;
-            case nameof(IChannelsPage.ChannelResolutionKey):
-                SyncChannelResolution();
-                break;
-            case nameof(IChannelsPage.ChannelBusy):
-            case nameof(IChannelsPage.ChannelGrantText):
             case nameof(IChannelsPage.Channels):
             case nameof(IChannelsPage.ChannelCredentialText):
             case nameof(PageChange.ActiveSession):
@@ -187,11 +233,7 @@ public sealed partial class ChannelsPage : Page
         ChannelEmptyBar.IsOpen = VM.Channels.Count == 0;
 
         // Border 没有 IsEnabled（那是 Control 上的），用「点不动 + 变灰」表达同一件事
-        ChannelEditorCard.IsHitTestVisible = VM.HasSelectedChannel;
-        ChannelList.IsEnabled = !VM.ChannelBusy;
-        AddButton.IsEnabled = !VM.ChannelBusy;
-        ChannelForm.IsEnabled = VM.HasSelectedChannel;
-        AdminGrantInfoBar.IsOpen = VM.ChannelGrantText == "未授予管理员权限";
+        ChannelEditorCard.IsHitTestVisible = selected is not null;
         ChannelEditorCard.Opacity = selected is null ? 0.5 : 1.0;
 
         ChannelEditorHint.Text = selected is null
@@ -200,6 +242,26 @@ public sealed partial class ChannelsPage : Page
 
         // 账户状态提示与凭据状态绑在一起（保存凭据后要立刻从「未保存」变成「已保存」）
         RefreshChannelUserHint();
+    }
+
+    /// <summary>自检模式：折叠本页除画面卡以外的全部内容，让画面直接进视口。</summary>
+    private void CollapseNonEmbedSections()
+    {
+        if (EmbedCard.Parent is not Panel root)
+        {
+            return;
+        }
+
+        foreach (var child in root.Children)
+        {
+            if (child is FrameworkElement fe && !ReferenceEquals(child, EmbedCard))
+            {
+                fe.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        // 折叠它的是上面那圈，自己得显出来
+        EmbedCard.Visibility = Visibility.Visible;
     }
 
     // ---------------- 新建（通道 / 账户） ----------------
@@ -227,7 +289,7 @@ public sealed partial class ChannelsPage : Page
             switch (await AskCreateModeAsync())
             {
                 case CreateMode.ReuseAccount:
-                    VM.NewChannel();
+                    AddChannel();
                     break;
 
                 case CreateMode.CreateAccount:
@@ -235,11 +297,13 @@ public sealed partial class ChannelsPage : Page
                     break;
             }
         }
-        catch (Exception error)
+        catch (Exception ex)
         {
-            if (IsLoaded && error is not OperationCanceledException { CancellationToken.IsCancellationRequested: true })
-                FailureLog.Write("channels.create", code: error.HResult, localOnly: true, coalesce: true);
-            VM.AppendLog("未能完成新建流程，请刷新后核对本机账户和通道。");
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.channels-page-xaml.on-create.1f3a15dc", handledRoute: true);
+            // async void 里漏出去的异常会直接掀掉进程 —— 就地收口并落盘
+            AppPaths.WriteStartupError(ex);
+            VM.AppendLog($"[会话通道] 新建流程出错：{ex.GetType().Name}：{ex.Message}");
         }
     }
 
@@ -303,20 +367,120 @@ public sealed partial class ChannelsPage : Page
         };
     }
 
+    /// <summary>
+    /// 在本机创建一个 Windows 本地账户，供通道当目标账户用。
+    /// </summary>
+    /// <remarks>
+    /// <para>通道要的账户有三个隐形要求：能远程登录、有管理员权限、密码不能几十天后过期。
+    /// 让用户去「Windows 设置 → 账户」里建完再回来补这三件事，等于每次都要记一遍 ——
+    /// 所以「建账户 + 加组 + 密码策略 + 可选的登录界面隐藏」在这里一次做完
+    /// （见 <see cref="LocalUserAccountService.Create"/>、<see cref="LocalUserVisibility"/>）。</para>
+    /// <para>本机一条通道都没有时，建完账户会顺手建一条通道并把账户填进去 —— 否则账户建好了没地方落，
+    /// 用户还得再点一次「新建」。</para>
+    /// <para>密码在对话框里刚输过一次，所以默认顺手写成该通道的凭据（对话框里有勾选开关）——
+    /// 不让用户为了同一条密码在通道里再敲一遍。</para>
+    /// </remarks>
     private async Task CreateLocalUserFlowAsync()
     {
-        if (!IsLoaded || VM.ChannelBusy) return;
-        var dialog = new CreateLocalUserDialog(true) { XamlRoot = XamlRoot };
-        if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary || dialog.Request is not { } request || !IsLoaded) return;
-        await VM.CreateChannelAccountAsync(request.Name, request.Password, request.MakeAdmin, request.HideFromLogon, request.AutoSaveCredential);
-        if (IsLoaded) ReloadLocalUsers();
+        if (App.MainWindow?.Content?.XamlRoot is null)
+        {
+            return;   // 没有窗口就没有输入框（自检 / 无人值守）
+        }
+
+        // 凭据按「主机 + 账户」存。没有通道时建完会新建一条（主机继承全局设置），
+        // 所以这里按"那条将要出现的通道"判断能不能存凭据，而不是只看当前有没有选中通道。
+        var canAutoSave = VM.SelectedChannel is { } selected
+            ? RdpTargets.IsLocal(selected.Host)
+            : VM.RdpTargetIsLocal;
+
+        var dialog = new CreateLocalUserDialog(canAutoSave) { XamlRoot = App.MainWindow.Content.XamlRoot };
+        var result = await DialogHelper.ShowAsync(dialog);
+
+        // 校验全部在对话框里做，走到这里 Request 一定已通过校验；取消时它是 null
+        var request = dialog.Request;
+        if (result != ContentDialogResult.Primary || request is null)
+        {
+            return;
+        }
+
+        var created = LocalUserAccountService.Create(
+            request.Value.Name,
+            request.Value.Password,
+            "由 Yomori 创建",
+            request.Value.MakeAdmin,
+            VM.ChannelPasswordNeverExpires,
+            request.Value.HideFromLogon);
+
+        VM.AppendLog($"[会话通道] 新建本机用户「{request.Value.Name}」：{created.Message}（{created.Detail}）");
+
+        // 建成了就先刷新选择器，让新账户马上可选（哪怕用户这次不打算配通道）
+        if (created.Ok)
+        {
+            ReloadLocalUsers();
+        }
+
+        // 一条通道都没有：顺手建一条，否则账户建好没地方落
+        if (created.Ok && VM.Channels.Count == 0)
+        {
+            AddChannel();
+            if (VM.SelectedChannel is { } fresh)
+            {
+                canAutoSave = RdpTargets.IsLocal(fresh.Host);
+            }
+        }
+
+        var channel = VM.SelectedChannel;
+        var autoSaved = false;
+
+        if (created.Ok && canAutoSave && request.Value.AutoSaveCredential && channel is not null)
+        {
+            channel.User = created.AccountName;
+            VM.PersistChannelEdits();
+            VM.SaveChannelCredential(request.Value.Password);
+
+            // SaveChannelCredential 自己会弹失败框；这里只负责核实"是不是真的存进去了"
+            autoSaved = RdpCredentialStore.Exists(channel.Host, created.AccountName);
+            VM.AppendLog(autoSaved
+                ? $"[会话通道] 已把「{created.AccountName}」填进通道「{channel.DisplayName}」并保存凭据。"
+                : $"[会话通道] 已把「{created.AccountName}」填进通道「{channel.DisplayName}」，"
+                  + "但凭据没能保存，需要在通道里手动保存一次。");
+        }
+
+        var message = autoSaved
+            ? $"{created.Message}{Environment.NewLine}已填进通道「{channel!.DisplayName}」并保存好凭据，可以直接用了。"
+            : created.Message;
+
+        var answer = await DialogHelper.ShowMessageAsync(
+            created.Ok ? "已创建本机用户" : "未能创建本机用户",
+            created.Ok
+                ? $"{message}{Environment.NewLine}{Environment.NewLine}{created.Detail}"
+                : message,
+            "知道了",
+            created.Ok && channel is not null && !autoSaved ? "填入当前通道" : null);
+
+        if (!created.Ok || autoSaved || answer != ContentDialogResult.Primary || channel is null)
+        {
+            return;
+        }
+
+        channel.User = created.AccountName;
+        VM.PersistChannelEdits();
+        VM.RefreshChannelReadiness();
+        SyncChannelChrome();
+
+        // 填完账户还差凭据：把焦点放到密码框，别让用户自己去找下一步
+        ChannelPasswordInput.Focus(FocusState.Programmatic);
+        VM.AppendLog($"[会话通道] 已把账户「{created.AccountName}」填进通道「{channel.DisplayName}」，"
+                     + "下一步是「保存凭据」。");
     }
 
+    // ---------------- 目标账户选择器 ----------------
+
     /// <summary>适合用作通道目标的本机账户。</summary>
-    private List<ChannelAccount> _localUsers = new();
+    private List<LocalUserEntry> _localUsers = new();
 
     /// <summary>扫描到的**全部**本机账户。只用于解释"为什么某个账户不在下拉里"，不进下拉。</summary>
-    private List<ChannelAccount> _allLocalUsers = new();
+    private List<LocalUserEntry> _allLocalUsers = new();
 
     /// <summary>上一轮扫描的一句话概况，供提示行与运行日志使用。</summary>
     private string _localUserSummary = "尚未扫描本机账户。";
@@ -333,17 +497,50 @@ public sealed partial class ChannelsPage : Page
     private async Task LoadLocalUsersAsync()
     {
         var sequence = ++_localUserScanSequence;
-        var details = await VM.InspectChannelsAsync();
-        if (sequence != _localUserScanSequence || !IsLoaded || !ChannelUserBox.IsLoaded) return;
-        _allLocalUsers = details?.Accounts?.ToList() ?? new();
-        _localUsers = _allLocalUsers.Where(a => a.Usable).ToList();
-        _localUserScanCode = details?.Accounts == null ? -1 : 0;
-        _localUserPartialDetails = details?.Partial == true;
-        _localUserSummary = _localUserScanCode != 0 ? "暂时无法读取本机账户" : _localUserPartialDetails
-            ? "部分账户信息未能核实" : $"本机可用账户 {_localUsers.Count} 个";
+        var queue = DispatcherQueue;
+        var correlation = Guid.NewGuid().ToString("N")[..12];
+        LocalUserScan scan;
+        try
+        {
+            // 十几次 netapi32 调用，放后台；回来必须显式切回 UI 线程再碰控件与绑定
+            scan = await Task.Run(() => LocalUserDirectory.Scan(Environment.MachineName, correlation));
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("local-account.channel-scan", ex, correlation);
+            scan = new LocalUserScan
+            {
+                Code = -1,
+                Error = $"扫描本机账户出错。诊断编号 {correlation}。",
+            };
+        }
+
+        if (!queue.TryEnqueue(() =>
+            {
+                if (sequence != _localUserScanSequence) return;
+                try { ApplyLocalUserScan(scan); }
+                catch (Exception error) { FailureLog.Write("local-account.apply-channel-scan", error, correlation); }
+            }))
+            FailureLog.Write("local-account.channel-scan-dispatch-rejected", correlation: correlation, level: FailureLog.Level.Warning);
+    }
+
+    private void ApplyLocalUserScan(LocalUserScan scan)
+    {
+        // 扫描是异步的：回来时页面可能已经被导航走了，别再往控件上写字
+        if (!ChannelUserBox.IsLoaded)
+        {
+            return;
+        }
+
+        _localUsers = scan.Usable.ToList();
+        _allLocalUsers = scan.All.ToList();
+        _localUserScanCode = scan.Code;
+        _localUserPartialDetails = scan.PartialDetails;
+        _localUserSummary = scan.Error.Length > 0 ? scan.Error : scan.Summary;
+
         ApplyLocalUserItems();
         RefreshChannelUserHint();
-
+        VM.AppendLog($"[会话通道] 本机账户扫描：{_localUserSummary}");
     }
 
     /// <summary>
@@ -405,10 +602,10 @@ public sealed partial class ChannelsPage : Page
         }
     }
 
-    /// <summary>用户在下拉里选了账户，更新通道草稿。</summary>
+    /// <summary>用户在下拉里选了账户：写回通道并落盘。</summary>
     private void OnChannelUserSelected(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncingUserBox || ChannelUserBox.SelectedItem is not ChannelAccount entry)
+        if (_syncingUserBox || ChannelUserBox.SelectedItem is not LocalUserEntry entry)
         {
             return;
         }
@@ -421,10 +618,9 @@ public sealed partial class ChannelsPage : Page
             return;
         }
 
-        ChannelPasswordInput.Password = string.Empty;
         channel.User = entry.Name;
-
-
+        VM.PersistChannelEdits();
+        VM.RefreshChannelReadiness();
         SyncChannelChrome();
     }
 
@@ -501,23 +697,19 @@ public sealed partial class ChannelsPage : Page
 
     // ---------------- 通道增删改 ----------------
 
-    private async void OnRemoveChannel(object sender, RoutedEventArgs e) => await VM.RemoveChannelAsync();
-    private void OnDiscardChannel(object sender, RoutedEventArgs e)
+    private void AddChannel()
     {
-        ChannelPasswordInput.Password = string.Empty;
-        VM.DiscardChannel();
-        SyncChannelResolution();
-        ApplyLocalUserItems();
+        VM.AddChannelCommand.Execute(null);
+        SyncChannelChrome();
     }
-    private async void OnChannelEnabledChanged(object sender, RoutedEventArgs e)
+
+    private void OnRemoveChannel(object sender, RoutedEventArgs e)
     {
-        if (sender is not ToggleSwitch { IsLoaded: true } toggle || VM.SelectedChannel is not { } channel ||
-            channel.Enabled == toggle.IsOn || VM.ChannelBusy) return;
-        await VM.ChangeChannelEnabledAsync(toggle.IsOn);
-        if (IsLoaded && VM.SelectedChannel is { } current) toggle.IsOn = current.Enabled;
+        VM.RemoveChannelCommand.Execute(VM.SelectedChannel);
+        SyncChannelChrome();
     }
-    private async void OnConnectChannel(object sender, RoutedEventArgs e) => await VM.ConnectChannelAsync();
-    private async void OnSaveChannelEdits(object sender, RoutedEventArgs e)
+
+    private void OnSaveChannelEdits(object sender, RoutedEventArgs e)
     {
         _saveStatusTimer?.Stop();
         SaveStatusText.Visibility = Visibility.Collapsed;
@@ -527,7 +719,7 @@ public sealed partial class ChannelsPage : Page
             return;
         }
 
-
+        (int Width, int Height)? resolution = null;
         if (CustomResolutionEditor.Visibility == Visibility.Visible)
         {
             if (!TryReadResolutionDimension(CustomResolutionWidthBox, "宽度", RdpResolutions.MinWidth, RdpResolutions.MaxWidth, out var width)
@@ -536,11 +728,10 @@ public sealed partial class ChannelsPage : Page
                 return;
             }
 
-            channel.DesktopWidth = width;
-            channel.DesktopHeight = height;
+            resolution = (width, height);
         }
 
-        if (!await VM.SaveChannelAsync(channel) || !IsLoaded)
+        if (!VM.SaveChannelEdits(channel, resolution))
         {
             return;
         }
@@ -580,9 +771,7 @@ public sealed partial class ChannelsPage : Page
             return;
         }
 
-        var dimensions = RdpResolutions.Parse(key);
-        channel.DesktopWidth = dimensions.Width;
-        channel.DesktopHeight = dimensions.Height;
+        VM.SaveChannelResolutionPreset(channel, key);
         SyncChannelResolution();
     }
 
@@ -606,11 +795,6 @@ public sealed partial class ChannelsPage : Page
     private void OnCustomResolutionTextChanged(object sender, TextChangedEventArgs e)
     {
         CustomResolutionError.Visibility = Visibility.Collapsed;
-        if (!_syncingChannelResolution && _resolutionChannel is { } row && ReferenceEquals(row, VM.SelectedChannel) &&
-            CustomResolutionEditor.Visibility == Visibility.Visible && int.TryParse(CustomResolutionWidthBox.Text, out int width) &&
-            int.TryParse(CustomResolutionHeightBox.Text, out int height) &&
-            width is >= RdpResolutions.MinWidth and <= RdpResolutions.MaxWidth && height is >= RdpResolutions.MinHeight and <= RdpResolutions.MaxHeight)
-        { row.DesktopWidth = width; row.DesktopHeight = height; }
     }
 
     private bool TryReadResolutionDimension(TextBox input, string label, int min, int max, out int value)
@@ -646,18 +830,36 @@ public sealed partial class ChannelsPage : Page
         _saveStatusTimer.Start();
     }
 
-    private async void OnConfirmAdminGrant(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 页内确认授权入口：不再由本页弹 ContentDialog，沿用 VM 既有的凭据/授权流程。
+    /// 这里只负责把输入交给 VM，结果仍由 ChannelGrantText 就地显示。
+    /// </summary>
+    private void OnConfirmAdminGrant(object sender, RoutedEventArgs e)
     {
-        await VM.GrantChannelAsync();
-        if (IsLoaded) ReloadLocalUsers();
+        if (string.IsNullOrEmpty(ChannelPasswordInput.Password))
+        {
+            VM.AppendLog("请先输入登录密码，再确认管理员授权。");
+            return;
+        }
+
+        VM.SaveChannelCredential(ChannelPasswordInput.Password);
+        ChannelPasswordInput.Password = string.Empty;
+        SyncChannelChrome();
     }
 
-    private async void OnControlLockChanged(object sender, RoutedEventArgs e)
+    /// <summary>
+    /// 文本类字段（名称 / 主机 / 账户 / 桥目录）没有"选中即保存"的时机，
+    /// 失焦时轻量落盘一次，免得用户填完直接切页面就丢了。
+    /// </summary>
+    private void OnControlLockChanged(object sender, RoutedEventArgs e)
     {
         if (sender is not ToggleSwitch { IsLoaded: true } toggle || VM.SelectedChannel is not { } channel ||
-            toggle.IsOn == channel.AllInputLocked || VM.ChannelBusy) return;
-        await VM.ChangeChannelLockAsync(channel, toggle.IsOn);
-        if (IsLoaded && VM.SelectedChannel is { } current) toggle.IsOn = current.AllInputLocked;
+            toggle.IsOn == channel.AllInputLocked) return;
+        if (!VM.SetControlLock(channel, toggle.IsOn))
+        {
+            toggle.IsOn = channel.AllInputLocked;
+            VM.AppendLog("[通道] 全部输入锁保存失败，已恢复原设置。");
+        }
     }
 
     private void OnChannelFieldLostFocus(object sender, RoutedEventArgs e)
@@ -679,7 +881,7 @@ public sealed partial class ChannelsPage : Page
             }
         }
 
-
+        VM.PersistChannelEdits();
         SyncChannelChrome();
 
         // 主机在「本机 ↔ 远程」之间切换时，账户下拉的来源要跟着变（远程主机上没有本机账户）
@@ -697,25 +899,135 @@ public sealed partial class ChannelsPage : Page
 
         channel.Host = RdpTargets.MstscLoopbackAlias;
         ChannelHostBox.Text = channel.Host;
-
-
+        VM.PersistChannelEdits();
+        VM.RefreshChannelReadiness();
         SyncChannelChrome();
         ApplyLocalUserItems();
     }
 
-    private async void OnOpenChannelBridgeFolder(object sender, RoutedEventArgs e) => await VM.OpenChannelBridgeAsync();
-    private async void OnSaveChannelCredential(object sender, RoutedEventArgs e)
+    private void OnOpenChannelBridgeFolder(object sender, RoutedEventArgs e)
     {
-        var password = ChannelPasswordInput.Password;
-        ChannelPasswordInput.Password = string.Empty;
-        await VM.UpdateCredentialAsync(password);
+        VM.OpenChannelBridgeFolderCommand.Execute(null);
+        SyncChannelChrome();
     }
-    private async void OnClearChannelCredential(object sender, RoutedEventArgs e)
+
+    private void OnSaveChannelCredential(object sender, RoutedEventArgs e)
     {
+        VM.SaveChannelCredential(ChannelPasswordInput.Password);
         ChannelPasswordInput.Password = string.Empty;
-        await VM.UpdateCredentialAsync(null);
+        SyncChannelChrome();
+    }
+
+    private void OnClearChannelCredential(object sender, RoutedEventArgs e)
+    {
+        VM.ClearChannelCredential();
+        SyncChannelChrome();
     }
 
     /// <summary>跳到任务执行页 —— 那边才是"哪条通道跑哪些任务"的地方（本页只管配通道）。</summary>
     private void OnOpenTasks(object sender, RoutedEventArgs e) => VM.Navigate("daily-orchestration");
+
+    // ---------------- 内嵌画面（正常折叠；自检模式与全屏时用到） ----------------
+
+    private void OnEmbedClientChanged()
+    {
+        // 事件可能来自原生线程：调度到 UI 线程再碰控件
+        var enqueued = DispatcherQueue.TryEnqueue(() => ApplyEmbedClientState());
+        _ = enqueued;
+    }
+
+    /// <summary>
+    /// 把 VM 当前内嵌连接状态同步到按钮与画面。
+    ///
+    /// 画面挂载（<c>AttachClient</c>）**只在自检模式下做**：正常运行时一个 client 只能挂一块画面，
+    /// 画面归各通道页（<see cref="RdpChannelPage"/>），本页若也挂上就会和它抢渲染视图。
+    /// </summary>
+    private void ApplyEmbedClientState()
+    {
+        var client = VM.ActiveEmbedClient;
+
+        if (client is not null)
+        {
+            EmbedConnectButton.IsEnabled = false;
+            EmbedDisconnectButton.IsEnabled = true;
+            EmbedFullScreenButton.IsEnabled = true;
+
+            if (_selfCheckEmbed && !ReferenceEquals(EmbedView.CurrentClient, client))
+            {
+                EmbedView.AttachClient(client);
+                StartEmbedStats();
+            }
+
+            EmbedStatusText.Text = _selfCheckEmbed
+                ? "自检模式：画面显示在本页。"
+                : $"内嵌画面正在通道「{VM.ActiveEmbedChannelName}」的页面里显示。";
+        }
+        else
+        {
+            EmbedConnectButton.IsEnabled = true;
+            EmbedDisconnectButton.IsEnabled = false;
+            EmbedFullScreenButton.IsEnabled = false;
+            _embedStatsTimer?.Stop();
+            EmbedStatusText.Text = "内嵌连接已断开（目标会话保留）。";
+        }
+    }
+
+    private void OnEmbedConnect(object sender, RoutedEventArgs e)
+    {
+        // ⚠️ 判据必须是「FreeRDP 内嵌」这一种，不能写 !IsEmbeddedMode：
+        // 那样 mstscax（内嵌控件）也会被判成 mstsc 独立窗口，用户明明选了内嵌控件
+        // 却被告知「当前是 mstsc 独立窗口模式」。
+        if (!VM.IsEmbeddedMode)
+        {
+            EmbedStatusText.Text = VM.UsesMstscaxMode
+                ? "当前是「内嵌远程桌面控件（mstscax）」模式；这一路画面在通道页 / 多画面页里，不用这张卡片。"
+                : "当前是 mstsc 独立窗口模式；要内嵌画面请先把连接方式切到「内嵌」。";
+            return;
+        }
+
+        VM.ConnectSurface();
+    }
+
+    private void OnEmbedDisconnect(object sender, RoutedEventArgs e)
+    {
+        // 先让 VM 释放连接（真实 client 归它持有），再复位本页视图 ——
+        // 只断视图会让 VM 里留下一条"没有画面的活连接"，下次连接判定会误以为还在。
+        VM.DisposeEmbedClient();
+        EmbedView.Disconnect();
+        EmbedConnectButton.IsEnabled = true;
+        EmbedDisconnectButton.IsEnabled = false;
+        EmbedStatusText.Text = "已断开。";
+    }
+
+    /// <summary>画面帧数/键盘计数状态栏（每秒刷新）。</summary>
+    private void StartEmbedStats()
+    {
+        _embedStatsTimer?.Stop();
+        _embedStatsTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _embedStatsTimer.Tick += (_, _) =>
+            EmbedStatusText.Text = $"画面 {EmbedView.FramesRendered} 帧 | 键盘 {EmbedView.KeysForwarded} 键";
+        _embedStatsTimer.Start();
+    }
+
+    // ---------------- 全屏 + WH_KEYBOARD_LL 键盘接管 ----------------
+
+    /// <summary>画面帧数 / 键盘计数的状态栏计时器（自检模式下才有内容）。</summary>
+    private DispatcherTimer? _embedStatsTimer;
+
+    /// <summary>
+    /// 全屏编排：全屏窗口 + 键盘接管 + 宿主渲染挂起 —— 与通道页（<see cref="RdpChannelPage"/>）共用同一实现。
+    /// 这段逻辑原先内联在本页，导致正常模式下画面在通道页、却没有任何入口能触发全屏。
+    /// </summary>
+    private RdpFullScreenCoordinator? _fullScreen;
+
+    private void OnEmbedFullScreenToggle(object sender, RoutedEventArgs e) => _fullScreen?.Toggle();
+
+    /// <summary>全屏状态变化：切按钮文案与状态提示。</summary>
+    private void OnFullScreenStateChanged(bool active)
+    {
+        EmbedFullScreenButton.Content = active ? "退出全屏" : "全屏";
+        EmbedStatusText.Text = active
+            ? "全屏中：键盘全部转投远端（F11 退出）"
+            : "已退出全屏。";
+    }
 }

@@ -5,19 +5,22 @@ using System.ComponentModel;
 namespace Yomori.ViewModels;
 
 internal sealed class BooleanSettingsModel(Func<SettingsReadOnlySnapshot> read,
-    Func<bool> calendar, Func<SetSettingsBooleanCommand, Task<SetSettingsBooleanResult>> submit)
+    Func<bool> calendar, Func<SetSettingsBooleanCommand, SetSettingsBooleanResult> submit)
 {
     internal SettingsReadOnlySnapshot SettingsSnapshot => read();
     internal bool CalendarModeActive => calendar();
-    internal Task<SetSettingsBooleanResult> SetSettingsBooleanAsync(SetSettingsBooleanCommand command) => submit(command);
+    internal SetSettingsBooleanResult SetSettingsBoolean(SetSettingsBooleanCommand command) => submit(command);
 }
 
 // Binding surface for HomePage. No live sessions, config collections or editable task references.
 public sealed class HomePageModel : INotifyPropertyChanged
 {
     private readonly IHomePageSource _host;
-    private readonly BooleanSettingsModel Preferences;
-    internal HomePageModel(IHomePageSource host, BooleanSettingsModel settings) => (_host, Preferences) = (host, settings);
+    private readonly BooleanSettingsModel? _preferences;
+    internal bool IsWorkspace => _preferences == null;
+    private BooleanSettingsModel Preferences => _preferences ?? throw new InvalidOperationException("请通过工作区设置修改选项。");
+
+    internal HomePageModel(IHomePageSource host, BooleanSettingsModel? settings) => (_host, _preferences) = (host, settings);
 
     public event PropertyChangedEventHandler? PropertyChanged
     {
@@ -31,8 +34,6 @@ public sealed class HomePageModel : INotifyPropertyChanged
     }
     public bool CanStart => _host.CanStart;
     internal bool CanPause => _host.CanPause;
-    internal bool CanResume => _host is IWindowRunPanel { CanResume: true };
-    internal bool CanStop => _host is IWindowRunPanel { CanStop: true };
     internal bool IsRunning => _host.IsRunning;
     internal string StatsAverageText => _host.StatsAverageText;
     internal string PanelCurrentTask => _host.PanelCurrentTask;
@@ -51,10 +52,10 @@ public sealed class HomePageModel : INotifyPropertyChanged
     internal IDisposable WatchHomeChannels(Action changed) => _host.WatchHomeChannels(changed);
     internal IReadOnlyList<HomeChannelView> CaptureHomeChannels() => _host.CaptureHomeChannels();
     internal HomeCalendarView CaptureHomeCalendar() => _host.CaptureHomeCalendar();
-    internal bool CalendarModeActive => Preferences.CalendarModeActive;
+    internal bool CalendarModeActive => IsWorkspace || Preferences.CalendarModeActive;
     internal SettingsReadOnlySnapshot SettingsSnapshot => Preferences.SettingsSnapshot;
-    internal Task<SetSettingsBooleanResult> SetSettingsBooleanAsync(SetSettingsBooleanCommand command) =>
-        Preferences.SetSettingsBooleanAsync(command);
+    internal SetSettingsBooleanResult SetSettingsBoolean(SetSettingsBooleanCommand command) =>
+        Preferences.SetSettingsBoolean(command);
     internal void Navigate(string target) => _host.Navigate(target);
     internal void Start() => _host.Start();
     internal void Pause() => _host.Pause();

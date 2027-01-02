@@ -1231,15 +1231,12 @@ fn read_loop<R: std::io::Read>(
                     None => shared.log.line("收到停止请求，但当前没有在执行的任务。"),
                 }
             }
-            Frame::SetPaused { id, paused, pause_revision } => {
+            Frame::SetPaused { id, paused } => {
                 if let Some(flag) = command_control(shared, &id) {
-                    if flag.set_paused(paused, pause_revision) {
-                        let runner = shared.runner.lock().ok().and_then(|s| s.as_ref().and_then(std::sync::Weak::upgrade));
-                        if let Some(r) = runner {
-                            if paused { r.stall_invalidate(&id); }
-                            r.publish_pause(&id);
-                        }
-                    }
+                    flag.set_paused(paused);
+                    if paused {if let Some(r)=shared.runner.lock().ok().and_then(|s|s.as_ref().and_then(std::sync::Weak::upgrade)){
+                        r.stall_invalidate(&id);
+                    }}
                 } else {
                     shared.log.trace("agent_control_unavailable", &id, 0, 2, 0);
                 }

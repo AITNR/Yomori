@@ -21,7 +21,6 @@ public sealed class WindowConfig : ObservableObject, ICloneable
 {
     /// <summary>关闭按钮：每次都问（默认）。</summary>
     public const string CloseActionAsk = "ask";
-    public const string CloseActionUi = "ui";
 
     /// <summary>关闭按钮：直接收进状态栏（不再问）。</summary>
     public const string CloseActionTray = "tray";
@@ -183,12 +182,11 @@ public sealed class WindowConfig : ObservableObject, ICloneable
         set => SetProperty(ref _surfaceMainChannel, value ?? string.Empty);
     }
 
-    /// <summary>把任意字符串收敛成五个合法值之一（未知/空 → 每次询问）。</summary>
+    /// <summary>把任意字符串收敛成四个合法值之一（未知/空 → 每次询问）。</summary>
     public static string NormalizeCloseAction(string? value)
     {
         return (value ?? string.Empty).Trim().ToLowerInvariant() switch
         {
-            CloseActionUi => CloseActionUi,
             CloseActionTray => CloseActionTray,
             CloseActionExit => CloseActionExit,
             CloseActionAuto => CloseActionAuto,

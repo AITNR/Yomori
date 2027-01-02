@@ -4,8 +4,9 @@ using Yomori.Services;
 
 namespace Yomori.ViewModels;
 
-public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPage, ILegacyCalendarPage,
-    ILegacyChannelsPage, ILegacyTaskPage, ILegacyWizardPage, INotificationDetails, ILegacySettingsPage
+public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPage, ICalendarPage,
+    IChannelsPage, ITaskPage, IWizardPage, INotificationDetails, ISettingsPage,
+    ICaptureView, ISurfaceCell, IRdpChannelPage, IMultiViewPage
 {
     private ReadOnlyObservableCollection<LogLineView>? _logRows;
     private ReadOnlyObservableCollection<RdpChannel>? _channelRows;
@@ -37,14 +38,14 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     internal string PreviewMcpCalendar(CalendarDocument doc, CalendarSlot slot, DateOnly day, string? channel) =>
         _calendar.PreviewCalendarSlotStart(doc, slot, day, ChannelLaunchPolicy.CalendarConnect, channel).Message;
 
-    CalendarDocument ILegacyCalendarPage.ReadCalendar() => CalendarPlans.Read();
-    CalendarEditor ILegacyCalendarPage.CreateCalendarEditor() => new(CalendarPlans);
-    TaskLibrarySession ILegacyCalendarPage.CreateTaskLibrary() => new(CalendarPlans);
-    Task<string> ILegacyCalendarPage.StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision, string? channelId) =>
+    CalendarDocument ICalendarPage.ReadCalendar() => CalendarPlans.Read();
+    CalendarEditor ICalendarPage.CreateCalendarEditor() => new(CalendarPlans);
+    TaskLibrarySession ICalendarPage.CreateTaskLibrary() => new(CalendarPlans);
+    Task<string> ICalendarPage.StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision, string? channelId) =>
         _calendar.StartCalendarSlotAsync(day, slotId, expectedRevision, channelId);
 
-    bool ILegacyChannelsPage.ChannelPasswordNeverExpires => RdpSettings.ChannelPasswordNeverExpires;
-    void ILegacyChannelsPage.PrepareEmbeddedProbe(string host, string user, string password)
+    bool IChannelsPage.ChannelPasswordNeverExpires => RdpSettings.ChannelPasswordNeverExpires;
+    void IChannelsPage.PrepareEmbeddedProbe(string host, string user, string password)
     {
         RdpSettings.TargetHost = host;
         RdpSettings.TargetUser = user;
@@ -53,7 +54,12 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     }
 
     void INotificationDetails.MarkRead(AppNotification item) => Notifications.MarkRead(item);
-    bool ILegacyUpdateSettings.ContainsNotification(AppNotification item) => Notifications.Items.Contains(item);
+    bool IUpdateSettings.ContainsNotification(AppNotification item) => Notifications.Items.Contains(item);
+
+    RdpChannelSession? IRdpChannelPage.FindRemoteSession(string id) => Sessions.FirstOrDefault(session =>
+        session.IsRemote && string.Equals(session.ChannelId, id, StringComparison.OrdinalIgnoreCase));
+    bool ISurfaceCell.SupportsRelativeMouse(string? channelId) =>
+        TryGetAgentServer(channelId) is { IsOnline: true, SupportsRelativeMouse: true };
 
     string IHomePageSource.WindowWallpaperPath => WindowWallpaperPath;
     bool IHomePageSource.HasHomeChannels => HasHomeChannels;
@@ -80,95 +86,148 @@ public sealed partial class MainViewModel : IHomePageSource, ILogsPage, IStatsPa
     bool IStatsPage.HasStatsTimeline => HasStatsTimeline;
     void IStatsPage.ReleaseUnusedTimeline() => ReleaseUnusedTimeline();
     IReadOnlyList<string> IStatsPage.CaptureStatsPageSourceLabels() => CaptureStatsPageSourceLabels();
+    TaskLogArchiveReplay.Source[] IStatsPage.CaptureStatsTimelineArchiveSources() => CaptureStatsTimelineArchiveSources();
+    StatsTimelineLogSource IStatsPage.CaptureStatsTimelineLogSource(string source, string taskName, string errorChannel, string? screenshotPath) =>
+        CaptureStatsTimelineLogSource(source, taskName, errorChannel, screenshotPath);
 
-    void ILegacyCalendarPage.RefreshCalendarClock() => RefreshCalendarClock();
-    void ILegacyCalendarPage.BackupCalendarImport() => BackupCalendarImport();
-    IReadOnlyList<CalendarPageChannel> ILegacyCalendarPage.CaptureCalendarPageChannels() => CaptureCalendarPageChannels();
-    string ILegacyCalendarPage.CalendarTargetKey(string channelId) => _calendar.CalendarTargetKey(channelId);
-    string? ILegacyCalendarPage.CalendarTaskBlockedReason(CalendarDocument doc, string taskId, string channelId, TaskConfig task) =>
+    void ICalendarPage.RefreshCalendarClock() => RefreshCalendarClock();
+    void ICalendarPage.BackupCalendarImport() => BackupCalendarImport();
+    IReadOnlyList<CalendarPageChannel> ICalendarPage.CaptureCalendarPageChannels() => CaptureCalendarPageChannels();
+    string ICalendarPage.CalendarTargetKey(string channelId) => _calendar.CalendarTargetKey(channelId);
+    string? ICalendarPage.CalendarTaskBlockedReason(CalendarDocument doc, string taskId, string channelId, TaskConfig task) =>
         _calendar.CalendarTaskBlockedReason(doc, taskId, channelId, task);
-    string ILegacyCalendarPage.PreviewCalendarSlot(CalendarDocument doc, CalendarSlot slot, string? channelId) =>
+    string ICalendarPage.PreviewCalendarSlot(CalendarDocument doc, CalendarSlot slot, string? channelId) =>
         _calendar.PreviewCalendarSlot(doc, slot, channelId);
-    CalendarSlotPreview ILegacyCalendarPage.PreviewCalendarSlotDetail(CalendarDocument doc, CalendarSlot slot, string? channelId) =>
+    CalendarSlotPreview ICalendarPage.PreviewCalendarSlotDetail(CalendarDocument doc, CalendarSlot slot, string? channelId) =>
         _calendar.PreviewCalendarSlotDetail(doc, slot, channelId);
-    CalendarSlotPreview ILegacyCalendarPage.PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day, ChannelLaunchPolicy policy, string? channelId) =>
+    CalendarSlotPreview ICalendarPage.PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day, ChannelLaunchPolicy policy, string? channelId) =>
         _calendar.PreviewCalendarSlotStart(doc, slot, day, policy, channelId);
 
-    bool ILegacyChannelsPage.SaveChannelEdits(RdpChannel channel, (int Width, int Height)? resolution) =>
+    bool IChannelsPage.SaveChannelEdits(RdpChannel channel, (int Width, int Height)? resolution) =>
         SaveChannelEdits(channel, resolution);
-    void ILegacyChannelsPage.SaveChannelResolutionPreset(RdpChannel channel, string key) => SaveChannelResolutionPreset(channel, key);
+    void IChannelsPage.SaveChannelResolutionPreset(RdpChannel channel, string key) => SaveChannelResolutionPreset(channel, key);
 
-    bool ILegacyWizardPage.TrySetTelemetryUpload(bool enabled, bool uploadOnStartup, string correlation) =>
+    bool IWizardPage.TrySetTelemetryUpload(bool enabled, bool uploadOnStartup, string correlation) =>
         TrySetTelemetryUpload(enabled, uploadOnStartup, correlation);
 
-    bool ILegacyTaskPage.RdpEnabled => RdpEnabled;
-    bool ILegacyTaskPage.IsRemoteRdpChannel(string channelId) => IsRemoteRdpChannel(channelId);
-    bool ILegacyTaskPage.ScriptPreferMirrorChyan => ScriptPreferMirrorChyan;
-    bool ILegacyTaskPage.TrySetScriptPreferMirrorChyan(bool enabled, string correlation) =>
+    bool ITaskPage.RdpEnabled => RdpEnabled;
+    bool ITaskPage.IsRemoteRdpChannel(string channelId) => IsRemoteRdpChannel(channelId);
+    bool ITaskPage.ScriptPreferMirrorChyan => ScriptPreferMirrorChyan;
+    bool ITaskPage.TrySetScriptPreferMirrorChyan(bool enabled, string correlation) =>
         TrySetScriptPreferMirrorChyan(enabled, correlation);
-    UpdateNetworkSettings ILegacyTaskPage.CaptureUpdateNetworkSettings() => CaptureUpdateNetworkSettings();
-    void ILegacyTaskPage.OpenManualScriptInstaller(string installerPath, string correlation) =>
+    UpdateNetworkSettings ITaskPage.CaptureUpdateNetworkSettings() => CaptureUpdateNetworkSettings();
+    void ITaskPage.OpenManualScriptInstaller(string installerPath, string correlation) =>
         OpenManualScriptInstaller(installerPath, correlation);
-    Task ILegacyTaskPage.ExportGuiImageProfileAsync(string output, string imagePath, string process, string title, int width, int height, bool annotated, IReadOnlyList<GuiProfileArtifactStore.Marker> marks, string correlation) =>
+    Task ITaskPage.ExportGuiImageProfileAsync(string output, string imagePath, string process, string title, int width, int height, bool annotated, IReadOnlyList<GuiProfileArtifactStore.Marker> marks, string correlation) =>
         ExportGuiImageProfileAsync(output, imagePath, process, title, width, height, annotated, marks, correlation);
-    GuiProfileArtifactStore.ScreenshotSaveResult ILegacyTaskPage.SaveSubtaskScreenshotProfile(SubtaskWindowCapture.Snapshot snapshot, double x, double y, string diagnosticId, Func<string, bool> commit, Func<string, bool?> isReferenced) =>
+    GuiProfileArtifactStore.ScreenshotSaveResult ITaskPage.SaveSubtaskScreenshotProfile(SubtaskWindowCapture.Snapshot snapshot, double x, double y, string diagnosticId, Func<string, bool> commit, Func<string, bool?> isReferenced) =>
         SaveSubtaskScreenshotProfile(snapshot, x, y, diagnosticId, commit, isReferenced);
 
 
-    void ILegacyDisplaySettings.SetBackdropOpacity(int opacity) => SetBackdropOpacity(opacity);
-    bool ILegacyDisplaySettings.TrySaveBackdrop(string backdrop, string correlation) => TrySaveBackdrop(backdrop, correlation);
-    bool ILegacyDisplaySettings.TrySaveTheme(string theme, string correlation) => TrySaveTheme(theme, correlation);
+    void IDisplaySettings.SetBackdropOpacity(int opacity) => SetBackdropOpacity(opacity);
+    bool IDisplaySettings.TrySaveBackdrop(string backdrop, string correlation) => TrySaveBackdrop(backdrop, correlation);
+    bool IDisplaySettings.TrySaveTheme(string theme, string correlation) => TrySaveTheme(theme, correlation);
 
-    SettingsProxyAddressResult ILegacyUpdateSettings.ApplySettingsProxyAddress(string typed, string correlation) =>
+    SettingsProxyAddressResult IUpdateSettings.ApplySettingsProxyAddress(string typed, string correlation) =>
         ApplySettingsProxyAddress(typed, correlation);
-    SettingsProxyModeResult ILegacyUpdateSettings.ApplySettingsProxyMode(string requested, string correlation) =>
+    SettingsProxyModeResult IUpdateSettings.ApplySettingsProxyMode(string requested, string correlation) =>
         ApplySettingsProxyMode(requested, correlation);
-    UpdateNetworkSettings ILegacyUpdateSettings.CaptureUpdateNetworkSettings() => CaptureUpdateNetworkSettings();
-    bool ILegacyUpdateSettings.TrySaveUpdateChannel(string channel, string correlation) => TrySaveUpdateChannel(channel, correlation);
-    bool ILegacyUpdateSettings.TrySaveUpdateCheckMode(string mode, string correlation) => TrySaveUpdateCheckMode(mode, correlation);
+    UpdateNetworkSettings IUpdateSettings.CaptureUpdateNetworkSettings() => CaptureUpdateNetworkSettings();
+    bool IUpdateSettings.TrySaveUpdateChannel(string channel, string correlation) => TrySaveUpdateChannel(channel, correlation);
+    bool IUpdateSettings.TrySaveUpdateCheckMode(string mode, string correlation) => TrySaveUpdateCheckMode(mode, correlation);
 
-    RdpBackendSnapshot ILegacyRemoteSettings.RdpBackendSettings => RdpBackendSettings;
-    SetRdpBackendResult ILegacyRemoteSettings.SetRdpBackend(SetRdpBackendCommand command) => SetRdpBackend(command);
-    void ILegacyRemoteSettings.SetConnectTimeoutSeconds(int seconds) => SetConnectTimeoutSeconds(seconds);
-    bool ILegacyRemoteSettings.TrySaveClientMode(string mode, string correlation) => TrySaveClientMode(mode, correlation);
-    bool ILegacyRemoteSettings.TrySaveRdpAccelerationPrefix(string prefix, string correlation) =>
+    RdpBackendSnapshot IRemoteSettings.RdpBackendSettings => RdpBackendSettings;
+    SetRdpBackendResult IRemoteSettings.SetRdpBackend(SetRdpBackendCommand command) => SetRdpBackend(command);
+    void IRemoteSettings.SetConnectTimeoutSeconds(int seconds) => SetConnectTimeoutSeconds(seconds);
+    bool IRemoteSettings.TrySaveClientMode(string mode, string correlation) => TrySaveClientMode(mode, correlation);
+    bool IRemoteSettings.TrySaveRdpAccelerationPrefix(string prefix, string correlation) =>
         TrySaveRdpAccelerationPrefix(prefix, correlation);
 
-    event Action? ILegacyMcpSettings.McpDisplayPreferencesChanged
+    event Action? IMcpSettings.McpDisplayPreferencesChanged
     {
         add => McpDisplayPreferencesChanged += value;
         remove => McpDisplayPreferencesChanged -= value;
     }
-    McpUiSnapshot ILegacyMcpSettings.CaptureMcpUiSnapshot() => CaptureMcpUiSnapshot();
-    McpApplyResult ILegacyMcpSettings.TryApplyMcpEnabled(bool enabled, string correlation) => TryApplyMcpEnabled(enabled, correlation);
-    McpApplyResult ILegacyMcpSettings.TryApplyMcpPort(int port, string correlation) => TryApplyMcpPort(port, correlation);
-    McpApplyResult ILegacyMcpSettings.TryApplyMcpWindowVideo(bool enabled, string correlation) =>
+    McpUiSnapshot IMcpSettings.CaptureMcpUiSnapshot() => CaptureMcpUiSnapshot();
+    McpApplyResult IMcpSettings.TryApplyMcpEnabled(bool enabled, string correlation) => TryApplyMcpEnabled(enabled, correlation);
+    McpApplyResult IMcpSettings.TryApplyMcpPort(int port, string correlation) => TryApplyMcpPort(port, correlation);
+    McpApplyResult IMcpSettings.TryApplyMcpWindowVideo(bool enabled, string correlation) =>
         TryApplyMcpWindowVideo(enabled, correlation);
-    McpApplyResult ILegacyMcpSettings.TryApplyMcpWindowVideoFps(int fps, string correlation) =>
+    McpApplyResult IMcpSettings.TryApplyMcpWindowVideoFps(int fps, string correlation) =>
         TryApplyMcpWindowVideoFps(fps, correlation);
 
-    event Action? ILegacySettingsPage.SettingsNumericValuesChanged
+    event Action? ISettingsPage.SettingsNumericValuesChanged
     {
         add => SettingsNumericValuesChanged += value;
         remove => SettingsNumericValuesChanged -= value;
     }
-    event Action? ILegacySettingsPage.SpecialSettingsChanged
+    event Action? ISettingsPage.SpecialSettingsChanged
     {
         add => SpecialSettingsChanged += value;
         remove => SpecialSettingsChanged -= value;
     }
-    SettingsUiSnapshot ILegacySettingsPage.CaptureSettingsUiSnapshot() => CaptureSettingsUiSnapshot();
-    AppConfig ILegacySettingsPage.CaptureOnboardingConfigSnapshot() => CaptureOnboardingConfigSnapshot();
-    SpecialSettingSnapshot ILegacySettingsPage.CaptureSpecialSetting(SpecialSettingKey key) => CaptureSpecialSetting(key);
-    Task<SpecialSettingResult> ILegacySettingsPage.ApplySpecialSettingAsync(SpecialSettingCommand command) =>
+    SettingsUiSnapshot ISettingsPage.CaptureSettingsUiSnapshot() => CaptureSettingsUiSnapshot();
+    AppConfig ISettingsPage.CaptureOnboardingConfigSnapshot() => CaptureOnboardingConfigSnapshot();
+    SpecialSettingSnapshot ISettingsPage.CaptureSpecialSetting(SpecialSettingKey key) => CaptureSpecialSetting(key);
+    Task<SpecialSettingResult> ISettingsPage.ApplySpecialSettingAsync(SpecialSettingCommand command) =>
         ApplySpecialSettingAsync(command);
-    StartupPreference ILegacySettingsPage.StartupSettings => StartupSettings;
-    StartupPreferenceResult ILegacySettingsPage.SetStartupPreference(StartupPreferenceCommand command) => SetStartupPreference(command);
-    void ILegacySettingsPage.SetShutdownDelaySeconds(int seconds) => SetShutdownDelaySeconds(seconds);
-    string? ILegacySettingsPage.SetTaskLogModelEnabled(bool enabled) => SetTaskLogModelEnabled(enabled);
-    string? ILegacySettingsPage.SetTaskLogModelErrorsEnabled(bool enabled) => SetTaskLogModelErrorsEnabled(enabled);
-    void ILegacySettingsPage.RefreshOpenStatsPage(string? correlation) => RefreshOpenStatsPage(correlation);
-    bool ILegacySettingsPage.TrySaveExternalLogKeepFiles(int value, string correlation) =>
+    StartupPreference ISettingsPage.StartupSettings => StartupSettings;
+    StartupPreferenceResult ISettingsPage.SetStartupPreference(StartupPreferenceCommand command) => SetStartupPreference(command);
+    void ISettingsPage.SetShutdownDelaySeconds(int seconds) => SetShutdownDelaySeconds(seconds);
+    string? ISettingsPage.SetTaskLogModelEnabled(bool enabled) => SetTaskLogModelEnabled(enabled);
+    string? ISettingsPage.SetTaskLogModelErrorsEnabled(bool enabled) => SetTaskLogModelErrorsEnabled(enabled);
+    void ISettingsPage.RefreshOpenStatsPage(string? correlation) => RefreshOpenStatsPage(correlation);
+    bool ISettingsPage.TrySaveExternalLogKeepFiles(int value, string correlation) =>
         TrySaveExternalLogKeepFiles(value, correlation);
 
+    bool IRenderView.RdpSurfaceSoftwareOnly => RdpSurfaceSoftwareOnly;
+    bool IRenderView.EmbeddedRdpFpsEnabled => EmbeddedRdpFpsEnabled;
+
+    event Action ICaptureView.EmbeddedRdpFpsChanged
+    {
+        add => EmbeddedRdpFpsChanged += value;
+        remove => EmbeddedRdpFpsChanged -= value;
+    }
+    bool ICaptureView.SetMstscaxFullScreenInput(string channelId, bool enabled) => SetMstscaxFullScreenInput(channelId, enabled);
+    ConnectedSurfaceTarget? ICaptureView.GetConnectedSurfaceTarget(string channelId) => GetConnectedSurfaceTarget(channelId);
+    Task ICaptureView.OfferFreeRdpFallbackAsync(string channelId, MstscaxCaptureSession failedSession, SurfaceMountToken failedMount, ConnectedSurfaceTarget target, Func<bool> viewStillCurrent) =>
+        OfferFreeRdpFallbackAsync(channelId, failedSession, failedMount, target, viewStillCurrent);
+
+    bool ISurfaceCell.IsCurrentSurfaceFreeze(string channelId, SurfaceFreezeCache.Frame frame) =>
+        IsCurrentSurfaceFreeze(channelId, frame);
+    bool ISurfaceCell.TryReadSurfaceFreeze(string channelId, out SurfaceFreezeCache.Frame frame) =>
+        TryReadSurfaceFreeze(channelId, out frame);
+
+    string ISurfacePage.DescribeMstscaxConnection(string? channelId) => DescribeMstscaxConnection(channelId);
+    SurfaceFreezeCache.Capture? ISurfacePage.BeginSurfaceFreezeCapture(string channelId) => BeginSurfaceFreezeCapture(channelId);
+    bool ISurfacePage.TryPublishSurfaceFreeze(SurfaceFreezeCache.Capture capture, Microsoft.UI.Xaml.Media.ImageSource sharp, Microsoft.UI.Xaml.Media.ImageSource blurred) =>
+        TryPublishSurfaceFreeze(capture, sharp, blurred);
+    bool ISurfacePage.TryReadSurfaceFreeze(string channelId, out SurfaceFreezeCache.Frame frame) =>
+        TryReadSurfaceFreeze(channelId, out frame);
+
+    RdpChannelPageSnapshot? IRdpChannelPage.CaptureRdpChannelPage(RdpChannelSession? session, string channelId) =>
+        CaptureRdpChannelPage(session, channelId);
+    bool IRdpChannelPage.HasRdpPagePreview(RdpChannelSession? session, string channelId) => HasRdpPagePreview(session, channelId);
+    void IRdpChannelPage.OpenRdpPageBridge(RdpChannelSession? session, string channelId) => OpenRdpPageBridge(session, channelId);
+    int IRdpChannelPage.RdpChannelEventsWidth => RdpChannelEventsWidth;
+    bool IRdpChannelPage.TrySaveRdpChannelEventsWidth(int width) => TrySaveRdpChannelEventsWidth(width);
+    bool IRdpChannelPage.IsCurrentSurfaceFreeze(string channelId, SurfaceFreezeCache.Frame frame) =>
+        IsCurrentSurfaceFreeze(channelId, frame);
+
+    string IMultiViewPage.RdpSurfaceLayoutMode => RdpSurfaceLayoutMode;
+    string IMultiViewPage.RdpSurfaceMainChannel => RdpSurfaceMainChannel;
+    SurfacePageOrder IMultiViewPage.CaptureRdpSurfaceOrder(string layout) => CaptureRdpSurfaceOrder(layout);
+    double? IMultiViewPage.ReadRdpSurfaceLayoutRatio(string layout, string axis) => ReadRdpSurfaceLayoutRatio(layout, axis);
+    bool IMultiViewPage.TrySaveRdpSurfaceLayoutMode(string mode) => TrySaveRdpSurfaceLayoutMode(mode);
+    bool IMultiViewPage.TrySaveRdpSurfaceLayoutRatio(string layout, string axis, double ratio, SurfaceRatioChange change) =>
+        TrySaveRdpSurfaceLayoutRatio(layout, axis, ratio, change);
+    bool IMultiViewPage.TrySaveRdpSurfaceMainChannel(string channelId) => TrySaveRdpSurfaceMainChannel(channelId);
+    bool IMultiViewPage.TrySwapRdpSurfaceSlots(string layout, int pageSize, int pageIndex, IReadOnlyList<string> visible, int from, int to) =>
+        TrySwapRdpSurfaceSlots(layout, pageSize, pageIndex, visible, from, to);
+    bool IMultiViewPage.SetMstscaxFullScreenInput(string channelId, bool enabled) => SetMstscaxFullScreenInput(channelId, enabled);
+    nint IMultiViewPage.GetMultiViewMstscWindow(string channelId, bool reportUnavailable) =>
+        GetMultiViewMstscWindow(channelId, reportUnavailable);
+    ConnectedSurfaceTarget? IMultiViewPage.GetConnectedSurfaceTarget(string channelId) => GetConnectedSurfaceTarget(channelId);
+    Task IMultiViewPage.LogoffConnectedSurfacesAsync(IReadOnlyList<(string Id, ConnectedSurfaceTarget Target)> targets) =>
+        LogoffConnectedSurfacesAsync(targets);
 }

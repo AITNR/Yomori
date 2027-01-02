@@ -22,7 +22,6 @@
     <Compile Include="../../src/Yomori.App/Services/SkyFramePolicy.cs" Link="SkyFramePolicy.cs" />
     <Compile Include="../../src/Yomori.App/Services/SkyFlow.cs" Link="SkyFlow.cs" />
     <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="FailureLog.cs" />
-    <Compile Include="../HostSessionChecks/IsolatedFailureLog.cs" Link="IsolatedFailureLog.cs" />
     <Compile Include="../../src/Yomori.App/Services/CodexRpc.cs" Link="CodexRpc.cs" />
   </ItemGroup>
 </Project>

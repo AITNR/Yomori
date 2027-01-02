@@ -2,14 +2,25 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using Microsoft.UI.Xaml.Controls;
+using Bitmap = System.Drawing.Bitmap;
+using Graphics = System.Drawing.Graphics;
+using Rectangle = System.Drawing.Rectangle;
+using Size = System.Drawing.Size;
+using CopyPixelOperation = System.Drawing.CopyPixelOperation;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Linq;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Navigation;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Storage.Streams;
 using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
@@ -85,13 +96,30 @@ public sealed class RdpLogRow
     /// <summary>Compact 超出栏宽用省略号截断，旧形态不截断（与原行为一致）。</summary>
     public TextTrimming BodyTrimming => Compact ? TextTrimming.CharacterEllipsis : TextTrimming.None;
 }
+
+/// <summary>
+/// 一条会话通道的页面：**只显示本通道**的画面 + 进度 / 心跳 / 事件。
+///
+/// 状态直接取自 <see cref="RdpChannelSession"/>（每通道一份，不是全局单例），
+/// 所以两条通道的页面各看各的，不会互相覆盖 —— 这正是 M3 把状态下沉的目的。
+///
+/// 画面：本通道一格（占满，可全屏、键盘一并接管、可弹成独立窗口）。
+/// 「一眼看到全部通道」的网格在 <see cref="RdpMultiViewPage"/>（左侧菜单的「会话通道」父项）——
+/// 画面挂载和窗口归还见
+/// <c>llmdoc/desktop/surface.mdx</c>。
+/// </summary>
 public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotifyPropertyChanged
 {
-    private readonly ObservableCollection<RdpTaskEvent> _events = new();
+    private readonly ObservableCollection<RdpTaskEvent> _emptyEvents = new();
     private readonly ObservableCollection<RdpLogRow> _externalLogRows = new();
-    private readonly ObservableCollection<RdpLiveLog> _scriptLines = new();
+    private readonly ObservableCollection<RdpLiveLog> _emptyExternalLogs = new();
     private long _clearThroughSeq;
     private string _renderedCommandId = string.Empty;
+
+    private RdpChannelSession? _session;
+    private RdpChannelSession? _renderedLogSession;
+
+    /// <summary>导航参数带来的通道 id（<c>_sessions</c> 里还没有时用它兜底）。</summary>
     private string _channelId = string.Empty;
 
     private DispatcherQueueTimer? _refreshTimer;
@@ -99,6 +127,43 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
     private int _pageGeneration;
+
+    // ---------------- 拖动冻结（单通道版） ----------------
+
+    /// <summary>当前铺在页面上的静态帧及其真实连接身份。</summary>
+    private SurfaceFreezeCache.Frame? _displayedFreeze;
+
+    /// <summary>缓存刷新定时器（750ms）。</summary>
+    private DispatcherQueueTimer? _freezeCacheTimer;
+
+    /// <summary>拖动冻结中：宿主已藏，画面区显示静态帧。</summary>
+    private bool _hostsFrozen;
+
+    /// <summary>盯着左键的定时器，松开才解冻。</summary>
+    private DispatcherQueueTimer? _freezeKeyWatcher;
+
+    /// <summary>本次冻结开始时刻，8 秒兜底。</summary>
+    private long _freezeWatchStart;
+
+    /// <summary>抓图复用缓冲（避免每 750ms 分配一张几 MB 的位图）。</summary>
+    private Bitmap? _captureBuffer;
+
+    /// <summary>过渡动画保活（Storyboard 不自持引用）。</summary>
+    private Storyboard? _freezeTransition;
+
+    /// <summary>
+    /// 全屏编排（全屏窗口 + 键盘接管 + 宿主渲染挂起），宿主固定为唯一那一格。
+    /// 这是 FreeRDP 那条链的做法（第二个渲染窗口）。
+    /// </summary>
+    private RdpFullScreenCoordinator? _fullScreen;
+
+    /// <summary>
+    /// mstscax 的全屏：只能是**主窗口切 FullScreen presenter**（同 FreeRDP 的第二个窗口方案不适用）。
+    /// </summary>
+    private MstscaxFullScreenCoordinator? _mstscaxFullScreen;
+
+    /// <summary>全屏切换后延迟一次同步宿主位置（等布局稳定）。</summary>
+    private DispatcherQueueTimer? _mstscaxLayoutTimer;
 
     /// <summary>运行信息栏展开时的宽度上限（px）。实际宽度按页面宽度比例算，见 ApplyEventsColumnWidth。</summary>
     private const double ExpandedEventsColumnWidthMax = 420;
@@ -146,139 +211,1199 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
     /// <summary>拖动分隔条：按下那一刻的指针 X（页面坐标）。</summary>
     private double _dragStartPointerX;
+
+    /// <summary>
+    /// 页面自身的属性变化通知。
+    ///
+    /// 这些绑定属性都是从 <see cref="_session"/> 现算的，页面不持有可变状态，
+    /// 所以不逐个属性发通知 —— 1Hz 刷一拍、报"全体变了"（属性名传 null）就够了，
+    /// 也顺手让 x:Bind 的 OneWay 变得名正言顺（否则编译器会报 WMC1506）。
+    /// </summary>
     public event System.ComponentModel.PropertyChangedEventHandler? PropertyChanged;
 
-    private static IRdpChannelPage VM => App.RemoteChannel;
-    private CancellationTokenSource? _lifetime;
-    private bool _reading;
-    private long _sequence;
-    private Yomori.Contracts.ActivityInfo[] _previousEvents = [];
-    private Yomori.Contracts.ScriptLine[] _previous = [];
-    public string ChannelName => VM.ChannelDisplayName(_channelId);
-    public string TargetText => VM.Channel(_channelId) is { } channel
-        ? $"{channel.Host}  /  {channel.Account}     {channel.Width} × {channel.Height}" : "通道不可用";
-    public ObservableCollection<RdpTaskEvent> Events => _events;
-    public ObservableCollection<RdpLogRow> ExternalLogRows => _externalLogRows;
-    public string LiveLogStatusText { get; private set; } = "开始执行后显示本通道的脚本日志。";
     public RdpChannelPage()
     {
         InitializeComponent();
+
+        // 运行信息栏的宽度跟着页面宽度走（见 ApplyEventsColumnWidth）：
+        // 固定值在最小窗口（960）下会把画面挤没，在大屏上又白占地方。
         SizeChanged += (_, _) => ApplyEventsColumnWidth();
-        Cell0.SetSwapEnabled(false);
-        Cell0.ConnectRequested += async (_, id) => await VM.ConnectChannelSurfaceAsync(id);
-        Cell0.DisconnectRequested += async (_, id) => await VM.DisconnectAsync(id, XamlRoot);
-        Cell0.FullScreenRequested += (_, id) => VM.OpenWindow(id, true);
-        Cell0.PopOutRequested += (_, id) => VM.OpenWindow(id, false);
+        Unloaded += (_, _) =>
+        {
+            StopMstscaxBoundsTimer();
+
+        // 离开前把「离开前那一帧」留在原位：新页面盖上来之前能看到一眼，而不是瞬间变黑
+        if (VM.IsMstscaxMode && VM.TryReadSurfaceFreeze(_channelId, out var leaving))
+        {
+            _displayedFreeze = leaving;
+            MstscaxSharpFrame.Source = leaving.Sharp;
+            MstscaxSharpFrame.Opacity = 1;
+            MstscaxSharpFrame.Visibility = Visibility.Visible;
+            MstscaxFreezeFrame.Source = leaving.Blurred;
+            MstscaxFreezeFrame.Opacity = 1;
+            MstscaxFreezeFrame.Visibility = Visibility.Visible;
+            MstscaxAnchor.Visibility = Visibility.Visible;
+        }
+
+        MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
+        _freezeCacheTimer?.Stop();
+        _freezeCacheTimer = null;
+        _freezeKeyWatcher?.Stop();
+        _freezeKeyWatcher = null;
+        MstscaxCaptureSurface.Detach();
+        UnfreezeHosts();
+        };
+
+        ExternalLogList.AddHandler(UIElement.PointerWheelChangedEvent,
+            new PointerEventHandler(OnLogPointerWheel), true);
+
+        Cell0.PopOutRequested += OnCellPopOut;
+        Cell0.FullScreenRequested += OnCellFullScreen;
+        MstscaxCaptureSurface.FullScreenToggleRequested += (_, _) => ShowMstscaxCaptureWindow(fullScreen: true);
+        Cell0.DisconnectRequested += OnCellDisconnect;
+        Cell0.ConnectRequested += OnCellConnect;
+
+        // 画面诊断日志（D3D 初始化成功/失败、渲染路径、Present 失败）接进运行日志。
+        // 不接的话通道页——也就是用户真正看画面的地方——这些关键信息全被丢掉，
+        // 出撕裂时根本分不清走的是 D3D 还是软渲染回退。
+        Cell0.View.DiagnosticLog = App.RemoteChannel.AppendLog;
+
+        // 画面上的 F11 也走同一条全屏路径（浮层按钮只是显式入口）
+        _fullScreen = new RdpFullScreenCoordinator(Cell0.View, App.RemoteChannel.AppendLog, OnFullScreenStateChanged);
+
+        // mstscax 全屏走主窗口 presenter（画面宿主离不开主窗口），与上面那条独立窗口路径互不干扰
+        _mstscaxFullScreen = new MstscaxFullScreenCoordinator(App.RemoteChannel.AppendLog, OnMstscaxFullScreenChanged);
+
+        // 本页只有一格，全屏按钮常开
+        Cell0.ShowFullScreenButton = true;
     }
+
+    private void OnSurfaceRefreshRequested()
+        => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pageAlive)
+            {
+                UpdateDialogBlur();
+                RefreshSurface();
+            }
+        });
+
+    private void OnEmbedClientChanged()
+    {
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            if (_pageAlive)
+            {
+                RefreshSurface();
+            }
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pageAlive)
+            {
+                RefreshSurface();
+            }
+        });
+    }
+
+    /// <summary>当前铺在画面区的模糊帧；null 表示没有弹窗。</summary>
+    private ImageSource? _dialogBlurSource;
+
+    /// <summary>淡入动画必须挂字段：Storyboard 被 GC 后动画会停在半路。</summary>
+    private Storyboard? _dialogBlurFade;
+
+    /// <summary>
+    /// 弹窗打开期间，把 750ms 缓存里的模糊帧铺到画面区；关闭后撤掉。
+    ///
+    /// <para>不临时抓图：页面本来就有 <c>VM.SurfaceFreezeCache</c>（拖动冻结用的那份，
+    /// 清晰 + 模糊两帧，750ms 一拍），弹窗直接拿模糊那张即可。</para>
+    ///
+    /// <para>此时原生画面窗口已被闸门藏起来，XAML 才露得出来；顺序反了这张图会被整块盖住。</para>
+    /// </summary>
+    private void UpdateDialogBlur()
+    {
+        if (!MstscaxVisibilityGate.IsSuspended)
+        {
+            if (MstscaxDialogBlur.Visibility == Visibility.Visible)
+            {
+                MstscaxDialogBlur.Visibility = Visibility.Collapsed;
+                MstscaxDialogBlur.Opacity = 0;
+                MstscaxDialogBlur.Source = null;
+                _dialogBlurSource = null;
+            }
+
+            return;
+        }
+
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var frames))
+        {
+            _dialogBlurFade?.Stop();
+            _dialogBlurSource = null;
+            MstscaxDialogBlur.Visibility = Visibility.Collapsed;
+            MstscaxDialogBlur.Opacity = 0;
+            MstscaxDialogBlur.Source = null;
+            return;
+        }
+
+        if (ReferenceEquals(_dialogBlurSource, frames.Blurred))
+        {
+            return;
+        }
+
+        _dialogBlurSource = frames.Blurred;
+        MstscaxDialogBlur.Source = frames.Blurred;
+        MstscaxDialogBlur.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = TimeSpan.FromMilliseconds(180),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+        };
+        Storyboard.SetTarget(fade, MstscaxDialogBlur);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var storyboard = new Storyboard();
+        storyboard.Children.Add(fade);
+        _dialogBlurFade = storyboard;
+        storyboard.Begin();
+    }
+
+    private void RaiseAllChanged() =>
+        PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(null));
+
+    private IRdpChannelPage VM => App.RemoteChannel;
+
+    // ---------------- 绑定属性（1Hz 由 Bindings.Update() 推送） ----------------
+
+    /// <summary>本页对应的通道配置（<c>_sessions</c> 里没有时回退到配置）。</summary>
+    private RdpChannelPageSnapshot? Channel => VM.CaptureRdpChannelPage(_session, _channelId);
+
+    public string ChannelName =>
+        _session?.DisplayName
+        ?? (Channel?.DisplayName ?? (string.IsNullOrEmpty(_channelId) ? "会话通道" : _channelId));
+
+    public string TargetText
+    {
+        get
+        {
+            var channel = Channel;
+            if (channel is null)
+            {
+                return string.IsNullOrEmpty(_channelId)
+                    ? "通道不存在或已从配置里删除。"
+                    : $"通道「{_channelId}」已从配置里删除。";
+            }
+
+            var host = string.IsNullOrWhiteSpace(channel.Host) ? "本机" : channel.Host;
+            var user = string.IsNullOrWhiteSpace(channel.User) ? "（未配账户）" : channel.User;
+            var bridgeDir = channel.BridgeDirectory;
+            return $"{host}  /  {user}      桥目录：{bridgeDir}";
+        }
+    }
+
+    // 进度卡已移除（用户要求：那块"任务：－ / 已连接"的横条不再显示，画面让位）。
+    // 进度 / 心跳 / 状态这些数据仍在 _session 上，主窗口右侧的执行状态栏与多画面页照常显示，
+    // 只是本页不再复述一遍 —— 想加回来时从 _session 现算即可（这里是 1Hz 刷新的）。
+
+    public ObservableCollection<RdpTaskEvent> Events => _session?.Events ?? _emptyEvents;
+
+    public ObservableCollection<RdpLogRow> ExternalLogRows => _externalLogRows;
+
+    public string LiveLogStatusText => _session?.LiveLogStatusText ?? "开始执行后显示本通道的脚本日志。";
+
+    // ---------------- 生命周期 ----------------
+
     protected override void OnNavigatedTo(NavigationEventArgs e)
     {
         base.OnNavigatedTo(e);
+
         _channelId = e.Parameter as string ?? string.Empty;
+        _session = VM.FindRemoteSession(_channelId);
+
+        // 通道存在就以其 id 为准（大小写 / 空白归一）
+        if (_session is not null)
+        {
+            _channelId = _session.ChannelId;
+        }
+
+        HideFreezeTransition();
+        var pageGeneration = Interlocked.Increment(ref _pageGeneration);
         _pageAlive = true;
-        ++_pageGeneration;
-        _lifetime = new CancellationTokenSource();
-        VM.SurfaceRefreshRequested -= RefreshSurface;
-        VM.SurfaceRefreshRequested += RefreshSurface;
+        // 与 OnNavigatedFrom 成对订阅，避免建连后等 1Hz 才挂画面导致首帧被误暂停丢弃。
+        VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
+        VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+        VM.EmbedClientChanged += OnEmbedClientChanged;
+        SyncExternalLogs();
+        RefreshSurface();
+        if (VM.IsMstscaxMode)
+        {
+            StartMstscaxBoundsTimer();
+            MstscaxAnchor.SizeChanged -= OnMstscaxAnchorSizeChanged;
+            MstscaxAnchor.SizeChanged += OnMstscaxAnchorSizeChanged;
+            StartFreezeCacheTimer(pageGeneration);
+
+            // 回来时先用「离开前那一帧」顶上，再渐变到真实画面
+            BeginReturnTransition(pageGeneration);
+        }
+        else if (VM.IsMstscaxCaptureMode)
+        {
+            // 纹理模式：画面是 WinUI 元素，随页面重建自动重新绑定；
+            // 没有原生窗口要摆位，也不能用「屏幕抓图」做冻结缓存（宿主是隐身的，抓到的是别的窗口）。
+            MstscaxCaptureSurface.Attach(_channelId);
+        }
+        RaiseAllChanged();
+
+        // 与主控端 1Hz 轮询同节奏刷新展示，避免每通道再开一套通知机制
         _refreshTimer = DispatcherQueue.CreateTimer();
         _refreshTimer.Interval = TimeSpan.FromSeconds(1);
-        _refreshTimer.Tick += OnRefreshTick;
+        _refreshTimer.IsRepeating = true;
+        _refreshTimer.Tick += (_, _) =>
+        {
+            // 页面已经离开（或正在被销毁）时不要再碰可视树：
+            // 定时器的 Tick 可能排在 OnNavigatedFrom 之后，那时再改 ToolTip / 文本
+            // 就是在已脱离的页面上做 XAML 操作（2026-10-27 21:47 就是这样崩的）。
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !IsLoaded)
+            {
+                return;
+            }
+
+            _session = VM.FindRemoteSession(_channelId);
+            SyncExternalLogs();
+            RefreshSurface();
+            RaiseAllChanged();
+        };
         _refreshTimer.Start();
-        RefreshSurface();
-        RefreshLogs();
     }
+
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
         _pageAlive = false;
-        ++_pageGeneration;
-        _lifetime?.Cancel();
-        _lifetime?.Dispose();
-        _lifetime = null;
-        VM.SurfaceRefreshRequested -= RefreshSurface;
-        if (_refreshTimer != null) { _refreshTimer.Stop(); _refreshTimer.Tick -= OnRefreshTick; _refreshTimer = null; }
+        Interlocked.Increment(ref _pageGeneration);
+        RelativeMouseController.Instance.Exit(null);
+
+        // 主窗口不能带着全屏状态被导航走 —— 页面上已经没有退出全屏的入口了
+        _mstscaxFullScreen?.Exit();
+
+        // 画面宿主是原生窗口，不会随 XAML 页面一起消失。
+        // 不显式藏起来它就一直留在原来的屏幕位置，切到别的页面就是一块黑底盖在界面上。
+        if (_mstscaxFullScreen?.IsFullScreen != true && !string.IsNullOrEmpty(_channelId) && App.MainWindow is { } hostWindow)
+        {
+            VM.SetMstscaxBounds(_channelId, hostWindow.NativeHandle, 0, 0, 0, 0, visible: false);
+        }
+        _mstscaxLayoutTimer?.Stop();
+        _mstscaxLayoutTimer = null;
+
+        // 纹理视图：先解绑（停捕获、释放交换链），连接保留；回来时重新绑。
+        MstscaxCaptureSurface.Detach();
+
+        StopMstscaxBoundsTimer();
+        _refreshTimer?.Stop();
+        _refreshTimer = null;
+
+        // 宽度动画的 Tick 会改列定义，页面走了还跑就是白烧 CPU（也可能碰到已释放的控件）
         StopEventsWidthAnimation();
-        Cell0.Detach();
+
+        VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+
+        // 只解绑订阅、不结束全屏：全屏窗口是独立窗口，切页不该把它关掉
+        _fullScreen?.Detach();
+
+        // 只解挂、不断开：会话与画面流照旧，切回来（或弹出窗口）继续用同一个 client
+        Cell0.SetClient(null);
+
         base.OnNavigatedFrom(e);
     }
-    private void OnRefreshTick(DispatcherQueueTimer sender, object args)
-    {
-        if (!_pageAlive) return;
-        RefreshSurface();
-        RefreshLogs();
-    }
+
+    // ---------------- 画面（本通道一格） ----------------
+
+    /// <summary>
+    /// 把本通道这一格挂上/解下画面并刷新角标。每拍调用安全：
+    /// <see cref="RdpSurfaceCell.SetClient"/> 对同一实例会短路，不会把画面重挂成闪断。
+    /// </summary>
     private void RefreshSurface()
     {
-        if (!_pageAlive) return;
-        var missing = VM.Channel(_channelId) == null && App.SurfaceCell.Surface(_channelId) == null;
-        SurfaceEmptyText.Text = "通道不可用，请检查后台连接和通道配置。";
-        SurfaceEmptyHint.Visibility = missing ? Visibility.Visible : Visibility.Collapsed;
-        Cell0.Visibility = missing ? Visibility.Collapsed : Visibility.Visible;
-        if (missing) Cell0.Detach();
-        else if (App.MainWindow is { } window)
+        if (_displayedFreeze is { } frame && !VM.IsCurrentSurfaceFreeze(_channelId, frame))
         {
-            Cell0.Assign(_channelId, ChannelName);
-            Cell0.ShowSurface(window);
+            if (_hostsFrozen) UnfreezeHosts();
+            else HideFreezeTransition();
         }
-        var run = VM.Run(_channelId);
-        if (_renderedCommandId != (run?.Batch ?? ""))
+        // 两种 mstscax 共用连接与工具条，但呈现方式不同：
+        //  · mstscax        → 原生子窗口，按锚点摆位置；
+        //  · mstscax_capture→ WinUI 里的纹理视图（SwapChainPanel），宿主窗口隐身。
+        var showCapture = VM.IsMstscaxCaptureMode && HasPreviewChannel;
+        var showNative = VM.IsMstscaxMode && HasPreviewChannel;
+        var showMstscax = showCapture || showNative;
+
+        MstscaxAnchor.Visibility = showNative ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxCaptureSurface.Visibility = showCapture ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxToolbar.Visibility = showMstscax ? Visibility.Visible : Visibility.Collapsed;
+        Cell0.Visibility = showMstscax ? Visibility.Collapsed : Visibility.Visible;
+
+        if (showCapture)
         {
-            _renderedCommandId = run?.Batch ?? "";
-            _clearThroughSeq = _sequence = 0;
-            _scriptLines.Clear();
-            _externalLogRows.Clear();
-            _previous = [];
-            _previousEvents = [];
-            Events.Clear();
-            LiveLogStatusText = run == null ? "开始执行后显示本通道的脚本日志。" : "正在读取脚本日志…";
+            // 纹理模式：解挂 FreeRDP 画面，把 SwapChainPanel 交给捕获会话。
+            // 连接由「连接本通道」/ 开始执行驱动，视图自己不会创建连接。
+            Cell0.SetClient(null);
+            SurfaceEmptyHint.Visibility = Visibility.Collapsed;
+            UpdateMstscaxChrome();
+            if (!VM.HasMstscaxSession(_channelId))
+            {
+                // 断开 / 宿主退出后会话已销毁：先把旧视图解绑，Attach 才会重建
+                MstscaxCaptureSurface.Detach();
+            }
+
+            MstscaxCaptureSurface.Attach(_channelId);
+            return;
         }
-        PropertyChanged?.Invoke(this, new(null));
+
+        MstscaxCaptureSurface.Detach();
+
+        if (showNative)
+        {
+            Cell0.SetClient(null);
+            SurfaceEmptyHint.Visibility = Visibility.Collapsed;
+            UpdateMstscaxChrome();
+            StartMstscaxBoundsTimer();
+            SyncMstscaxBounds();
+            return;
+        }
+
+        // 退出 mstscax 模式时如果还挂着全屏，先退出来 —— 否则主窗口会一直卡在全屏，
+        // 而画面上已经没有东西可看（FreeRDP 那条链有自己的窗口，不受影响）。
+        if (_mstscaxFullScreen?.IsFullScreen == true)
+        {
+            _mstscaxFullScreen.Exit();
+        }
+
+        StopMstscaxBoundsTimer();
+
+        if (string.IsNullOrEmpty(_channelId))
+        {
+            Cell0.Assign(string.Empty, string.Empty);
+            Cell0.SetClient(null);
+            SurfaceEmptyText.Text = "没有指定通道。请从左侧菜单「会话通道」下面选一条通道。";
+            SurfaceEmptyHint.Visibility = Visibility.Visible;
+            return;
+        }
+
+        Cell0.Assign(_channelId, VM.ChannelDisplayName(_channelId));
+
+        // 画面已被独立窗口占用的通道：本格让位（两个渲染器不能挂同一个 client）
+        Cell0.SetClient(VM.IsSurfacePoppedOut(_channelId) ? null : VM.GetSurfaceClient(_channelId));
+        Cell0.UpdateChrome();
+
+        // 这一格自己会说明"没画面的原因"（占位文案），这里只在通道配置都没了时补一句
+        var channelGone = Channel is null && _session is null;
+        SurfaceEmptyHint.Visibility = channelGone ? Visibility.Visible : Visibility.Collapsed;
+        if (channelGone)
+        {
+            SurfaceEmptyText.Text = $"通道「{_channelId}」已从配置里删除，这一页只剩历史事件。";
+        }
     }
-    private async void RefreshLogs()
+
+    private DispatcherQueueTimer? _mstscaxBoundsTimer;
+
+    private bool HasPreviewChannel => VM.HasRdpPagePreview(_session, _channelId);
+
+    private void StopMstscaxBoundsTimer()
     {
-        if (_reading || _lifetime == null || _renderedCommandId.Length == 0) return;
-        var generation = _pageGeneration;
-        var batch = _renderedCommandId;
-        _reading = true;
+        _mstscaxBoundsTimer?.Stop();
+        _mstscaxBoundsTimer = null;
+        if (!string.IsNullOrEmpty(_channelId))
+            VM.SetMstscaxBounds(_channelId, App.MainWindow?.NativeHandle ?? IntPtr.Zero, 0, 0, 0, 0, visible: false);
+    }
+
+    private void StartMstscaxBoundsTimer()
+    {
+        if (_mstscaxBoundsTimer is not null || !_pageAlive || !IsLoaded) return;
+        _mstscaxBoundsTimer = DispatcherQueue.CreateTimer();
+        _mstscaxBoundsTimer.Interval = TimeSpan.FromMilliseconds(150);
+        _mstscaxBoundsTimer.Tick += (_, _) => SyncMstscaxBounds();
+        _mstscaxBoundsTimer.Start();
+    }
+
+    private void SyncMstscaxBounds()
+    {
+        // 纹理模式的宿主是固定位置的隐身窗口：不跟随画面区，也不该被隐藏。
+        if (VM.IsMstscaxCaptureMode)
+        {
+            return;
+        }
+
+        // 全屏期间宿主已经被搬进独立窗口，这里再按画面区拉一次会把它拽回来
+        // 冻结期间宿主是故意藏着的（显示静态帧），同理不能动
+        if (_mstscaxFullScreen?.IsFullScreen == true || _hostsFrozen)
+        {
+            return;
+        }
+
+        var surface = VM.GetMstscaxSurface(_channelId);
+        if (!_pageAlive || !IsLoaded || !VM.IsMstscaxMode || !HasPreviewChannel ||
+            XamlRoot is not { } root || App.MainWindow is not { } window || surface is null)
+        {
+            if (!string.IsNullOrEmpty(_channelId))
+                VM.SetMstscaxBounds(_channelId, App.MainWindow?.NativeHandle ?? IntPtr.Zero, 0, 0, 0, 0, visible: false);
+            return;
+        }
+
+        var scale = root.RasterizationScale;
+        var origin = MstscaxAnchor.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point());
+        var width = (int)Math.Round(MstscaxAnchor.ActualWidth * scale);
+        var height = (int)Math.Round(MstscaxAnchor.ActualHeight * scale);
+        VM.SetMstscaxBounds(_channelId, window.NativeHandle,
+            (int)Math.Round(origin.X * scale), (int)Math.Round(origin.Y * scale), width, height,
+            visible: width > 0 && height > 0 && MstscaxAnchor.Visibility == Visibility.Visible);
+        if (width > 0 && height > 0 && MstscaxAnchor.Visibility == Visibility.Visible)
+            surface.SampleFrame(VM.AppendLog);
+    }
+
+    // ---------------- mstscax 操作条（锁定 / 全屏 / 断开） ----------------
+
+    /// <summary>
+    /// 刷新操作条：按钮可用性 + 锁定态文案 + 会话状态。
+    /// 幂等（只改属性），1Hz 刷新与 SurfaceRefreshRequested 都会调。
+    /// </summary>
+    private void UpdateMstscaxChrome()
+    {
+        if (MstscaxToolbar.Visibility != Visibility.Visible)
+        {
+            return;
+        }
+
+        var state = VM.MstscaxState(_channelId);
+        var live = state is MstscaxSurfaceState.Connected or MstscaxSurfaceState.Connecting;
+
+        MstscaxLockButton.IsEnabled = live;
+        MstscaxDisconnectButton.IsEnabled = VM.HasMstscaxSession(_channelId);
+
+        // 图标按钮（与 FreeRDP 顶条一致）：状态变化改图标可见性与强调色，不塞文字
+        var locked = VM.IsMstscaxInputLocked(_channelId);
+        // 图标 = 这把锁现在的状态：没锁时是开着的锁（E785），锁上了就是闭锁（E72E）
+        MstscaxLockIconUnlocked.Visibility = locked ? Visibility.Collapsed : Visibility.Visible;
+        MstscaxLockIconPadlock.Visibility = locked ? Visibility.Visible : Visibility.Collapsed;
+
+        // 锁定是「当前生效」的状态，用淡强调色标出来，避免用户忘了自己锁着
+        MstscaxLockButton.Background = locked ? AccentTint : null;
+        MstscaxLockButton.Foreground = locked ? AccentFg : NormalFg;
+        MstscaxLockButton.BorderBrush = locked ? AccentBorder : null;
+
+        // 静音：图标两态 + 生效态强调色（与锁定的表达方式一致）
+        var muted = VM.IsSurfaceMuted(_channelId);
+        MstscaxMuteIconSound.Visibility = muted ? Visibility.Collapsed : Visibility.Visible;
+        MstscaxMuteIconMuted.Visibility = muted ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxMuteButton.Background = muted ? AccentTint : null;
+        MstscaxMuteButton.Foreground = muted ? AccentFg : NormalFg;
+        MstscaxMuteButton.BorderBrush = muted ? AccentBorder : null;
+        MstscaxMuteButton.IsEnabled = live;
+
+        ToolTipService.SetToolTip(MstscaxLockButton, locked
+            ? "已锁定：鼠标与键盘不再送进这一路，点一下解锁"
+            : "锁定画面输入：停用这一路的鼠标与键盘，防止误操作。远端会话与脚本不受影响");
+
+        // 全屏里这个按钮就是 F11 之外唯一的退出入口，图标与提示都要跟着状态走
+        var fullScreen = _mstscaxFullScreen?.IsFullScreen == true;
+        var capture = VM.IsMstscaxCaptureMode;
+        MstscaxFullScreenIcon.Glyph = fullScreen ? "\uE73F" : "\uE740";
+        ToolTipService.SetToolTip(MstscaxFullScreenButton, fullScreen
+            ? "退出全屏，回到内嵌显示（也可以按 F11）"
+            : "全屏显示这一路画面（独立窗口，F11 退出）");
+        MstscaxFullScreenButton.IsEnabled = fullScreen || state is MstscaxSurfaceState.Connected;
+        MstscaxPopOutButton.Visibility = capture ? Visibility.Visible : Visibility.Collapsed;
+        MstscaxPopOutButton.IsEnabled = capture && state is MstscaxSurfaceState.Connected;
+
+        // 状态文字 = 画面（RDP）状态 + 目标机会话代理状态
+        var rdpText = VM.DescribeMstscaxConnection(_channelId);
+
+        var agentText = VM.IsChannelAgentOnline(_channelId) switch
+        {
+            true => "代理在线",
+            false => "代理离线",
+            _ => "代理…",
+        };
+
+        MstscaxStateText.Text = $"{rdpText} · {agentText}";
+    }
+
+    private void OnMstscaxLockClicked(object sender, RoutedEventArgs e)
+    {
+        var locked = !VM.IsMstscaxInputLocked(_channelId);
+        if (VM.SetMstscaxInputLocked(_channelId, locked) is null)
+        {
+            VM.AppendLog("这一路还没有可用的画面，先点「连接本通道」。");
+        }
+
+        UpdateMstscaxChrome();
+    }
+
+    private void OnMstscaxFullScreenClicked(object sender, RoutedEventArgs e)
+    {
+        if (VM.IsMstscaxCaptureMode)
+        {
+            ShowMstscaxCaptureWindow(fullScreen: true);
+            return;
+        }
+
+        if (_mstscaxFullScreen?.IsFullScreen == true)
+        {
+            _mstscaxFullScreen.Exit();
+            return;
+        }
+
+        if (VM.MstscaxState(_channelId) is not MstscaxSurfaceState.Connected)
+        {
+            VM.AppendLog("画面还没连上，无法全屏。");
+            return;
+        }
+
+        var surface = VM.GetMstscaxSurface(_channelId);
+        var channel = Channel;
+        if (surface is null || channel is null || surface.HostHwnd == IntPtr.Zero)
+        {
+            VM.AppendLog("画面宿主还没就绪，无法全屏。");
+            return;
+        }
+
+        // 远端分辨率用通道配置的值（不是屏幕尺寸），全屏窗口按这个比例等比放大
+        _mstscaxFullScreen?.Enter(surface.HostHwnd, channel.DesktopWidth, channel.DesktopHeight, diagnosticId: _channelId);
+    }
+
+    private void OnMstscaxPopOutClicked(object sender, RoutedEventArgs e)
+        => ShowMstscaxCaptureWindow(fullScreen: false);
+
+    private void ShowMstscaxCaptureWindow(bool fullScreen)
+        => MstscaxCaptureWindow.Show(_channelId, MstscaxCaptureSurface, fullScreen, OnSurfaceRefreshRequested);
+
+    private void OnMstscaxMuteClicked(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrEmpty(_channelId))
+        {
+            return;
+        }
+
+        var next = !VM.IsSurfaceMuted(_channelId);
+        VM.SetSurfaceMuted(_channelId, next);
+        UpdateMstscaxChrome();
+    }
+
+    private void OnMstscaxDisconnectClicked(object sender, RoutedEventArgs e)
+    {
+        // 先退全屏：断开后画面没了，还留在全屏里只会看到黑屏
+        if (_mstscaxFullScreen?.IsFullScreen == true)
+        {
+            _mstscaxFullScreen.Exit();
+        }
+
+        VM.CloseMstscaxChannel(_channelId);
+        if (_mstscaxFullScreen?.IsFullScreen == true) _mstscaxFullScreen.Exit();
+        UpdateMstscaxChrome();
+    }
+
+    /// <summary>
+    /// mstscax 全屏切换后的界面收尾。
+    ///
+    /// <para>全屏现在是**独立窗口**（<see cref="MstscaxOverlayWindow"/>），主窗口的尺寸、
+    /// 位置、布局一概不动 —— 所以这里只切按钮文案；退出时把宿主按画面区重新摆一次
+    /// （reparent 回来时它带的是全屏时留下的位置）。</para>
+    /// </summary>
+    private void OnMstscaxFullScreenChanged(bool entered)
+    {
+        if (!_pageAlive)
+        {
+            return;
+        }
+
+        UpdateMstscaxChrome();
+
+        if (entered)
+        {
+            return;
+        }
+
+        // 退出全屏的瞬间就先摆回画面区。
+        //
+        // overlay 退出时把宿主还原到主窗口，此刻它还带着全屏尺寸；
+        // 只等下面 120 ms 的布局定时器的话，这段时间能看到「画面铺满整个程序」闪一下。
+        // 这里同步摆一次把窗口尺寸收回去，定时器再兜一次（纠正布局还没稳定时的偏差）。
+        if (IsLoaded && _pageAlive)
+        {
+            VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
+            SyncMstscaxBounds();
+        }
+
+        _mstscaxLayoutTimer?.Stop();
+        var timer = DispatcherQueue.CreateTimer();
+        _mstscaxLayoutTimer = timer;   // 挂字段：局部变量会被 GC，Tick 就再也不来
+        timer.Interval = TimeSpan.FromMilliseconds(120);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (!_pageAlive || !IsLoaded)
+            {
+                return;
+            }
+
+            // 宿主被 reparent 回来时位置是全屏时留下的，缓存还以为在画面区 —— 先清掉再摆
+            VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
+            SyncMstscaxBounds();
+        };
+        timer.Start();
+    }
+
+    // ---------------- 强调色（与 RdpSurfaceCell 顶条保持一致） ----------------
+
+    private static Brush NormalFg =>
+        ThemeBrush("TextFillColorSecondaryBrush", C(0xB3, 0xB3, 0xB3));
+
+    private static Brush AccentFg =>
+        ThemeBrush("AccentTextFillColorPrimaryBrush", C(0x00, 0x78, 0xD4));
+
+    private static Brush AccentTint =>
+        ThemeBrush("AccentFillColorSecondaryBrush", C(0x30, 0x78, 0xD4, 0x40));
+
+    private static Brush AccentBorder =>
+        ThemeBrush("AccentControlBorderBrush", C(0x00, 0x78, 0xD4, 0x80));
+
+    private static Windows.UI.Color C(byte r, byte g, byte b, byte a = 0xFF)
+        => Windows.UI.Color.FromArgb(a, r, g, b);
+
+    /// <summary>取主题画刷；取不到就用兜底色（避免因缺资源整页崩）。</summary>
+    private static Brush ThemeBrush(string key, Windows.UI.Color fallback)
+    {
+        if (Application.Current.Resources.TryGetValue(key, out var v) && v is Brush b)
+        {
+            return b;
+        }
+
+        return new SolidColorBrush(fallback);
+    }
+
+    // ---------------- 拖动冻结实现（单通道） ----------------
+
+    /// <summary>750ms 刷新一次静态帧缓存（清晰 + 模糊两份）。</summary>
+    private void StartFreezeCacheTimer(int pageGeneration)
+    {
+        _freezeCacheTimer?.Stop();
+        _freezeCacheTimer = DispatcherQueue.CreateTimer();
+        _freezeCacheTimer.Interval = TimeSpan.FromMilliseconds(750);
+        _freezeCacheTimer.IsRepeating = true;
+        _freezeCacheTimer.Tick += (_, _) =>
+        {
+            if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+                RefreshFreezeCache();
+        };
+        _freezeCacheTimer.Start();
+    }
+
+    /// <summary>
+    /// 刷新静态帧缓存（清晰 + 模糊两份）。
+    ///
+    /// <para>三段式：UI 抓图 → 后台缩放/模糊/编码 → **显式 enqueue 回 UI** 解码。</para>
+    ///
+    /// <para>为什么不能 <c>await Task.Run(...)</c> 后直接解码：WinUI 3 桌面版的 await 续体
+    /// 不保证回 UI 线程（实测 <c>RPC_E_WRONG_THREAD / 0x8001010E</c>），
+    /// 而 <c>BitmapImage.SetSourceAsync</c> 只认 UI 线程。</para>
+    /// </summary>
+    private void RefreshFreezeCache()
+    {
+        // 冻结中宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图。
+        // 弹窗期间同理：画面窗口已经被闸门藏起来，这时候抓只会把模糊底图刷成黑的。
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen || MstscaxVisibilityGate.IsSuspended)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _cacheBusy, 1, 0) != 0)
+        {
+            return;
+        }
+
         try
         {
-            var (events, lines) = await VM.ReadChannelHistoryAsync(batch, _channelId, _lifetime.Token);
-            if (!_pageAlive || generation != _pageGeneration || _renderedCommandId != batch) return;
-            if (!_previousEvents.SequenceEqual(events))
+            var channelId = _channelId;
+            var pageGeneration = Volatile.Read(ref _pageGeneration);
+            var capture = VM.BeginSurfaceFreezeCapture(channelId);
+            if (capture is null)
             {
-                Events.Clear();
-                foreach (var row in events)
-                    Events.Add(new RdpTaskEvent { Time = row.At.LocalDateTime.ToString("HH:mm:ss"), TaskName = row.Name,
-                        Message = $"{row.Name} · {HistoryReader.State(row.State)}", Index = row.Index, ExitCode = row.ExitCode });
-                _previousEvents = events;
+                Interlocked.Exchange(ref _cacheBusy, 0);
+                return;
             }
-            // The Host returns a bounded tail. Retain the sequence of its overlapping suffix.
-            var overlap = HistoryReader.NewStart(_previous, lines);
-            while (_scriptLines.Count > overlap) _scriptLines.RemoveAt(0);
-            foreach (var line in lines.Skip(overlap))
+
+            // 只抓本次连接的控件窗口；异步解码后再核对同一来源。
+            var controlHwnd = capture.Source.ControlHwnd;
+            if (!NativeMethods.GetWindowRect(controlHwnd, out var windowRect))
             {
-                var kind = line.Kind.ToLowerInvariant();
-                _scriptLines.Add(new RdpLiveLog { Seq = ++_sequence, CommandId = batch, TaskName = line.Task,
-                    Time = line.Time, Message = line.Text, Kind = line.Kind, Level = kind is "error" or "exception" or "taskfail" or "nodefail" or "fail" ? "error" : kind is "warn" or "warning" ? "warn" : "info" });
+                Interlocked.Exchange(ref _cacheBusy, 0);
+                return;
             }
-            _previous = lines;
-            LiveLogStatusText = lines.Length == 0 ? "本通道暂无脚本日志。" : $"最近 {lines.Length} 条";
-            SyncExternalLogs();
-        }
-        catch (OperationCanceledException) when (generation != _pageGeneration)
-        {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.normal.graphics.retired-history.71d7c8f8", handledRoute: true);
+
+            var width = windowRect.Right - windowRect.Left;
+            var height = windowRect.Bottom - windowRect.Top;
+            if (width <= 0 || height <= 0)
+            {
+                Interlocked.Exchange(ref _cacheBusy, 0);
+                return;
+            }
+
+            var rect = new Rectangle(windowRect.Left, windowRect.Top, width, height);
+
+            // ① UI 线程抓图（独立位图：复用缓冲会和后台读者打架）
+            var screen = CaptureScreenSnapshot(rect, controlHwnd);
+            if (screen is null)
+            {
+                Interlocked.Exchange(ref _cacheBusy, 0);
+                return;
+            }
+
+            var dispatcher = DispatcherQueue;
+            var local = new Rectangle(0, 0, width, height);
+
+            // ② 后台编码 → ③ enqueue 回 UI 解码
+            _ = Task.Run(() =>
+            {
+                (byte[] Sharp, byte[] Blurred)? pair;
+                try
+                {
+                    pair = CropAndEncodeFreezePair(screen, local);
+                }
+                catch (Exception ex)
+                {
+                    FailureLog.Write("rdp-freeze.encode-cache-background", ex,
+                        level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                    App.RemoteChannel.AppendLog($"[缓存] 后台编码异常 {ex.GetType().Name}: {ex.Message}");
+                    pair = null;
+                }
+                finally
+                {
+                    screen.Dispose();
+                }
+
+                if (pair is null)
+                {
+                    Interlocked.Exchange(ref _cacheBusy, 0);
+                    return;
+                }
+
+                var queued = dispatcher.TryEnqueue(async () =>
+                {
+                    try
+                    {
+                        var sharp = await DecodeFreezeImageAsync(pair.Value.Sharp);
+                        var blurred = await DecodeFreezeImageAsync(pair.Value.Blurred);
+                        if (sharp is null || blurred is null)
+                        {
+                            App.RemoteChannel.AppendLog($"[缓存] 解码失败 sharp={sharp is not null} blurred={blurred is not null}");
+                            return;
+                        }
+
+                        if (!_pageAlive || _hostsFrozen || pageGeneration != Volatile.Read(ref _pageGeneration) ||
+                            !string.Equals(_channelId, channelId, StringComparison.OrdinalIgnoreCase) ||
+                            !VM.IsMstscaxMode || MstscaxVisibilityGate.IsSuspended)
+                            return;
+
+                        VM.TryPublishSurfaceFreeze(capture, sharp, blurred);
+                    }
+                    catch (Exception ex)
+                    {
+                        FailureLog.Write("rdp-freeze.apply-cache", ex,
+                            level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                        App.RemoteChannel.AppendLog($"[缓存] UI 段异常 {ex.GetType().Name}: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _cacheBusy, 0);
+                    }
+                });
+
+                if (!queued)
+                {
+                    Interlocked.Exchange(ref _cacheBusy, 0);
+                }
+            });
         }
         catch (Exception ex)
         {
-            FailureLog.Write("graphics.script-lines", ex, localOnly: true, coalesce: true);
-            if (_pageGeneration == generation) LiveLogStatusText = "暂时无法读取脚本日志。";
+            FailureLog.Write("rdp-freeze.refresh-cache", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            App.RemoteChannel.AppendLog($"[缓存] 刷新异常 {ex.GetType().Name}: {ex.Message}");
+            Interlocked.Exchange(ref _cacheBusy, 0);
         }
-        finally { _reading = false; }
     }
-    private async void OnConnectPreviewClicked(object sender, RoutedEventArgs e) => await VM.ConnectChannelSurfaceAsync(_channelId);
-    private async void OnOpenBridgeClicked(object sender, RoutedEventArgs e) => await VM.OpenBridgeAsync(_channelId);
-    private async void OnShowShotsClicked(object sender, RoutedEventArgs e) => await VM.ShowShotsAsync(_channelId, XamlRoot);
 
+    /// <summary>缓存刷新是否在跑（1 = 在跑）。</summary>
+    private int _cacheBusy;
+
+    /// <summary>抓一块区域成独立位图（调用方 Dispose），给后台线程用。</summary>
+    private static Bitmap? CaptureScreenSnapshot(Rectangle bounds, IntPtr hwnd)
+    {
+        // 优先取**窗口内容**：PrintWindow 画的是窗口自己的东西，不会把盖在上面的
+        // 其他应用一起拍进来。mstscax 是 D3D 渲染，这条路常返回空白 —— 那时才退回屏幕像素。
+        // 尺寸要与 bounds 对得上才用（PrintWindow 取客户区，和窗口矩形可能差几个像素）。
+        if (hwnd != IntPtr.Zero)
+        {
+            var direct = MstscaxFrameProbe.CaptureWindowContent(hwnd);
+            if (direct is not null
+                && Math.Abs(direct.Width - bounds.Width) <= 4
+                && Math.Abs(direct.Height - bounds.Height) <= 4)
+            {
+                return direct;
+            }
+
+            direct?.Dispose();
+        }
+
+        try
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                return null;
+            }
+
+            var bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using var graphics = Graphics.FromImage(bitmap);
+            graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
+                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+            return bitmap;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-freeze.capture-screen", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return null;
+        }
+    }
+
+    /// <summary>画面区尺寸变了（拖边框 / 拖分隔条）→ 进入冻结。</summary>
+    private void OnMstscaxAnchorSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+        {
+            return;
+        }
+
+        FreezeWithCache();
+    }
+
+    /// <summary>进冻结：立刻藏宿主 + 显示缓存（清晰 → 淡入模糊）。全是同步操作，零延迟。</summary>
+    private void FreezeWithCache()
+    {
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var frame)) return;
+
+        _hostsFrozen = true;
+        _displayedFreeze = frame;
+
+        ShowFreezeTransition(frame.Sharp, frame.Blurred);
+
+        // ⚠️ 必须走 VM 的 SetMstscaxBounds(visible:false)，不能自己调 ShowWindow：
+        // MstscaxSurface 内部用 _hostHidden 记录「我隐藏过」，解冻时靠它决定要不要 ShowWindow。
+        // 绕过状态机的话 _hostHidden 仍是 false，解冻时它就认为「本来就可见」，
+        // 不执行恢复 —— 宿主永远藏着（2026-11-29 单通道拖动后黑屏的根因）。
+        VM.SetMstscaxBounds(_channelId,
+            App.MainWindow?.NativeHandle ?? IntPtr.Zero,
+            0, 0, 0, 0,
+            visible: false);
+
+        App.RemoteChannel.AppendLog("[冻结] 进入冻结，宿主已隐藏（走状态机）");
+
+        StartFreezeKeyWatcher();
+    }
+
+    /// <summary>
+    /// 回到页面时的过渡：先铺「模糊 + 清晰」两层缓存，再让模糊层淡出（800ms），
+    /// 露出清晰缓存；完成后把画面交给真实宿主（两者内容一致，看不出切换）。
+    /// </summary>
+    private void BeginReturnTransition(int pageGeneration)
+    {
+        if (!VM.TryReadSurfaceFreeze(_channelId, out var cache))
+        {
+            return;
+        }
+
+        _displayedFreeze = cache;
+        MstscaxSharpFrame.Source = cache.Sharp;
+        MstscaxSharpFrame.Opacity = 1;
+        MstscaxSharpFrame.Visibility = Visibility.Visible;
+
+        MstscaxFreezeFrame.Source = cache.Blurred;
+        MstscaxFreezeFrame.Opacity = 1;
+        MstscaxFreezeFrame.Visibility = Visibility.Visible;
+
+        MstscaxAnchor.Visibility = Visibility.Visible;
+
+        // 过渡期间宿主保持隐藏，否则它会盖住这两层（airspace）
+        _hostsFrozen = true;
+
+        _freezeTransition?.Stop();
+        var fade = new DoubleAnimation
+        {
+            From = 1,
+            To = 0,
+            Duration = new Duration(TimeSpan.FromMilliseconds(800)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut },
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(fade, MstscaxFreezeFrame);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        board.Completed += (_, _) =>
+        {
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))
+            {
+                return;
+            }
+
+            _hostsFrozen = false;
+            HideFreezeTransition();
+            SyncMstscaxBounds();
+        };
+
+        _freezeTransition = board;
+        board.Begin();
+    }
+
+    /// <summary>退出冻结：撤静态帧，宿主摆回画面区。</summary>
+    private void UnfreezeHosts()
+    {
+        if (!_hostsFrozen)
+        {
+            return;
+        }
+
+        // 先置位：下面任何一步抛异常都不会让状态卡在「冻结中」
+        _hostsFrozen = false;
+        App.RemoteChannel.AppendLog("[冻结] 解冻开始");
+
+        // 撤静态帧与恢复宿主**分开兜**：动画 Stop() 在页面卸载 / 动画已完成时可能抛，
+        // 一次异常就会跳过后面的 SyncMstscaxBounds —— 表现就是画面永久黑着不回来。
+        try
+        {
+            HideFreezeTransition();
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("rdp-freeze.clear-still", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            App.RemoteChannel.AppendLog($"[冻结] 撤静态帧异常：{ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            // 宿主是在隐藏状态下被挪过的，位置缓存不可信
+            VM.GetMstscaxSurface(_channelId)?.InvalidateBoundsCache();
+            SyncMstscaxBounds();
+            App.RemoteChannel.AppendLog($"[冻结] 解冻完成，宿主 0x{VM.GetMstscaxSurface(_channelId)?.HostHwnd.ToInt64():X}");
+        }
+        catch (Exception ex)
+        {
+            FailureLog.Write("rdp-freeze.resume-host", ex, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            App.RemoteChannel.AppendLog($"[冻结] 恢复宿主异常：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void StartFreezeKeyWatcher()
+    {
+        _freezeKeyWatcher ??= DispatcherQueue.CreateTimer();
+        _freezeKeyWatcher.Stop();
+        _freezeKeyWatcher.Interval = TimeSpan.FromMilliseconds(60);
+        _freezeKeyWatcher.IsRepeating = true;
+        _freezeKeyWatcher.Tick -= OnFreezeKeyTick;
+        _freezeKeyWatcher.Tick += OnFreezeKeyTick;
+        _freezeWatchStart = Environment.TickCount64;
+        _freezeKeyWatcher.Start();
+    }
+
+    private void OnFreezeKeyTick(DispatcherQueueTimer sender, object args)
+    {
+        if (!_pageAlive || !ReferenceEquals(sender, _freezeKeyWatcher))
+        {
+            sender.Stop();
+            return;
+        }
+
+        var stillDown = (GetAsyncKeyState(VkLeftButton) & 0x8000) != 0;
+        if (stillDown && Environment.TickCount64 - _freezeWatchStart < 8000)
+        {
+            return;
+        }
+
+        sender.Stop();
+        UnfreezeHosts();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
+    private const int VkLeftButton = 0x01;
+
+    /// <summary>先清晰、再淡入模糊（280ms）。</summary>
+    private void ShowFreezeTransition(ImageSource sharp, ImageSource blurred)
+    {
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        MstscaxSharpFrame.Source = sharp;
+        MstscaxSharpFrame.Opacity = 1;
+        MstscaxSharpFrame.Visibility = Visibility.Visible;
+
+        MstscaxFreezeFrame.Source = blurred;
+        MstscaxFreezeFrame.Opacity = 0;
+        MstscaxFreezeFrame.Visibility = Visibility.Visible;
+
+        MstscaxAnchor.Visibility = Visibility.Visible;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            To = 1,
+            Duration = new Duration(TimeSpan.FromMilliseconds(280)),
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            EnableDependentAnimation = true,
+        };
+        Storyboard.SetTarget(fade, MstscaxFreezeFrame);
+        Storyboard.SetTargetProperty(fade, "Opacity");
+
+        var pageGeneration = Volatile.Read(ref _pageGeneration);
+        var board = new Storyboard();
+        board.Children.Add(fade);
+        board.Completed += (_, _) =>
+        {
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) || !ReferenceEquals(_freezeTransition, board))
+            {
+                return;
+            }
+
+            MstscaxSharpFrame.Visibility = Visibility.Collapsed;
+            MstscaxSharpFrame.Source = null;
+        };
+
+        _freezeTransition = board;
+        board.Begin();
+    }
+
+    private void HideFreezeTransition()
+    {
+        _displayedFreeze = null;
+        _freezeTransition?.Stop();
+        _freezeTransition = null;
+
+        MstscaxSharpFrame.Visibility = Visibility.Collapsed;
+        MstscaxSharpFrame.Source = null;
+        MstscaxSharpFrame.Opacity = 1;
+
+        MstscaxFreezeFrame.Visibility = Visibility.Collapsed;
+        MstscaxFreezeFrame.Source = null;
+        MstscaxFreezeFrame.Opacity = 0;
+    }
+
+    /// <summary>抓屏幕一块区域到复用缓冲区（返回的对象不要 Dispose）。</summary>
+    private Bitmap? CaptureRegion(Rectangle bounds)
+    {
+        try
+        {
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                return null;
+            }
+
+            if (_captureBuffer is null ||
+                _captureBuffer.Width != bounds.Width ||
+                _captureBuffer.Height != bounds.Height)
+            {
+                _captureBuffer?.Dispose();
+                _captureBuffer = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            }
+
+            using var graphics = Graphics.FromImage(_captureBuffer);
+            graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
+                new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+            return _captureBuffer;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-freeze.capture-region", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return null;
+        }
+    }
+
+    /// <summary>裁 + 缩到 1/2，生成清晰与模糊两张 PNG。</summary>
+    private static (byte[] Sharp, byte[] Blurred)? CropAndEncodeFreezePair(Bitmap source, Rectangle rect)
+    {
+        try { return FreezeFrameEncoder.Encode(source, rect); }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-freeze.crop-encode", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return null;
+        }
+    }
+
+    /// <summary>PNG 字节 → XAML 位图。</summary>
+    private static async Task<BitmapImage?> DecodeFreezeImageAsync(byte[] png)
+    {
+        try
+        {
+            using var stream = new InMemoryRandomAccessStream();
+            using (var writer = new DataWriter(stream))
+            {
+                writer.WriteBytes(png);
+                await writer.StoreAsync();
+                await writer.FlushAsync();
+                writer.DetachStream();
+            }
+
+            stream.Seek(0);
+            var image = new BitmapImage();
+            await image.SetSourceAsync(stream);
+            return image;
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("rdp-freeze.decode-image", error, level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            return null;
+        }
+    }
+
+    // ---------------- 交互 ----------------
+
+    private void OnConnectPreviewClicked(object sender, RoutedEventArgs e)
+    {
+        RefreshSurface();
+        SyncMstscaxBounds();
+        var scale = XamlRoot?.RasterizationScale ?? 1.0;
+        var width = (int)Math.Round(MstscaxAnchor.ActualWidth * scale);
+        var height = (int)Math.Round(MstscaxAnchor.ActualHeight * scale);
+        VM.ConnectChannelSurface(_channelId, width, height);
+    }
+
+    private void OnOpenBridgeClicked(object sender, RoutedEventArgs e)
+    {
+        VM.OpenRdpPageBridge(_session, _channelId);
+    }
+
+    private void OnCellConnect(object? sender, string channelId)
+        => VM.ConnectChannelSurface(channelId);
+
+    /// <summary>「断开」：只释放该通道的内嵌连接，目标会话与代理照常保留。</summary>
+    private void OnCellDisconnect(object? sender, string channelId)
+    {
+        VM.DisposeSurface(channelId);
+        RefreshSurface();
+        RaiseAllChanged();
+    }
+
+    /// <summary>「全屏」：新窗口接管本通道的内嵌连接（键盘一并接管，F11 退出）。</summary>
+    private void OnCellFullScreen(object? sender, string channelId) => _fullScreen?.Toggle();
+
+    /// <summary>「弹出窗口」：把这路画面交到一个普通独立窗口，用户自己摆放。</summary>
+    private void OnCellPopOut(object? sender, string channelId)
+    {
+        SurfacePopOut.Open(VM, channelId, Volatile.Read(ref _pageGeneration),
+            generation => _pageAlive && generation == Volatile.Read(ref _pageGeneration), RefreshSurface);
+    }
 
     /// <summary>
     /// 运行信息栏的收起 / 展开。
@@ -498,7 +1623,7 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
         e.Handled = true;
     }
 
-    private async void OnSplitterPointerReleased(object sender, PointerRoutedEventArgs e)
+    private void OnSplitterPointerReleased(object sender, PointerRoutedEventArgs e)
     {
         if (_dragStartWidth is null)
         {
@@ -511,13 +1636,13 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
 
         // 松手才落盘：拖动过程中每一帧都写 config.json 是不可接受的（每帧一次磁盘 IO）
         var width = (int)Math.Round(EventsColumn.Width.Value);
-        if (!await VM.SaveEventsWidthAsync(width))
+        if (!VM.TrySaveRdpChannelEventsWidth(width))
             SetEventsColumnWidth(ExpandedEventsTargetWidth());
     }
 
     private void OnClearExternalLogsClicked(object sender, RoutedEventArgs e)
     {
-        _clearThroughSeq = _scriptLines.Select(l => l.Seq).DefaultIfEmpty(0).Max();
+        _clearThroughSeq = (_session?.ExternalLogs ?? _emptyExternalLogs).Select(l => l.Seq).DefaultIfEmpty(0).Max();
         _externalLogRows.Clear();
     }
 
@@ -554,7 +1679,15 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
     private void SyncExternalLogs()
     {
         if (ExternalLogList is null) return;
-        var source = _scriptLines;
+        var source = _session?.ExternalLogs ?? _emptyExternalLogs;
+        var commandId = source.FirstOrDefault()?.CommandId ?? _session?.CommandId ?? string.Empty;
+        if (!ReferenceEquals(_renderedLogSession, _session) || commandId != _renderedCommandId)
+        {
+            _renderedLogSession = _session;
+            _renderedCommandId = commandId;
+            _clearThroughSeq = 0;
+            _externalLogRows.Clear();
+        }
         var level = (LogLevelFilter?.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
         var rows = source.Where(l => l.Seq > _clearThroughSeq &&
             (level == "all" || l.Level == level || level == "warn" && l.Level == "error"))
@@ -577,14 +1710,15 @@ public sealed partial class RdpChannelPage : Page, System.ComponentModel.INotify
             return;
         }
 
-        var generation = _pageGeneration;
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_pageAlive || generation != _pageGeneration || ExternalLogList is null) return;
             if (ExternalLogList.Items.Count > 0)
             {
                 ExternalLogList.ScrollIntoView(ExternalLogList.Items[ExternalLogList.Items.Count - 1]);
             }
         });
     }
+
+    /// <summary>全屏状态变化：切本格的按钮文案（画面本身由协调器挂起/恢复渲染）。</summary>
+    private void OnFullScreenStateChanged(bool active) => Cell0.SetFullScreenActive(active);
 }

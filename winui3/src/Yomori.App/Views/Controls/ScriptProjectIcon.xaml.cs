@@ -25,15 +25,15 @@ public sealed partial class ScriptProjectIcon : UserControl
         {
             if (_loaded) return;
             _loaded = true;
-            App.PageModels.Adaptations.IconsChanged += OnIconsChanged;
-            App.PageModels.Adaptations.LibraryChanged += OnIconsChanged;
+            ScriptAdaptationUpdates.IconsChanged += OnIconsChanged;
+            ScriptAdaptationUpdates.LibraryChanged += OnIconsChanged;
             Refresh();
         };
         Unloaded += (_, _) =>
         {
             _loaded = false;
-            App.PageModels.Adaptations.IconsChanged -= OnIconsChanged;
-            App.PageModels.Adaptations.LibraryChanged -= OnIconsChanged;
+            ScriptAdaptationUpdates.IconsChanged -= OnIconsChanged;
+            ScriptAdaptationUpdates.LibraryChanged -= OnIconsChanged;
             _loadRequest++;
         };
     }

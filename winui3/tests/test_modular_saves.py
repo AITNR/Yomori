@@ -6,11 +6,6 @@ import re
 import unittest
 import xml.etree.ElementTree as ET
 
-if __package__:
-    from ._csharp_checks import method, read_csharp
-else:
-    from _csharp_checks import method, read_csharp
-
 
 WINUI = Path(__file__).resolve().parents[1]
 APP = WINUI / "src/Yomori.App"
@@ -127,90 +122,14 @@ class ModularSaveChecks(unittest.TestCase):
         self.assertIn("WaitTimings.IsBeforeConnect", rules)
         self.assertNotIn("MoveTaskAcrossScopes", read(VM))
 
-    def test_window_close_blocks_failed_drafts_and_awaits_host_preferences(self):
-        views = APP / "Views"
-        window = " ".join(read_csharp(path, keep_literals=False) for path in views.glob("MainWindow*.cs"))
-        for forbidden in ("TryFlushAutoSave(", "VM.FlushAutoSave(", "CommitAndFlushBeforeLeaving(",
-                          "ConfigSaveCoordinator.", "ConfigManager.", "GetAwaiter().GetResult()"):
-            self.assertNotIn(forbidden, window)
-        drafts = read_csharp(views / "MainWindow.ScriptSettings.cs")
-        self.assertIn("return await GuardScriptSettingsLeaveAsync(tasksPage!);",
-                      method(drafts, "TryLeaveScriptSettingsBeforeCloseAsync"))
-        guard = method(drafts, "GuardScriptSettingsLeaveAsync")
-        self.assertRegex(guard, r"return await tasksPage\.TryLeaveScriptSettingsAsync\(\); \} "
-                                r"catch \(Exception error\) \{ FailureLog\.Write\([^;]+; return false; \} "
-                                r"finally \{ _scriptSettingsTransitionActive = false; \}")
-        close = read_csharp(views / "MainWindow.Close.cs")
-        request = method(close, "HandleCloseRequestAsync")
-        self.assertIn("if (persist != null && !await VM.SaveCloseActionAsync(persist)) return null;",
-                      method(close, "ChooseCloseAsync"))
-        self.assertEqual(request.count("VM.FlushWindowPreferencesAsync("), 1)
-        self.assertEqual(request.count("ExitInterfaceAsync("), 1)
-        steps = ["if (!await TryLeaveScriptSettingsBeforeCloseAsync() || _windowSubscriptionsClosed) return;",
-                 "if (App.Session.HasDrafts || TryGetTaskSettingsDraftPage(out _)) { RestoreFromTray();",
-                 "_placementSaveTimer.Stop();",
-                 "if (!_hiddenToTray && App.Session.Connected && !afterBatch && _placementRestored) PersistWindowPlacement();",
-                 "await VM.FlushWindowPreferencesAsync(); if (_windowSubscriptionsClosed || App.Session.HasDrafts) return;",
-                 "if (choice is ExitChoice.All or ExitChoice.PrepareRollback)",
-                 "if (!await ConfirmHostExitAsync(settled, review) || review) return;",
-                 "await ExitInterfaceAsync();", "catch (Exception error)", 'ShowHostFailure("window.close"',
-                 "finally { _closeDialogOpen = false;"]
-        for step in steps:
-            self.assertIn(step, request)
-        offsets = [request.index(step) for step in steps]
-        self.assertEqual(offsets, sorted(offsets))
-        self.assertIn("return; }", request[offsets[1]:offsets[2]].split("if (_headerStarting")[0])
-        placement = method(window, "PersistWindowPlacement")
-        self.assertIn("if (!_placementRestored || _exiting || SuppressPlacementPersist) { return; }", placement)
-        self.assertIn("catch (Exception error)", placement)
-        self.assertEqual(placement.count("VM.SaveWindowPlacement("), 2)
-
-    def require_shell_save(self, save):
-        # Only the rejection message may vary. The trace must never gate ShellFailure or the false result.
-        self.assertEqual(re.sub(r'Report\("[^"]+"\);', 'Report(...);', save),
-            "var epoch = Current?.Position.Epoch; async Task<bool> SaveAsync(Task previous) { try { "
-            "await previous; if (_detached || !ShellWritable || epoch == null || "
-            "Current?.Position.Epoch != epoch || ShellWindow is not { } window) return false; "
-            "var next = edit(window); if (next == window) return true; "
-            "if (await SaveWindowAsync(window, next)) return true; Report(...); } "
-            "catch (Exception error) { if (FailureLog.HandledRouteTraceEnabled) "
-            'FailureLog.Write("catch-route.delegated.shell.preferences.f60c333b", handledRoute: true); '
-            'ShellFailure("保存窗口偏好", error); } return false; } '
-            "var save = SaveAsync(_shellPreferences); _shellPreferences = save; return save;")
-
-    def test_window_preferences_queue_is_bound_to_host_epoch_and_profile(self):
-        source = read_csharp(APP / "ViewModels/HostPageModels.ShellPreferences.cs")
-        save = method(source, "ShellSaveAsync")
-        self.require_shell_save(save)
-        for old, new in (
-            ("await previous;", ""),
-            ("Current?.Position.Epoch != epoch", "false"),
-            ("SaveWindowAsync(window, next)", "SaveWindowAsync(next, window)"),
-            ("if (FailureLog.HandledRouteTraceEnabled)", ""),
-            ("shell.preferences.f60c333b", "shell.open-directory.51cefdac"),
-            ("handledRoute: true", "handledRoute: false"),
-            ("handledRoute: true", "error, handledRoute: true"),
-            ('ShellFailure("保存窗口偏好", error);', ""),
-            ('ShellFailure("保存窗口偏好", error);', 'FailureLog.Write("extra"); ShellFailure("保存窗口偏好", error);'),
-            ("} return false; }", "} return true; }"),
-            ("_shellPreferences = save; return save;", "return save;"),
-        ):
-            with self.subTest(change=old, replacement=new):
-                self.assertEqual(save.count(old), 1)
-                with self.assertRaises(AssertionError):
-                    self.require_shell_save(save.replace(old, new, 1))
-        self.assertIn("IWindowShell.FlushWindowPreferencesAsync() => _shellPreferences;", source)
-        self.assertIn("IWindowShell.SaveWindowPlacement(WindowPlacement.Placement? bounds, bool maximized) "
-                      "=> _ = ShellSaveAsync(", " ".join(source.split()))
-        model = read_csharp(APP / "ViewModels/HostPageModels.Settings.cs")
-        save_window = method(model, "SaveWindowAsync")
-        self.assertIn("!SettingsWindowEqual(Current?.Profile?.Window, expected)", save_window)
-        self.assertIn('return Task.FromResult(false); } return SavePreferenceAsync("window-layout", '
-                      'JsonSerializer.Serialize(next));', save_window)
-        preference = method(model, "SavePreferenceAsync")
-        self.assertIn('SendSettingsAsync(basis, new("profile", Guid.NewGuid(), basis?.Revision ?? -1, key', preference)
-        self.assertIn("Version: basis?.Profile?.Version", preference)
-        self.assertIn("await _session.SendForEpochAsync(command, basis.Position.Epoch)", method(model, "SendSettingsAsync"))
+    def test_window_flush_survives_page_commit_exception(self):
+        method = read(APP / "Views/MainWindow.xaml.cs").split("private void TryFlushAutoSave()", 1)[1].split("\n    }", 1)[0]
+        self.assertEqual(method.count("CommitAndFlushBeforeLeaving();"), 1)
+        self.assertEqual(method.count("VM.FlushAutoSave();"), 1)
+        page, flush = method.split("VM.FlushAutoSave();")
+        self.assertRegex(page, r"(?s)catch \(Exception error\).*?\}\s*(?://[^\n]*\n\s*)?try\s*\{\s*$")
+        self.assertIn("catch (Exception error)", flush)
+        self.assertIn('"config.flush-on-window-transition"', flush)
 
     def test_preferences_import_and_export_cannot_rebuild_queue_or_swap_referenced_account(self):
         vm = read(VM)

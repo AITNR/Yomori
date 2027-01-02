@@ -99,10 +99,9 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         Persist(doc, revision);
         _running = false;
     }
-    private void Persist(CalendarDocument document, long revision, Func<bool>? stillCurrent = null)
+    private void Persist(CalendarDocument document, long revision)
     {
-        if (document.Revision != revision || !(stillCurrent == null ? _store.Save(document, revision) :
-            _store.SaveGuarded(document, revision, stillCurrent))) throw new InvalidOperationException("日历已改变，请刷新。");
+        if (document.Revision != revision || !_store.Save(document, revision)) throw new InvalidOperationException("日历已改变，请刷新。");
         _scheduler.AdvanceCalendarGeneration(reload: true);
     }
     // Keep references for restore, but never connect or run finish actions for an archived-only queue.
@@ -137,9 +136,9 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
             throw new InvalidOperationException("所选队列中启用的任务均已归档，请恢复任务或添加可执行任务。");
         return (doc, today, selected, queues);
     }
-    public QueueCheck[] Preflight(string slot, long revision, DateTimeOffset now, string? channel, string day, string? rule = null)
+    public QueueCheck[] Preflight(string slot, long revision, DateTimeOffset now, string? channel, string day)
     {
-        var (doc, _, _, queues) = SelectQueues(slot, revision, false, now, channel, day, rule);
+        var (doc, _, _, queues) = SelectQueues(slot, revision, false, now, channel, day, null);
         return queues.Select(queue =>
         {
             try
@@ -156,18 +155,12 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
         string? channel, string? day, string? rule)
     {
         var (doc, today, selected, queues) = SelectQueues(slot, revision, automatic, now, channel, day, rule);
-        var guard = ValidatePlanClaim;
-        if (guard != null && (!automatic || channel != null || day != null || rule != null))
-            throw new InvalidOperationException("长期计划授权仅限原时段的自动执行。");
-        using var configPin = guard == null ? null : config.PinCurrent();
-        guard?.Invoke(doc, today, slot);
         // Validate every program and agent before the first durable claim.
         var plans = queues.Select(queue => Prepare(queue, doc, batch, slot, today, automatic)).ToArray();
         var claims = CalendarSchedule.Claim<Work>(plans, today, selected, now, w => w.Channel,
             w => w.Steps.Select(step => step.Name), w => w.Channel.Length == 0 ? "本机" : w.Channel,
             pending => _store.TryClaimMany(pending.Select(p => p.Run).ToArray(), revision,
-                allowHistoricalRepeat: !automatic, requireAll: true,
-                validateCurrent: guard == null ? null : current => guard(current, today, slot)));
+                allowHistoricalRepeat: !automatic, requireAll: true));
         if (claims.Claims.Count != plans.Length) throw new InvalidOperationException("本时段已认领或计划已改变。");
         var persisted = Read();
         return claims.Claims.Select(pair =>
@@ -204,7 +197,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     private Work Prepare(CalendarQueue queue, CalendarDocument doc, string batch, string slot, DateOnly today = default, bool automatic = false)
     {
         var channel = queue.ChannelId;
-        config.CheckChannel(channel, ValidatePlanClaim == null ? null : _agents);
+        config.CheckChannel(channel);
         if (channel.Length == 0 && !allowLocal) throw new InvalidOperationException("未授权本机运行。");
         string? generation = null;
         int waitSeconds = 0;
@@ -354,8 +347,7 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     {
         if ((work.Admission ?? work.Before) is not { } guard || guard.Day != today || config.Version != guard.ConfigVersion) return false;
         config.CheckCurrent();
-        config.CheckChannel(work.Channel, ValidatePlanClaim == null ? null : _agents);
-        ValidatePlanClaim?.Invoke(Read(), today, work.Slot);
+        config.CheckChannel(work.Channel);
         if (work.Steps.Any(step => step.PictureSeconds > 0) && !pictureAvailable(work.Channel)) return false;
         if (work.Steps.Any(step => step.StallObservation != Guid.Empty && (step.StallObservation != stallSession(work.Channel)?.Observation ||
             work.Generation != _agents?.Require(work.Channel).CleanupGeneration))) return false;
@@ -369,7 +361,6 @@ public sealed partial class LocalCalendar(Workspace workspace, bool allowLocal, 
     public async Task AdvanceAsync(DateTimeOffset now, Action<string, long> due, Action<string> diagnostic)
     {
         var doc = Read();
-        CheckPlanVersion?.Invoke(doc);
         var local = DateTime.SpecifyKind(now.LocalDateTime, DateTimeKind.Unspecified);
         var current = new CalendarTimeSnapshot(now, local, TimeZoneInfo.Local.Id, now.Offset);
         if (!_running || !doc.CalendarMode)

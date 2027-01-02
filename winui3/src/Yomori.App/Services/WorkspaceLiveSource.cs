@@ -39,13 +39,7 @@ internal sealed class WorkspaceLiveSource : SkyLiveSource, IDisposable
                 throw new InvalidDataException();
             return new(reader, check, ct);
         }
-        catch
-        {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.forwarded.live-source.connect.7096867f", handledRoute: true);
-            reader.Dispose();
-            throw;
-        }
+        catch { reader.Dispose(); throw; }
     }
     internal override string? AgentVersion => null;
     internal override string ConfirmedBinding => "window-only";

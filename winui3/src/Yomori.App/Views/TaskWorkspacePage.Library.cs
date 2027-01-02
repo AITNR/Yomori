@@ -18,61 +18,6 @@ public sealed partial class TaskWorkspacePage
     private string _filter = "all";
     private Button? _listSwitch;
     private Button? _newTaskButton;
-    private Button? _undoSavedButton;
-    private bool _savingLibrary;
-    private bool _libraryUnavailable;
-
-    private void UpdateLibraryActions()
-    {
-        var editable = CanEditLibrary && !_savingLibrary;
-        if (_undoSavedButton != null) _undoSavedButton.IsEnabled = editable && !_busy &&
-            !_form.LibraryBusy && !LibraryDraft && VM.SavedUndoTarget(_calendar).HasValue;
-        if (_newTaskButton != null) _newTaskButton.IsEnabled = editable;
-        LocalImport.IsEnabled = editable;
-        _form.RefreshLibraryUndo();
-        foreach (var button in LibraryFooter.Children.OfType<Button>()) button.IsEnabled = editable && button.Tag is not false;
-        IdentityCard.IsHitTestVisible = editable;
-        OverviewScroll.IsEnabled = editable;
-        // Let text input continue while this form's own save is awaiting its reply.
-        FormSlot.IsEnabled = editable || _savingLibrary && VM.CalendarReady;
-    }
-
-    private void RefreshLibrarySession()
-    {
-        var current = VM.IsCurrentEditor(_library);
-        if (!current && VM.CalendarReady && !_busy && !_savingLibrary && !_form.LibraryBusy && !LibraryDraft)
-        {
-            LoadWorkspace();
-            return;
-        }
-        UpdateLibraryActions();
-        if (_savingLibrary) return;
-        if (!current)
-        {
-            _libraryUnavailable = true;
-            Inform("任务设置只读", VM.CalendarReady
-                ? "后台或配置已变化。草稿仍保留，核对后可点重新读取。"
-                : "等待后台重新接入并核对任务与日历，草稿已保留。", InfoBarSeverity.Warning);
-        }
-        else if (_libraryUnavailable)
-        {
-            _libraryUnavailable = false;
-            if (Notice.Title == "任务设置只读") Notice.IsOpen = false;
-        }
-    }
-
-    private async Task ReloadLibraryAsync()
-    {
-        if (_form.LibraryBusy || _savingLibrary) return;
-        var generation = _loadGeneration;
-        // Do the read before the user decides to discard. A failed read leaves all
-        // form fields attached, and typing while it is pending is covered by the prompt.
-        await VM.ReloadCalendarAsync();
-        if (!IsLoaded || generation != _loadGeneration || _form.LibraryBusy) return;
-        if (LibraryDraft && !Yes(await DialogHelper.ShowMessageAsync("重新读取任务设置？",
-            "将放弃当前未保存的任务和子任务编辑，读取后台最新内容。", "取消", "放弃并重新读取"))) return;
-        if (IsLoaded && generation == _loadGeneration && VM.CalendarReady) LoadWorkspace();
-    }
     private MenuFlyout? _newTaskMenu;
     private TaskDefinition? Selected => _library.Document.Library.FirstOrDefault(x => x.Id == _library.SelectedId);
 
@@ -97,9 +42,6 @@ public sealed partial class TaskWorkspacePage
             _workspaceMotion.Show(_showList ? LibraryCard : Detail);
         });
         Actions.Children.Add(_listSwitch);
-        _undoSavedButton = ActionButton("撤销上次保存的编排或任务调整", UndoSavedAsync, "↶", subtle: true, iconOnly: true);
-        Actions.Children.Add(_undoSavedButton);
-        Actions.Children.Add(ActionButton("重新读取任务设置", ReloadLibraryAsync, "↺", subtle: true, iconOnly: true));
         if (_returnTo != null) Actions.Children.Add(Command("返回编排", ReturnToCalendar, "\uE72B"));
         var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
         _newTaskMenu = menu;
@@ -113,11 +55,11 @@ public sealed partial class TaskWorkspacePage
         ArrangeLibrary();
         RenderList();
         ShowOverview();
-        UpdateLibraryActions();
     }
 
     private void OnSearch(object sender, TextChangedEventArgs e)
     {
+        if (_workspaceView != null) { RenderWorkspaceList(); return; }
         if (_ready) RenderList();
     }
 
@@ -236,8 +178,6 @@ public sealed partial class TaskWorkspacePage
             var host = Stack();
             var timeout = task.TimeoutMinutes == 0 ? "不限时" : $"超时 {task.TimeoutMinutes} 分钟";
             Group(host, "host", "\uE713", "Yomori 管理", $"{timeout} · 看门狗{(task.EnableWatchdog ? "已开启" : "已关闭")}", "YomoriWarningBrush");
-            AddTaskPolicy(host);
-            AddStepPermissions(host);
             Overview.Children.Add(Card(host, 4));
         }
         if (Selected?.Archived == true)
@@ -252,7 +192,6 @@ public sealed partial class TaskWorkspacePage
         }, "\uE8C8");
         if (legacy)
         {
-            duplicate.Tag = false;
             duplicate.IsEnabled = false;
             ToolTipService.SetToolTip(duplicate, "旧 MAS 任务副本会保留旧字段，仍不可执行。");
         }
@@ -284,7 +223,7 @@ public sealed partial class TaskWorkspacePage
             ShowLegacyTaskNotice();
             return;
         }
-        if (!CanEditLibrary || VM.IsRunning)
+        if (!VM.CanEdit || VM.IsRunning)
         {
             Inform("当前无法编辑", "请等待任务结束后再打开设置。");
             return;
@@ -316,10 +255,9 @@ public sealed partial class TaskWorkspacePage
 
     private async Task RenameAsync()
     {
-        if (!CanEditLibrary || Draft is not { } task) return;
+        if (Draft is not { } task) return;
         var box = new TextBox { Text = task.Name, Header = "任务名称", MaxLength = 120 };
-        if (Yes(await Ask("修改名称", box, "确定")) && CanEditLibrary && ReferenceEquals(Draft, task) &&
-            !string.IsNullOrWhiteSpace(box.Text))
+        if (Yes(await Ask("修改名称", box, "确定")) && !string.IsNullOrWhiteSpace(box.Text))
         {
             task.Name = box.Text.Trim();
             ShowOverview();
@@ -363,7 +301,7 @@ public sealed partial class TaskWorkspacePage
     private async Task NewTaskAsync()
     {
         if (!await LeaveLibraryAsync()) return;
-        if (VM.IsRunning || !CanEditLibrary) { Inform("暂时无法创建", "请先等待运行结束。"); return; }
+        if (VM.IsRunning || !VM.CanEdit) { Inform("暂时无法创建", "请先等待运行结束。"); return; }
         await _form.AddLibraryTaskAsync();
     }
 
@@ -386,12 +324,8 @@ public sealed partial class TaskWorkspacePage
         Inform("临时配置环境已切换", "当前使用" + ChannelName(_form.LibraryEnvironment) + "，切换任务后恢复本地。");
     }
 
-    internal async Task<bool> PersistDraftAsync()
+    internal bool PersistDraft()
     {
-        if (_savingLibrary || !CanEditLibrary || !IsLoaded) return false;
-        var generation = _loadGeneration;
-        var library = _library;
-        _savingLibrary = true;
         try
         {
             if (Draft is null || string.IsNullOrWhiteSpace(Draft.Name))
@@ -399,56 +333,31 @@ public sealed partial class TaskWorkspacePage
                 Inform("请输入任务名称", "可在设置总览点击名称右侧的编辑按钮。", InfoBarSeverity.Warning);
                 return false;
             }
-            if (!await ConfirmDraftPolicyAsync(Draft, Selected?.Task) || !IsLoaded || generation != _loadGeneration ||
-                !ReferenceEquals(library, _library) || !CanEditLibrary) return false;
-            await VM.SaveTaskAsync(_library);
-            if (!IsLoaded || generation != _loadGeneration || !ReferenceEquals(library, _library)) return false;
-            if (!_calendar.IsDirty) _calendar = VM.CreateCalendarEditor();
-            // Child and numeric inputs may still be held by controls when the reply arrives.
-            var committed = _form.CommitLibraryFields();
+            _library.Save();
+            VM.RefreshCalendarClock();
             RenderList();
             if (!_form.EditingLibraryGroup) ShowOverview();
-            if (!committed || _library.IsDirty || _form.PendingLibraryInput)
-            {
-                Inform("仍有未保存的修改", "上次提交已保存，保存期间的新输入已保留。请核对后再次保存。", InfoBarSeverity.Warning);
-                return false;
-            }
-            Inform("任务已保存", "本次保存已清除旧的参数、回放、退出清理及静止强停授权。执行前请在运行管理中重新核对所需授权。", InfoBarSeverity.Success);
+            Inform("任务已保存", "后续执行会使用新配置，已启动的任务不受影响。", InfoBarSeverity.Success);
             return true;
         }
-        catch (Exception ex)
-        {
-            FailureLog.Write("task-library.persist-draft", ex);
-            if (IsLoaded && generation == _loadGeneration) Report(ex);
-            return false;
-        }
-        finally
-        {
-            _savingLibrary = false;
-            if (IsLoaded && generation == _loadGeneration)
-            {
-                TrackDraft();
-                RefreshLibrarySession();
-            }
-        }
+        catch (Exception ex) { FailureLog.Write("task-library.persist-draft", ex); Report(ex); return false; }
     }
 
     internal async Task<bool> SaveLibraryAsync()
     {
         if (Draft is null) return true;
-        if (_savingLibrary) return false;
         if (_form.LibraryBusy || !_form.CommitLibraryFields()) return false;
         if (!_library.IsNew && !_library.IsDirty && !_form.PendingLibraryInput) return true;
         var count = References().Count();
         if (count > 0 && !Yes(await DialogHelper.ShowMessageAsync("更新共享任务？",
             $"该任务用于 {count} 条安排，保存会影响它们后续的执行。可返回总览另存为独立任务。", "取消", "保存"))) return false;
         if (_form.EditingLibraryGroup && !await _form.SaveScriptSettingsDraftAsync()) return false;
-        return (!_library.IsNew && !_library.IsDirty) || await PersistDraftAsync();
+        return (!_library.IsNew && !_library.IsDirty) || PersistDraft();
     }
 
     private async Task<bool> LeaveLibraryAsync()
     {
-        if (_savingLibrary || _form.LibraryBusy) return false;
+        if (_form.LibraryBusy) return false;
         if (_form.EditingLibraryGroup)
         {
             if (!await _form.FinishLibraryGroupAsync()) return false;
@@ -457,7 +366,7 @@ public sealed partial class TaskWorkspacePage
         if (!_library.IsNew && !_library.IsDirty) return true;
         var choice = await DialogHelper.ShowMessageAsync("保存任务修改？",
             $"「{Draft?.DisplayName}」有未保存的内容，涉及 {References().Count()} 条安排。", "继续编辑", "保存", "放弃");
-        if (choice == ContentDialogResult.Primary) return await PersistDraftAsync();
+        if (choice == ContentDialogResult.Primary) return PersistDraft();
         if (choice != ContentDialogResult.Secondary) return false;
         _library.Discard();
         SelectFirst();
@@ -493,19 +402,9 @@ public sealed partial class TaskWorkspacePage
         Jump(DailyOrchestrationPage.RouteForRule(location.Key));
     }
 
-    private async Task UndoSavedAsync()
-    {
-        if (!CanManageBackup() || VM.SavedUndoTarget(_calendar) is not { } operation) return;
-        var editor = _calendar;
-        if (!Yes(await DialogHelper.ShowMessageAsync("撤销上次保存的调整？", "将恢复上次编辑前的任务和排期。运行记录、日历模式和画面布局保持不变。", "取消", "撤销"))) return;
-        if (!IsLoaded || !ReferenceEquals(editor, _calendar) || !CanManageBackup()) return;
-        await VM.UndoSavedAsync(editor, operation);
-        if (IsLoaded) LoadWorkspace();
-    }
-
     private async Task MoreAsync()
     {
-        if (!CanEditLibrary || _library.IsNew || _library.IsDirty || _calendar.IsDirty)
+        if (_library.IsNew || _library.IsDirty || _calendar.IsDirty)
         {
             Inform("请先保存修改", "保存任务和排期后再进行归档、替换或删除。");
             return;
@@ -534,17 +433,19 @@ public sealed partial class TaskWorkspacePage
             var target = new ComboBox { Header = "选择替代任务", HorizontalAlignment = HorizontalAlignment.Stretch };
             foreach (var t in targets) target.Items.Add(t.Task.DisplayName);
             if (!Yes(await Ask($"替换 {References().Count()} 条安排的引用", target, "替换全部")) || target.SelectedIndex < 0) return;
-            await VM.ReplaceReferencesAsync(_library, item.Id, targets[target.SelectedIndex].Id);
+            _library.ReplaceReferences(item.Id, targets[target.SelectedIndex].Id);
         }
         else
         {
             if (!Yes(await DialogHelper.ShowMessageAsync(choices.SelectedItem.ToString()!,
                 $"「{item.Task.DisplayName}」当前用于 {References().Count()} 条安排。归档后将跳过执行，有引用的任务无法删除。", "取消", "确认"))) return;
-            if (choices.SelectedIndex == 2) await VM.DeleteTaskAsync(_library, item.Id);
-            else await VM.ArchiveTaskAsync(_library, item.Id, !item.Archived);
+            if (choices.SelectedIndex == 2) _library.Delete(item.Id);
+            else _library.Archive(item.Id, !item.Archived);
         }
-        if (!IsLoaded) return;
-        LoadWorkspace();
+        VM.RefreshCalendarClock();
+        _calendar.Reload();
+        _library.Reload();
+        RenderPage();
     }
 
     private async void OnImport(object sender, RoutedEventArgs e) => await RunAsync(ImportAsync);
@@ -555,33 +456,43 @@ public sealed partial class TaskWorkspacePage
             Inform("暂时无法导入", "请先保存排期并等待执行结束。");
             return;
         }
-        var editor = _calendar;
-        bool Clean() => IsLoaded && CanEditLibrary && ReferenceEquals(editor, _calendar) &&
-            VM.IsCurrentEditor(editor) && !_calendar.IsDirty && !_library.IsDirty && !_library.IsNew &&
+        bool Clean() => IsLoaded && !VM.IsRunning && !_calendar.IsDirty && !_library.IsDirty && !_library.IsNew &&
             !_form.LibraryBusy && !_form.EditingLibraryGroup && !_form.PendingLibraryInput;
         if (!Clean()) { Inform("暂时无法导入", "请先保存任务定义和排期草稿。"); return; }
         var revision = _calendar.Document.Revision;
+        var pending = VM.PendingQueueMigration;
+        if (pending is { Complete: false })
+        {
+            if (VM.InspectQueueIdentities(null) is not { } installed)
+            { Inform("安装目录迁移尚未完成", string.Join(Environment.NewLine, pending.Problems)); return; }
+            var decided = await ChooseMappings(installed, pending);
+            if (decided is null || !Clean()) return;
+            var resolved = VM.ResolveInstalledQueue(decided);
+            Inform(resolved.Complete ? "已完成迁移，请重启" : "迁移仍未完成",
+                resolved.Complete ? "历史数据和备份已保留。请重启再执行或保存，当前不会派发任务。" :
+                    string.Join(Environment.NewLine, resolved.Problems));
+            return;
+        }
         var picker = await DialogHelper.PickOpenFileAsync(("历史设置或备份", "*.json"));
         if (string.IsNullOrWhiteSpace(picker) || !Clean()) return;
-        var doc = VM.ReadCalendar();
-        if (doc.Revision != revision) throw new InvalidOperationException("日历已改变，请刷新再导入。");
-        var selected = await Task.Run(() =>
-        {
-            if (new FileInfo(picker).Length > Yomori.Contracts.TaskEditorWire.Limit)
-                throw new InvalidDataException("所选历史文件过大。");
-            return LegacyQueueIdentity.Inspect(LegacyQueueSource.Capture(picker), doc);
-        });
+        if (!Yes(await DialogHelper.ShowMessageAsync("导入所选历史备份？",
+            "只读取所选文件。旧队列转成每日循环里的手动时段，不修改源文件，也不会开始执行。", "取消", "备份并导入"))) return;
         if (!Clean()) return;
-        if (selected.Rows.Count == 0) { Inform("未导入", "所选文件没有可导入的旧版任务。"); return; }
-        var decisions = await ChooseMappings(selected);
-        if (decisions is null || !Clean()) return;
-        await VM.ImportHistoricalQueueAsync(editor, picker, decisions);
-        if (!IsLoaded) return;
-        LoadWorkspace();
-        if (_ready) Inform("导入完成", "后台已保留备份，请核对每日循环里的手动时段。不会启动任务。");
+        var result = VM.ImportHistoricalQueue(picker, revision);
+        if (!result.Complete && VM.InspectQueueIdentities(picker) is { } selected)
+        {
+            var decisions = await ChooseMappings(selected, result);
+            if (decisions is null || !Clean()) return;
+            result = VM.ImportHistoricalQueue(picker, revision, decisions);
+        }
+        if (!result.Complete) { Inform("未导入", string.Join(Environment.NewLine, result.Problems)); return; }
+        _calendar.Reload();
+        _library.Reload();
+        RenderPage();
+        Inform("导入完成", result.Backup is null ? "所选文件没有旧队列，未修改编排。" : "已保留原文件和备份，可在每日循环查看手动时段。");
     }
 
-    private async Task<QueueIdentityDecisions?> ChooseMappings(QueueIdentityView view)
+    private async Task<QueueIdentityDecisions?> ChooseMappings(QueueIdentityView view, QueueUpgradeResult pending)
     {
         var decisions = new Dictionary<int, QueueIdentityChoice>();
         var rows = new ComboBox { Header = "原始脚本行", HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -600,7 +511,8 @@ public sealed partial class TaskWorkspacePage
                 $"第 {d.Row + 1} 行 → {d.DefinitionId ?? "新定义"}"));
         };
         var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Text = $"所选文件含 {view.Rows.Count} 个脚本。后台将备份当前任务并导入，保留源文件，不启动任务。" });
+        panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Text = string.Join(Environment.NewLine, pending.Problems) +
+            (pending.Backup is null ? "" : Environment.NewLine + "备份：" + pending.Backup) });
         panel.Children.Add(new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "只对你选中的行应用映射。关联保留目标定义内容；另存保留旧脚本内容。其他冲突不会自动处理，取消不会清理源文件。" });
         panel.Children.Add(rows); panel.Children.Add(target); panel.Children.Add(add); panel.Children.Add(summary);
         var accepted = await Ask("核对历史来源与目标定义", panel, "按选择复核并导入");
@@ -616,29 +528,34 @@ public sealed partial class TaskWorkspacePage
 
     private bool CanManageBackup()
     {
-        if (CanEditLibrary && VM.IsCurrentEditor(_calendar) && !_form.LibraryBusy && !LibraryDraft) return true;
+        if (_ready && !_form.LibraryBusy && !_form.EditingLibraryGroup && !_library.IsDirty && !_library.IsNew &&
+            !_calendar.IsDirty && !VM.IsRunning) return true;
         Inform("暂时无法操作", "请等待任务结束，保存任务和排期后返回设置总览。");
         return false;
     }
 
-    private async void OnBackup(object sender, RoutedEventArgs e) => await RunAsync(async () =>
+    private async void OnBackup(object sender, RoutedEventArgs e) => await RunAsync(() =>
     {
-        if (!CanManageBackup()) return;
-        await VM.BackupCalendarAsync(_calendar);
-        if (IsLoaded) Inform("任务与排期已备份", "备份保存在后台数据目录的 backups/calendar-import 下。", InfoBarSeverity.Success);
+        if (CanManageBackup())
+        {
+            VM.BackupCalendarImport();
+            Inform("已备份磁盘上的任务与排期", Path.Combine(AppPaths.BaseDir, "backups", "calendar-import"), InfoBarSeverity.Success);
+        }
+        return Task.CompletedTask;
     });
 
     private async void OnRestoreBackup(object sender, RoutedEventArgs e) => await RunAsync(async () =>
     {
         if (!CanManageBackup()) return;
-        var editor = _calendar;
         var folder = await DialogHelper.PickFolderAsync();
         if (string.IsNullOrWhiteSpace(folder)) return;
         if (!Yes(await DialogHelper.ShowMessageAsync("恢复任务库与日历？",
             "恢复前会自动备份当前文件。保留现有派发记录及启动模式，不修改旧版任务。仅选择你信任的本机备份。", "取消", "备份并恢复"))) return;
-        if (!IsLoaded || !ReferenceEquals(editor, _calendar) || !CanManageBackup()) return;
-        await VM.RestoreCalendarAsync(editor, folder);
-        if (!IsLoaded) return;
+        if (!CanManageBackup()) return;
+        VM.BackupCalendarImport();
+        if (!OrchestrationBackup.RestoreCalendarV2(folder, Path.Combine(AppPaths.BaseDir, OrchestrationBackup.CalendarV2FileName)))
+            throw new InvalidOperationException("恢复期间配置发生变化，请刷新后重试。");
+        VM.RefreshCalendarClock();
         LoadWorkspace();
         if (_ready) Inform("已恢复任务库与日历", "请预览后续安排并核对通道路径。", InfoBarSeverity.Success);
     });

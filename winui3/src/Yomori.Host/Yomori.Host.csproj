@@ -6,51 +6,9 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Yomori.App/Services/LocalUserDirectory.cs" Link="Channels/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Models/RdpIniMerge.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpOperationLock.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpReleaseResolver.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpSystemIntegrity.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpToolDownloader.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpToolHashes.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpUninstallService.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <Compile Include="../Yomori.App/Services/RdpUnlockService.cs" Link="Wizard/%(Filename)%(Extension)" />
-    <!-- 单文件 Host 随整包使用根目录组件，独立目录构建仍在本地保留组件。 -->
-    <AssemblyMetadata Include="YomoriRdpWrapperSingleFile" Value="true" Condition="'$(PublishSingleFile)' == 'true'" />
-    <Content Include="$(RdpWrapperPackageDir)/rdpwrap.dll;$(RdpWrapperPackageDir)/rdpwrap.ini;$(RdpWrapperPackageDir)/manifest.json;$(RdpWrapperPackageDir)/LICENSE.txt"
-             Condition="'$(RdpWrapperPackageDir)' != '' and '$(PublishSingleFile)' != 'true'"
-             Link="rdp-wrapper/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="../Yomori.Contracts/Yomori.Contracts.csproj" />
     <ProjectReference Include="../Yomori.Application/Yomori.Application.csproj" />
     <ProjectReference Include="../Yomori.Infrastructure.Windows/Yomori.Infrastructure.Windows.csproj" />
     <ProjectReference Include="../Yomori.Transport/Yomori.Transport.csproj" />
-    <ProjectReference Include="../Yomori.WebCapture/Yomori.WebCapture.csproj" />
-    <AssemblyMetadata Include="SkydiveNativeHash" Value="$(YOMORI_SKY_NATIVE_SHA256)" />
-    <Compile Include="../Yomori.App/Services/ScriptAdaptationUpdates.cs" Link="Services/ScriptAdaptationUpdates.cs" />
-    <AssemblyMetadata Include="YomoriAdaptationPublicKey" Value="$(YomoriAdaptationPublicKey)"
-                      Condition="'$(YomoriAdaptationPublicKey)' != ''" />
-    <InternalsVisibleTo Include="WebBridgeChecks" />
   </ItemGroup>
-  <!-- An opt-in build supplies the independent 19041 publish directory and the expected
-       component hash. Only this fixed managed dependency set belongs beside the Host. -->
-  <ItemGroup Condition="'$(YOMORI_WEB_CAPTURE_WINDOWS_DIR)' != '' and '$(YOMORI_WEB_CAPTURE_WINDOWS_SHA256)' != ''">
-    <PickerDependency Include="WinRT.Runtime;Microsoft.Windows.SDK.NET;SharpGen.Runtime;SharpGen.Runtime.COM;Vortice.Mathematics;Vortice.DirectX;Vortice.DXGI;Vortice.Direct3D11" />
-    <PickerFile Include="@(PickerDependency->'$(YOMORI_WEB_CAPTURE_WINDOWS_DIR)/%(Identity).dll')" />
-    <AssemblyMetadata Include="WebCaptureWindowsHash" Value="$(YOMORI_WEB_CAPTURE_WINDOWS_SHA256)" />
-    <None Include="@(PickerFile)" Link="webcapture/%(Filename)%(Extension)" CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
-    <None Include="$(YOMORI_WEB_CAPTURE_WINDOWS_DIR)/Yomori.WebCapture.Windows.dll" Link="Yomori.WebCapture.Windows.dll"
-          CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
-  </ItemGroup>
-  <Target Name="PinPickerDependencies" BeforeTargets="GetAssemblyAttributes" Condition="'@(PickerFile)' != ''">
-    <GetFileHash Files="$(YOMORI_WEB_CAPTURE_WINDOWS_DIR)/Yomori.WebCapture.Windows.dll" Algorithm="SHA256">
-      <Output TaskParameter="Hash" PropertyName="PickerComponentHash" />
-    </GetFileHash>
-    <Error Condition="'$(PickerComponentHash)' != '$(YOMORI_WEB_CAPTURE_WINDOWS_SHA256)'" Text="Window picker component hash mismatch." />
-    <GetFileHash Files="@(PickerFile)" Algorithm="SHA256">
-      <Output TaskParameter="Items" ItemName="HashedPickerFile" />
-    </GetFileHash>
-    <ItemGroup>
-      <AssemblyMetadata Include="WebCaptureDependency.%(HashedPickerFile.Filename)" Value="%(HashedPickerFile.FileHash)" />
-    </ItemGroup>
-  </Target>
 </Project>

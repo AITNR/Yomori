@@ -1,117 +1,111 @@
-using Microsoft.UI.Windowing;
+// -*- coding: utf-8 -*-
+// 通道独立窗口（M6）：把某条通道的画面弹到一个**普通可缩放窗口**里，
+// 用户自己并排摆放多路画面 —— 比网格更灵活，且每路仍是独立渲染。
+//
+// 与 RdpFullScreenWindow 同源：都是「新窗口新建 RdpView 接管同一个 client」。
+// WinUI 3 不允许把可视树元素跨窗口移动，所以"弹出" ≠ 搬运控件，而是第二个渲染器接管。
+// 区别只在于这里不设全屏、不装键盘钩子（那是"全屏操作"才需要的）。
 using Microsoft.UI.Xaml;
+using Yomori.Models;
 using Yomori.Services;
-using Yomori.ViewModels;
-using Windows.System;
 
-namespace Yomori.Views;
-
-internal sealed class RdpChannelWindow : Window
+namespace Yomori.Views
 {
-    private readonly RdpSurfaceCell _cell = new();
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private bool _standalone;
-    private bool _closed;
-    internal SurfaceIdentityKey Key { get; }
-    internal bool IsClosed => _closed;
-    internal object? FullScreenOwner { get; init; }
-    internal bool IsFullScreen => !_closed && AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
-    internal bool IsFullScreenFor(object owner) => !_standalone && ReferenceEquals(FullScreenOwner, owner) && IsFullScreen;
-    internal RdpChannelWindow(SurfaceIdentityKey key, string name)
+    internal sealed class RdpChannelWindow : Window
     {
-        Key = key;
-        Title = $"Yomori · {name}";
-        AppWindow.Resize(new Windows.Graphics.SizeInt32(1120, 700));
-        Content = _cell;
-        _cell.Assign(key.Channel, name);
-        _cell.SetSwapEnabled(false);
-        _cell.FullScreenRequested += (_, _) => ToggleFullScreen();
-        _cell.DisconnectRequested += async (_, id) => await App.RemoteChannel.DisconnectAsync(id, _cell.XamlRoot);
-        _cell.KeyDown += (_, e) =>
+        public RdpView View { get; }
+        internal string WindowTarget { get; }
+
+        public RdpChannelWindow(RdpEmbeddedClient client, string channelId, string windowTarget)
         {
-            if (e.Key == VirtualKey.F8 && App.Shell.SkyBusy)
+            ArgumentNullException.ThrowIfNull(client);
+            ArgumentException.ThrowIfNullOrWhiteSpace(channelId);
+            ArgumentException.ThrowIfNullOrWhiteSpace(windowTarget);
+            WindowTarget = windowTarget;
+
+            View = new RdpView();
+            Action stopFollowingLock = () => { };
+            var hwnd = IntPtr.Zero;
+            try
             {
-                App.Shell.StopSky();
-                e.Handled = true;
-                return;
+                View.DiagnosticLog = App.RemoteChannel.AppendLog;
+                View.AttachClient(client);
+                Content = Environment.GetEnvironmentVariable("YOMORI_SKYDIVE_PROBE") == "1"
+                    ? View.InstallInputProbe(this, client, channelId) : View;
+                Title = $"Yomori · {App.RemoteChannel.ChannelDisplayName(channelId)}";
+
+                // 默认给一个能看清整屏又不铺满的尺寸；用户可自由缩放 / 并排
+                AppWindow.Resize(new Windows.Graphics.SizeInt32(1024, 640));
+                hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                if (hwnd == IntPtr.Zero) throw new InvalidOperationException("无法获取弹出窗口句柄。");
+                View.SetIndependentWindow(true);
+                View.RelativeMouseToggleRequested += (_, _) =>
+                {
+                    if (View.IsInputLocked || hwnd == IntPtr.Zero) return;
+                    TryRun("rdp-channel-window.toggle-relative-mouse", () =>
+                    {
+                        RelativeMouseController.Instance.Toggle(
+                            channelId,
+                            hwnd,
+                            DispatcherQueue,
+                            canStayActive: () => !View.IsInputLocked && client.State == RdpClientState.Connected,
+                            beforeEnter: View.ReleaseStuckButtons,
+                            onEntered: () => View.Focus(FocusState.Programmatic),
+                            getClipRect: () => RelativeMouseController.TryGetElementScreenRect(View, hwnd));
+                    }, client.DiagnosticChannelId);
+                };
+                Activated += (_, args) =>
+                {
+                    if (args.WindowActivationState == WindowActivationState.Deactivated)
+                    {
+                        TryRun("rdp-channel-window.deactivated-release-windowed-keys",
+                            View.ReleaseWindowedKeys, client.DiagnosticChannelId);
+                        TryRun("rdp-channel-window.deactivated-mouse-exit",
+                            () => RelativeMouseController.Instance.ExitIfWindow(hwnd, null),
+                            client.DiagnosticChannelId);
+                    }
+                };
+                stopFollowingLock = View.FollowManualInputLock(channelId);
+                Closed += (_, _) =>
+                {
+                    TryRun("rdp-channel-window.closed-mouse-exit",
+                        () => RelativeMouseController.Instance.ExitIfWindow(hwnd, null),
+                        client.DiagnosticChannelId);
+                    TryRun("rdp-channel-window.closed-stop-follow", stopFollowingLock,
+                        client.DiagnosticChannelId);
+                    TryRun("rdp-channel-window.closed-reset-independent",
+                        () => View.SetIndependentWindow(false), client.DiagnosticChannelId);
+                    TryRun("rdp-channel-window.closed-detach-view", View.DetachClient,
+                        client.DiagnosticChannelId);
+                };
             }
-            if (e.Key == VirtualKey.F11 || e.Key == VirtualKey.Escape && IsFullScreen)
+            catch (Exception error)
             {
-                e.Handled = true;
-                if (!e.KeyStatus.WasKeyDown) ToggleFullScreen();
+                FailureLog.Write("rdp-channel-window.create", error, client.DiagnosticChannelId);
+                TryRun("rdp-channel-window.create-stop-follow", stopFollowingLock, client.DiagnosticChannelId);
+                TryRun("rdp-channel-window.create-reset-independent",
+                    () => View.SetIndependentWindow(false), client.DiagnosticChannelId);
+                TryRun("rdp-channel-window.create-detach-view", View.DetachClient,
+                    client.DiagnosticChannelId);
+                try { Close(); }
+                catch (Exception closeError)
+                {
+                    FailureLog.Write("rdp-channel-window.create-close", closeError, client.DiagnosticChannelId);
+                }
+                throw;
             }
-        };
-        _timer.Tick += (_, _) => Refresh();
-        Closed += (_, _) =>
-        {
-            _closed = true;
-            _timer.Stop();
-            App.Capture.SurfaceRefreshRequested -= Refresh;
-            _cell.Detach();
-        };
-        App.Capture.SurfaceRefreshRequested += Refresh;
-    }
-    private void ToggleFullScreen()
-    {
-        try
-        {
-            if (!MstscaxCaptureWindow.IsRegistered(this)) return;
-            if (IsFullScreen && !_standalone) Close();
-            else Show(!IsFullScreen);
         }
-        catch (Exception error)
+
+        /// <summary>
+        /// 解下画面（关窗时**先**调用）：把 client 交还给页面网格，
+        /// 否则页面重新挂载时会出现两个渲染器抢同一个 client。
+        /// </summary>
+        public void DetachView() => View.DetachClient();
+
+        private static void TryRun(string operation, Action action, string correlation)
         {
-            FailureLog.Write("graphics.toggle-full-screen", error, localOnly: true);
-            App.Capture.ReportDisplay("无法切换全屏，请核对当前画面。");
+            try { action(); }
+            catch (Exception error) { FailureLog.Write(operation, error, correlation); }
         }
-    }
-    internal void Show(bool fullScreen)
-    {
-        if (!MstscaxCaptureWindow.IsRegistered(this) || App.SurfaceCell.Identity(Key.Channel) != Key)
-            throw new InvalidOperationException("独立画面已被替换。");
-        if (fullScreen && (App.MainWindow is not { GraphicsHardPaused: false } ||
-            !SurfaceIdentityKey.CanPopOut(App.SurfaceCell.Surface(Key.Channel))))
-            throw new InvalidOperationException("当前画面尚不能进入全屏。");
-        var wasFullScreen = IsFullScreen;
-        try
-        {
-            SetPresentation(fullScreen);
-            Activate();
-            if (!MstscaxCaptureWindow.IsRegistered(this)) return;
-            Refresh();
-            if (_closed) return;
-            _timer.Start();
-            _standalone |= !fullScreen;
-        }
-        catch
-        {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.forwarded.graphics.show.bc9d55d7", handledRoute: true);
-            if (MstscaxCaptureWindow.IsRegistered(this))
-            {
-                try { SetPresentation(wasFullScreen); }
-                catch (Exception error) { FailureLog.Write("graphics.restore-presenter", error, localOnly: true); }
-            }
-            throw;
-        }
-    }
-    private void SetPresentation(bool fullScreen)
-    {
-        AppWindow.SetPresenter(fullScreen ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Default);
-        _cell.SetFullScreenActive(fullScreen);
-    }
-    internal void CancelFailedOpen()
-    {
-        // Close may throw or complete later. An unregistered view must not keep input or refresh subscriptions.
-        if (_closed) return;
-        _timer.Stop();
-        App.Capture.SurfaceRefreshRequested -= Refresh;
-        _cell.Detach();
-    }
-    private void Refresh()
-    {
-        if (_closed || App.SurfaceCell.Identity(Key.Channel) != Key) return;
-        if (!MstscaxCaptureWindow.IsRegistered(this)) return;
-        _cell.ShowSurface(this, popup: true);
     }
 }

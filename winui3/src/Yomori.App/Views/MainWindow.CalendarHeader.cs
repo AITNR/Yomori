@@ -32,16 +32,18 @@ public sealed partial class MainWindow
         var margin = new Thickness(left, 0, right, 0);
         if (!HeaderCenterCapsule.Margin.Equals(margin)) HeaderCenterCapsule.Margin = margin;
         // A change of position alone does not raise Capsule.SizeChanged.
-        QueueWindowEvent(RefreshTitleBarPassthroughRegions, Microsoft.UI.Dispatching.DispatcherQueuePriority.Low);
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+            () => RefreshTitleBarPassthroughRegions());
     }
 
     private void ReportHeaderStart(CalendarExecutionScope scope, string message)
     {
         var title = PlanScopeLabel(scope);
         VM.AppendLog($"[今日安排][{title}] " + message);
+        VM.Notifications.Add($"今日安排 · {title}", message, AppNotificationKinds.Info);
     }
 
-    private async Task StartTodayFromHeaderAsync(string? scopeId = null, Func<bool>? reviewCurrent = null)
+    private async Task StartTodayFromHeaderAsync()
     {
         if (StartBlocked || !VM.CanStart) return;
         _headerStarting = true;
@@ -56,7 +58,6 @@ public sealed partial class MainWindow
             var workspace = page as TaskWorkspacePage;
             var selection = planner?.HeaderSelection(today);
             bool SameContext() => !_exiting && !_stopPending && !_scriptSettingsTransitionActive &&
-                (reviewCurrent == null || reviewCurrent()) &&
                 _headerExecutionScope == executionScope && tag == _currentTag && ReferenceEquals(page, ContentFrame.Content) &&
                 page is FrameworkElement { IsLoaded: true } &&
                 today == DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local) &&
@@ -65,13 +66,11 @@ public sealed partial class MainWindow
 
             if (!SameContext()) { ReportHeaderStart(executionScope, "页面尚未就绪或已变化，未启动。"); return; }
             var draft = TryGetTaskSettingsDraftPage(out var pendingDraft) ? pendingDraft : null;
-            if (draft is not null && (reviewCurrent != null || !await GuardScriptSettingsSaveAsync(draft)))
+            if (draft is not null && !await GuardScriptSettingsSaveAsync(draft))
             {
                 ReportHeaderStart(executionScope, "草稿尚未保存，未启动。请先处理页面上的提示。");
                 return;
             }
-            if (!App.Calendar.CalendarReady) await App.Calendar.ReloadCalendarAsync();
-            if (!SameContext() || !App.Calendar.CalendarReady) { ReportHeaderStart(executionScope, "日历尚未就绪或页面已变化。"); return; }
             var doc = VM.ReadCalendar();
             bool StillCurrent() => SameContext() &&
                 (workspace is not null ? workspace.HeaderDraftSaved : !TryGetTaskSettingsDraftPage(out _)) &&
@@ -80,12 +79,12 @@ public sealed partial class MainWindow
             var selectedSlot = executionScope == CalendarExecutionScope.Date ? selection?.Slot : null;
             var target = CalendarHeaderTarget.Choose(doc, today, selectedSlot, slot =>
             {
-                var preview = App.Calendar.PreviewCalendarSlotStart(doc, slot, today, ChannelLaunchPolicy.CalendarConnect, scopeId);
+                var preview = VM.PreviewCalendarSlotStart(doc, slot, today, ChannelLaunchPolicy.CalendarConnect);
                 return (preview.CandidateChannels, preview.Message);
             }, executionScope: executionScope);
             if (target.Slot is null) { ReportHeaderStart(executionScope, target.Message); return; }
             var result = await VM.StartCalendarSlotAsync(today, target.Slot.Id, doc.Revision,
-                channelId: scopeId, automatic: false, stillCurrent: StillCurrent, policy: ChannelLaunchPolicy.CalendarConnect,
+                channelId: null, automatic: false, stillCurrent: StillCurrent, policy: ChannelLaunchPolicy.CalendarConnect,
                 executionScope: executionScope);
             ReportHeaderStart(executionScope, result);
         }

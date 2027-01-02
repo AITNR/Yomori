@@ -11,19 +11,18 @@
     <Grid x:Name="RootGrid">
         <Grid.RowDefinitions>
             <RowDefinition Height="48" />
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
         <!-- ===== 底层 0：云母/纯色回退底板 ===== -->
         <Border x:Name="BackdropTint"
-                Grid.Row="0" Grid.RowSpan="3"
+                Grid.Row="0" Grid.RowSpan="2"
                 IsHitTestVisible="False"
                 Visibility="Collapsed" />
 
         <!-- ===== 底层 1：Collapse 风 100% 跨窗无界壁纸引擎（单张限宽解码，贯穿顶栏与极窄侧栏） ===== -->
         <Grid x:Name="WindowWallpaperLayer"
-              Grid.Row="0" Grid.RowSpan="3"
+              Grid.Row="0" Grid.RowSpan="2"
               IsHitTestVisible="False">
             <Image x:Name="WindowWallpaperImage"
                    Stretch="UniformToFill"
@@ -167,7 +166,7 @@
                                 Padding="10,0"
                                 CornerRadius="14"
                                 Visibility="Collapsed"
-                                IsEnabled="{x:Bind VM.CanResume, Mode=OneWay}"
+                                IsEnabled="{x:Bind VM.IsRunning, Mode=OneWay}"
                                 Click="OnResumeClicked">
                             <StackPanel Orientation="Horizontal" Spacing="5">
                                 <FontIcon Glyph="&#xE768;" FontSize="10" Foreground="{ThemeResource YomoriUiAccentBrush}" />
@@ -219,7 +218,7 @@
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <Button x:Name="DriveTargetButton" Grid.Column="0" HorizontalAlignment="Stretch" Height="28" MinWidth="34" Padding="8,0" CornerRadius="14"
-                                ToolTipService.ToolTip="选择要控制的通道" AutomationProperties.Name="Skydive 目标">
+                                ToolTipService.ToolTip="选择副会话桌面或窗口" AutomationProperties.Name="Skydive 目标">
                             <StackPanel Orientation="Horizontal" Spacing="4">
                                 <TextBlock x:Name="DriveTargetLabel" Text="选目标" FontSize="12" MaxWidth="88" TextTrimming="CharacterEllipsis" />
                                 <TextBlock x:Name="DriveScopeLabel" FontSize="12" Foreground="{ThemeResource YomoriUiAccentBrush}" />
@@ -239,9 +238,18 @@
                             <FontIcon Glyph="&#xE71A;" FontSize="12" />
                         </Button>
                         <TextBlock x:Name="DriveProgress" Grid.Column="1" Margin="2,0" VerticalAlignment="Center" FontSize="11" MaxWidth="74"
-                                   TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite" />
-                        <Button x:Name="DriveInspect" Grid.Column="2" Height="28" MinHeight="0" Padding="8,0" CornerRadius="14"
-                                Content="检查画面" AutomationProperties.Name="检查所选通道画面" />
+                                   TextTrimming="CharacterEllipsis" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+                        <TextBox x:Name="DriveCommand" Grid.Column="2" MinWidth="0" Height="28" MinHeight="0" Padding="9,5,5,3" CornerRadius="14"
+                                 FontSize="12" MaxLength="800" AcceptsReturn="False" TextWrapping="NoWrap" VerticalAlignment="Center" VerticalContentAlignment="Center"
+                                 PlaceholderText="输入指令，回车发送" AutomationProperties.Name="Skydive 实时文字指令" />
+                        <Button x:Name="DriveSend" Grid.Column="3" Width="28" Height="28" MinWidth="0" MinHeight="0" Padding="0" CornerRadius="14"
+                                IsEnabled="False" AutomationProperties.Name="发送指令" ToolTipService.ToolTip="发送指令 (Enter)">
+                            <FontIcon Glyph="&#xE724;" FontSize="13" />
+                        </Button>
+                        <Button x:Name="DriveMic" Grid.Column="4" Width="30" MinWidth="0" Height="28" MinHeight="0" Padding="0" CornerRadius="14"
+                                AutomationProperties.Name="本轮麦克风" ToolTipService.ToolTip="本轮麦克风">
+                            <FontIcon x:Name="DriveMicIcon" Glyph="&#xE720;" FontSize="14" />
+                        </Button>
                         <Button x:Name="DriveStart" Grid.Column="5" Width="32" MinWidth="0" Height="28" MinHeight="0" Padding="0" CornerRadius="14"
                                 Style="{StaticResource AccentButtonStyle}" AutomationProperties.Name="开始 Skydive" ToolTipService.ToolTip="开始 Skydive">
                             <FontIcon x:Name="DrivePlayIcon" Glyph="&#xE768;" FontSize="13" />
@@ -257,22 +265,6 @@
                         HorizontalAlignment="Right"
                         VerticalAlignment="Center"
                         Margin="0,0,146,0">
-
-                <Button x:Name="HostMenuButton" Width="32" Height="32" Padding="0" CornerRadius="16"
-                        Background="{ThemeResource YomoriGlassChipBrush}" BorderBrush="{ThemeResource YomoriGlassBorderBrush}"
-                        AutomationProperties.Name="后台状态与退出选项" ToolTipService.ToolTip="后台状态与退出选项">
-                    <Button.Flyout>
-                        <MenuFlyout>
-                            <MenuFlyoutItem x:Name="HostConnectItem" Text="正在连接" Click="OnHostRetryClicked" />
-                            <MenuFlyoutSeparator />
-                            <MenuFlyoutItem Text="最小化到托盘" Click="OnHideWindowClicked" />
-                            <MenuFlyoutItem Text="仅退出界面" Click="OnExitWindowClicked" />
-                            <MenuFlyoutItem x:Name="HostPrepareRollbackItem" Text="停止后台并核对回退…" Click="OnPrepareRollbackClicked" />
-                            <MenuFlyoutItem x:Name="HostQuitItem" Text="退出全部…" Click="OnExitAllClicked" />
-                        </MenuFlyout>
-                    </Button.Flyout>
-                    <FontIcon Glyph="&#xE7E8;" FontSize="13" Foreground="{ThemeResource YomoriTextPrimaryBrush}" />
-                </Button>
 
                 <!-- 显式全局设置入口（直达设置页 · 含主题与毛玻璃调节） -->
                 <Button x:Name="HeaderSettingsButton"
@@ -423,27 +415,8 @@
         </Grid>
 
         <!-- ===== 主体：Collapse 54px 极窄半透明纯图标侧轨 + 全宽无界画布 ===== -->
-        <Border Grid.Row="1" x:Name="HostNotice" Margin="12,2,12,6" Padding="12,6" CornerRadius="12"
-                Background="{ThemeResource YomoriGlassChipBrush}" BorderBrush="{ThemeResource YomoriGlassBorderBrush}" BorderThickness="1">
-            <Grid ColumnSpacing="8">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <Button Grid.Column="4" x:Name="HostReviewRollbackButton" Content="离线核对与回退" Click="OnReviewRollbackClicked" Visibility="Collapsed" />
-                <Button Grid.Column="4" x:Name="HostCancelWaitButton" Click="OnCancelWaitClicked" Content="取消等待" Visibility="Collapsed" />
-                <TextBlock x:Name="HostStatusText" Text="正在连接后台…" VerticalAlignment="Center" TextWrapping="Wrap"
-                           AutomationProperties.LiveSetting="Polite" Foreground="{ThemeResource YomoriTextPrimaryBrush}" />
-                <Button Grid.Column="1" x:Name="HostCheckButton" Click="OnCheckPendingClicked" Content="核对操作" Visibility="Collapsed" />
-                <Button Grid.Column="2" x:Name="HostRetryButton" Click="OnHostRetryClicked" Content="重试接入" />
-                <Button Grid.Column="3" x:Name="HostDismissButton" Click="OnDismissMessageClicked" Content="知道了" Visibility="Collapsed" />
-            </Grid>
-        </Border>
         <NavigationView x:Name="NavView"
-                        Grid.Row="2"
+                        Grid.Row="1"
                         TabIndex="10"
                         Background="Transparent"
                         PaneOpening="OnNavPaneOpening"

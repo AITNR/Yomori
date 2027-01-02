@@ -24,7 +24,7 @@ internal sealed partial class HostState
         _localNavigation.FirstOrDefault(r => r.Code == code && r.Instance == c.Instance && r.Lease == c.Lease &&
             r.Binding == c.Binding && r.Peer == peer && r.Window == c.ViewerWindow && r.Channel == c.Channel &&
             Environment.TickCount64 - r.At is >= 0 and < 30000)?.Phase;
-    private bool NavigationAllowed => !WebInputFrozen && AllowInput && McpMode == "write" && SkyConfigured;
+    private bool NavigationAllowed => AllowInput && McpMode == "write" && SkyConfigured;
     // Called only with the host gate. Never take this gate in the agent's write callback.
     private bool NavigationCurrent(SkyReview review)
     {
@@ -64,11 +64,8 @@ internal sealed partial class HostState
         try { outcome = await endpoint.NavigateAsync(generation, adapter, target, reference, key, Current, cancel.Token); }
         catch (Exception error) { Yomori.Services.FailureLog.Write("workspace.navigation-unconfirmed", code: error.HResult, localOnly: true); }
         finally { await _gate.WaitAsync(); }
-        if (ReferenceEquals(_navigationStop, cancel))
-        {
-            _navigationStop = null;
-            if (_inputOperation == operation) _inputOperation = null;
-        }
+        _navigationStop = null;
+        _inputOperation = null;
         bool uncertain = !outcome.Released || outcome.Delivery == "unknown";
         var phase = !outcome.Released ? "release_unknown" : outcome.Delivery == "delivered" ? "delivered_released" : outcome.Delivery;
         try { Save(entry with { State = uncertain ? "uncertain" : outcome.Delivery == "delivered" ? "queued" : "rejected" }); }

@@ -8,10 +8,9 @@ namespace Yomori.Backend.Windows;
 
 public sealed record GraphicsTarget(Guid Workspace, string Channel, string Mode, string Host, string Address,
     int Port, string User, int Width, int Height, string Version, bool InputLocked);
-internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target, Guid TrimPermit);
+internal sealed record GraphicsHello(Guid Instance, GraphicsTarget Target);
 internal sealed record GraphicsControl(string Kind, Guid Lease = default, long Issued = 0,
-    Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null, Guid TaskToken = default, int Seconds = 0,
-    ProbeStroke? Probe = null);
+    Guid Operation = default, int Peer = 0, ManualGesture? Gesture = null, Guid TaskToken = default, int Seconds = 0);
 internal sealed record GraphicsStatus(string State, long? Capture = null, bool LoggedIn = false, string? Error = null, Guid DisplayLease = default,
     Guid Receipt = default, string? Delivery = null, Guid Observation = default, long Sampled = 0, bool Quiet = false, Guid QuietTask = default, WorkspaceStallEvidence? Evidence = null);
 
@@ -36,17 +35,11 @@ public sealed class GraphicsSession : IDisposable
     public bool Owns(Guid lease) => !_closing && _windows.TryGetValue(lease, out var viewer) &&
         !viewer.Observer && Environment.TickCount64 - viewer.Renewed < 6000;
     public Task<string> DispatchGesture(Guid operation, Guid lease, int peer, ManualGesture gesture)
-        => DispatchInput(lease, new("gesture", _lease, gesture.Issued, operation, peer, gesture));
-
-    internal Task<string> DispatchProbe(Guid lease, int peer, ProbeStroke stroke)
-        => DispatchInput(lease, new("probe", _lease, stroke.Issued, Guid.NewGuid(), peer, Probe: stroke));
-
-    private Task<string> DispatchInput(Guid lease, GraphicsControl message)
     {
         if (!Owns(lease)) throw new InvalidOperationException("查看租约已失效。");
-        var pending = new Pending(message.Operation, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        var pending = new Pending(operation, new(TaskCreationOptions.RunContinuationsAsynchronously));
         if (Interlocked.CompareExchange(ref _pending, pending, null) != null) throw new InvalidOperationException("上次输入尚未确认。");
-        try { Post(message); }
+        try { Post(new("gesture", _lease, gesture.Issued, operation, peer, gesture)); }
         catch { Interlocked.CompareExchange(ref _pending, null, pending); throw; }
         return pending.Completion.Task;
     }
@@ -60,18 +53,6 @@ public sealed class GraphicsSession : IDisposable
     public GraphicsTarget Target { get; }
     public Guid Instance { get; }
     public bool Ended => _pump.IsCompleted && _child.HasExited;
-    private bool _muted;
-    public void SetMuted(bool muted)
-    {
-        // Keep the original process handle alive while enumerating endpoint sessions.
-        // An exited process with an open handle cannot be confused with a reused PID.
-        if (_closing || _pump.IsCompleted || _child.HasExited)
-            throw new InvalidOperationException("图形进程已退出，未修改声音。");
-        if (!Yomori.Services.ProcessAudioMute.TrySetMute(_pid, muted, out _))
-            throw new InvalidOperationException("未找到可控制的图形进程音频会话。请等到远端出声后重试。");
-        if (_child.HasExited) throw new InvalidOperationException("图形进程已退出，静音状态未确认。");
-        _muted = muted;
-    }
     public SurfaceView View
     {
         get
@@ -80,10 +61,10 @@ public sealed class GraphicsSession : IDisposable
             if (Target.Mode == "embedded" && status.DisplayLease != _lease && status.State is "presenting" or "display-error")
                 status = new(_lease == Guid.Empty ? "connected" : "waiting-frame");
             return new(Instance, Target.Channel, Target.Mode, _closing ? "closing" : status.State, _pid,
-                status.Capture, _windows.Count != 0, status.LoggedIn, status.Error, _windows.Count, Muted: _muted);
+                status.Capture, _windows.Count != 0, status.LoggedIn, status.Error, _windows.Count);
         }
     }
-    public GraphicsSession(Guid instance, GraphicsTarget target, CancellationToken trimCancellation)
+    public GraphicsSession(Guid instance, GraphicsTarget target)
     {
         Target = target;
         Instance = instance;
@@ -97,11 +78,11 @@ public sealed class GraphicsSession : IDisposable
                 ArgumentList = { "--graphics-worker", nonce, Environment.ProcessId.ToString() } })
                 ?? throw new IOException("图形宿主启动失败。");
             _pid = _child.Id;
-            _pump = PumpAsync(pipe, image, trimCancellation);
+            _pump = PumpAsync(pipe, image);
         }
         catch { pipe.Dispose(); throw; }
     }
-    private async Task PumpAsync(System.IO.Pipes.NamedPipeServerStream pipe, string image, CancellationToken trimCancellation)
+    private async Task PumpAsync(System.IO.Pipes.NamedPipeServerStream pipe, string image)
     {
         using (pipe)
         using (var stop = CancellationTokenSource.CreateLinkedTokenSource(_closed.Token))
@@ -111,8 +92,7 @@ public sealed class GraphicsSession : IDisposable
                 stop.CancelAfter(TimeSpan.FromSeconds(12));
                 await pipe.WaitForConnectionAsync(stop.Token);
                 if (LocalPipe.Verify(pipe, image) != _pid || _child.HasExited) throw new UnauthorizedAccessException();
-                using var trim = GraphicsTrimPermit.Create(Instance, trimCancellation, stop.Token);
-                await LocalPipe.WriteAsync(pipe, new GraphicsHello(Instance, Target, trim?.Id ?? Guid.Empty), stop.Token);
+                await LocalPipe.WriteAsync(pipe, new GraphicsHello(Instance, Target), stop.Token);
                 var ready = await LocalPipe.ReadAsync<GraphicsStatus>(pipe, stop.Token);
                 if (ready.State != "ready") throw new InvalidDataException("图形宿主握手异常。");
                 _status = ready;

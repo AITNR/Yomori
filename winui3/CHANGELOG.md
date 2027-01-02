@@ -1433,3 +1433,5 @@ C# / Windows App SDK 重写，替换 Python + PySide6 版。功能等价，界�
 - 沿用 Python 版留下的目录约定：程序根目录（向上回溯到有 `config.json` / `assets/` 的那一层）
   下的 `config.json` / `logs/` / `runtime_stats/` / `assets/mascot/`。
 - Python + PySide6 版（v1.0 RC1）已于 2026-09-28 从仓库移除，仅保留在 Git 历史里。
+
+- 修正桌面包校验在 GitHub Actions .NET SDK 环境中的读取路径，避免把可验证的构建误判为失败。

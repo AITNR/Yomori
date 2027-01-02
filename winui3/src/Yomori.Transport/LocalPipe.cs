@@ -14,7 +14,7 @@ using Yomori.Contracts;
 
 namespace Yomori.Transport;
 
-public static partial class LocalPipe
+public static class LocalPipe
 {
     // Include prerelease version and source revision. AssemblyVersion alone collapses dev builds.
     public static string Build { get; } = Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion

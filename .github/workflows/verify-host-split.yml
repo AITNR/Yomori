@@ -7,75 +7,6 @@ permissions:
   contents: read
 
 jobs:
-  remote-web:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '8.0.x'
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-      - uses: ./.github/actions/remote-web-checks
-
-  web-media:
-    name: 单路视频发送与同机接收专项
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '8.0.x'
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: '1.26.x'
-          cache-dependency-path: winui3/src/Yomori.WebMedia/pion/go.sum
-      - name: 验证合成帧、实际 RTP 时间戳和连接释放
-        shell: pwsh
-        run: dotnet run --project winui3/tests/WebMediaChecks -c Release
-      - name: 验证隐藏候选地址时的端口确认、媒体发送与撤销
-        shell: pwsh
-        run: dotnet run --project winui3/tests/WebMediaMaskedChecks -c Release
-
-  original-contracts:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '8.0.x'
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-      - name: 验证完整模块化、日历 V2、Runner 与 Rust golden
-        shell: pwsh
-        run: python -X utf8 -B winui3/tests/check_original_contracts.py
-      - name: 核对长期计划选择标签
-        shell: pwsh
-        run: |
-          $result = @(pwsh -NoProfile -NonInteractive -File winui3/tests/OriginalPlanUiChecks/test_rows.ps1)
-          if ($LASTEXITCODE -ne 0 -or $result.Count -ne 1 -or $result[0] -cne 'PASS plan labels 14') {
-            throw '长期计划选择标签检查失败'
-          }
-          Write-Output $result[0]
-      - name: 归档原版契约验证结果
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: original-contracts-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: ${{ runner.temp }}/original-contracts.json
-          if-no-files-found: error
-
   isolated:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -89,206 +20,9 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
-      - name: 校验当前提交的唯一 WinUI 入口、启动路由与整包交付边界
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw '分离验证提交不匹配' }
-          python -X utf8 -B -m unittest discover -s winui3/tests -p "test_original_*.py"
-          if ($LASTEXITCODE) { throw '原版 WinUI 回归失败' }
-          python -X utf8 -B winui3/tests/test_modular_host_delivery.py
-          if ($LASTEXITCODE) { throw '独立交付预检失败' }
-          python -X utf8 -B -m unittest discover -s winui3/tests -p "test_modular_workspace_frontend.py"
-          if ($LASTEXITCODE) { throw '原版前端边界检查失败' }
-          foreach ($project in 'StartupRoutingChecks','WorkspaceLaunchStoreChecks','OriginalUiStartupChecks') {
-            dotnet run --project "winui3/tests/$project" -c Release
-            if ($LASTEXITCODE) { throw "$project 回归失败" }
-          }
       - name: 校验隔离边界与测试工程引用
         run: python -m unittest discover -s winui3/tests -p "test_modular_host_split.py"
       - uses: ./.github/actions/host-split-checks
-
-  original-batches:
-    runs-on: windows-latest
-    # 各步骤独立计时。构建、模拟、实测、归档共 17 分钟，另留 3 分钟给环境准备。
-    # 实测含 Control 总预算 300 秒，另留 120 秒给审批、启动、停机和清理。
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '8.0.x'
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.11'
-      - name: 构建百批次专用后端、客户端和无害审批夹具
-        timeout-minutes: 6
-        shell: pwsh
-        run: |
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw '百批次验证提交不匹配' }
-          $out = Join-Path $env:RUNNER_TEMP 'original-batches'
-          New-Item -ItemType Directory -Path $out | Out-Null
-          "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$out/source.txt"
-          dotnet publish winui3/src/Yomori.Host/Yomori.Host.csproj -c Release --no-self-contained -o "$out/server"
-          if ($LASTEXITCODE) { throw '后端构建失败' }
-          dotnet publish winui3/src/Yomori.Control/Yomori.Control.csproj -c Release --no-self-contained -o "$out/client"
-          if ($LASTEXITCODE) { throw '客户端构建失败' }
-          python -X utf8 -B winui3/tests/test_modular_host_delivery.py --backend $out
-          if ($LASTEXITCODE) { throw '无界面后端交付预检失败' }
-          dotnet publish winui3/tests/HostWorker/HostWorker.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/worker"
-          if ($LASTEXITCODE) { throw '无害测试进程构建失败' }
-          # Only the test project sees this worker. The shipping Host and Control remain unmodified.
-          dotnet publish winui3/tests/HostProgramFixture/HostProgramFixture.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/program-fixture" "-p:HostWorkerDir=$env:RUNNER_TEMP/worker"
-          if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$env:RUNNER_TEMP/program-fixture/HostProgramFixture.exe" -PathType Leaf)) {
-            throw '隔离程序审批夹具构建失败'
-          }
-      - name: 百批次恢复离线模拟
-        timeout-minutes: 2
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'original-batches'
-          $evidenceDir = Join-Path $out 'original-batch-recovery'
-          New-Item -ItemType Directory -Path $evidenceDir -Force | Out-Null
-          $offlineExit = 0
-          Push-Location winui3/tests
-          try {
-            python -X utf8 -B -m unittest -v test_original_batch_recovery.py 2>&1 |
-              Tee-Object -FilePath (Join-Path $evidenceDir 'offline.log')
-            $offlineExit = $LASTEXITCODE
-          } finally {
-            Pop-Location
-          }
-          if ($offlineExit) { throw '原版批次离线模拟测试失败' }
-      - name: 原版百批次恢复、分页、重接防重发和结算判据
-        timeout-minutes: 7
-        shell: pwsh
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'original-batches'
-          $evidenceDir = Join-Path $out 'original-batch-recovery'
-          $evidence = Join-Path $evidenceDir 'evidence.json'
-          $env:PYTHONUTF8 = '1'
-          python -X utf8 -B winui3/tests/check_original_batch_recovery.py `
-            "$out" "$env:RUNNER_TEMP/worker" `
-            --program-fixture "$env:RUNNER_TEMP/program-fixture/HostProgramFixture.exe" `
-            --evidence "$evidence" 2>&1 |
-              Tee-Object -FilePath (Join-Path $evidenceDir 'live.log')
-          if ($LASTEXITCODE) { throw '原版百批次恢复验收失败' }
-          if (!(Test-Path -LiteralPath $evidence -PathType Leaf)) { throw '百批次脱敏证据缺失' }
-          $json = Get-Content -LiteralPath $evidence -Raw
-          if ([string]::IsNullOrWhiteSpace($json)) { throw '百批次脱敏证据为空' }
-          $numbers = @('schema','batches','launches','settled','historyRows','snapshotRows',
-            'snapshotPageSize','changeCapacity','notices')
-          $flags = @('historyUnique','staleCursorRejected','lostReplyLookedUp',
-            'duplicateStartRejected','conflictRejected','noticesUnique')
-          $required = $numbers + $flags + 'settlementState'
-          $record = @{}
-          # Read typed JSON values directly. PowerShell otherwise coerces e.g. "false" to true.
-          $document = [System.Text.Json.JsonDocument]::Parse($json)
-          try {
-            foreach ($field in $document.RootElement.EnumerateObject()) {
-              if ($field.Name -cnotin $required -or $record.ContainsKey($field.Name)) {
-                throw '百批次证据字段重复或不符合白名单'
-              }
-              $record[$field.Name] = if ($field.Name -cin $numbers) { $field.Value.GetInt64() }
-                elseif ($field.Name -cin $flags) { $field.Value.GetBoolean() }
-                else { $field.Value.GetString() }
-            }
-          } finally { $document.Dispose() }
-          if ($record.Count -ne $required.Count) { throw '百批次脱敏证据不完整' }
-          if ($record.schema -ne 1 -or $record.batches -ne 100 -or $record.launches -ne 100 -or
-              $record.settled -ne 100 -or $record.historyRows -ne 100 -or $record.snapshotRows -ne 100 -or
-              $record.snapshotPageSize -ne 50 -or $record.changeCapacity -ne 128 -or $record.notices -ne 100 -or
-              !$record.historyUnique -or !$record.staleCursorRejected -or !$record.lostReplyLookedUp -or
-              !$record.duplicateStartRejected -or !$record.conflictRejected -or !$record.noticesUnique -or
-              $record.settlementState -cne 'completed') { throw '百批次脱敏证据判据未通过' }
-      - name: 归档百批次来源、日志与脱敏证据
-        timeout-minutes: 2
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ !cancelled() }}
-        with:
-          name: original-batches-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: |
-            ${{ runner.temp }}/original-batches/source.txt
-            ${{ runner.temp }}/original-batches/original-batch-recovery/offline.log
-            ${{ runner.temp }}/original-batches/original-batch-recovery/live.log
-            ${{ runner.temp }}/original-batches/original-batch-recovery/evidence.json
-          if-no-files-found: error
-
-  original-fault-recovery:
-    runs-on: windows-latest
-    timeout-minutes: 16
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
-        with:
-          dotnet-version: '8.0.x'
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version: '3.12'
-      - name: 核对故障恢复来源与离线模拟
-        shell: pwsh
-        working-directory: winui3/tests
-        run: |
-          python -X utf8 -B -m OriginalFaultRecovery prepare
-          if ($LASTEXITCODE) { throw '故障恢复来源校验失败' }
-          python -X utf8 -B -m unittest -v test_original_fault_recovery
-          if ($LASTEXITCODE) { throw '故障恢复离线模拟失败' }
-      - name: 构建隔离故障恢复夹具
-        id: publish
-        shell: pwsh
-        working-directory: winui3/tests
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP "fault-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          dotnet publish ../src/Yomori.Host/Yomori.Host.csproj -c Release --no-self-contained -o "$out/backend/server"
-          if ($LASTEXITCODE) { throw 'Host 构建失败' }
-          dotnet publish ../src/Yomori.Control/Yomori.Control.csproj -c Release --no-self-contained -o "$out/backend/client"
-          if ($LASTEXITCODE) { throw 'Control 构建失败' }
-          dotnet publish HostWorker/HostWorker.csproj -c Release --no-self-contained -o "$out/worker"
-          if ($LASTEXITCODE) { throw '无害进程构建失败' }
-          dotnet publish HostProgramFixture/HostProgramFixture.csproj -c Release --no-self-contained -o "$out/program-fixture" "-p:HostWorkerDir=$out/worker"
-          if ($LASTEXITCODE) { throw '审批夹具构建失败' }
-          python -X utf8 -B -m OriginalFaultRecovery seal
-          if ($LASTEXITCODE) { throw '故障恢复构建清单不完整' }
-      - name: locked_terminal_check
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
-        working-directory: winui3/tests
-        run: python -X utf8 -B -m OriginalFaultRecovery locked_terminal_check
-      - name: disconnect_during_dispatch
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
-        working-directory: winui3/tests
-        run: python -X utf8 -B -m OriginalFaultRecovery disconnect_during_dispatch
-      - name: concurrent_control_checks
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
-        working-directory: winui3/tests
-        run: python -X utf8 -B -m OriginalFaultRecovery concurrent_control_checks
-      - name: input_recovery
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
-        working-directory: winui3/tests
-        run: python -X utf8 -B -m OriginalFaultRecovery input_recovery
-      - name: 核对 ACK 后端祖先
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
-        working-directory: winui3/tests
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -X utf8 -B -m OriginalFaultRecovery fetch
-      - name: ack_recovery
-        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
-        working-directory: winui3/tests
-        run: python -X utf8 -B -m OriginalFaultRecovery ack_recovery
-      - name: 归档隔离故障恢复证据
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: original-fault-recovery-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: ${{ runner.temp }}/original-fault-recovery/*.json
-          if-no-files-found: error
 
   backend:
     runs-on: windows-latest
@@ -307,7 +41,6 @@ jobs:
       - name: 构建独立后端和命令行客户端
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw '后端验证提交不匹配' }
           $out = Join-Path $env:RUNNER_TEMP 'backend'
           New-Item -ItemType Directory -Path $out | Out-Null
           "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$out/source.txt"
@@ -315,15 +48,8 @@ jobs:
           if ($LASTEXITCODE) { throw '后端构建失败' }
           dotnet publish winui3/src/Yomori.Control/Yomori.Control.csproj -c Release --no-self-contained -o "$out/client"
           if ($LASTEXITCODE) { throw '客户端构建失败' }
-          python -X utf8 -B winui3/tests/test_modular_host_delivery.py --backend $out
-          if ($LASTEXITCODE) { throw '无界面后端交付预检失败' }
           dotnet publish winui3/tests/HostWorker/HostWorker.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/worker"
           if ($LASTEXITCODE) { throw '无害测试进程构建失败' }
-          # Only the test project sees this worker. The shipping Host and Control remain unmodified.
-          dotnet publish winui3/tests/HostProgramFixture/HostProgramFixture.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/program-fixture" "-p:HostWorkerDir=$env:RUNNER_TEMP/worker"
-          if ($LASTEXITCODE -or !(Test-Path -LiteralPath "$env:RUNNER_TEMP/program-fixture/HostProgramFixture.exe" -PathType Leaf)) {
-            throw '隔离程序审批夹具构建失败'
-          }
           cargo build --locked --manifest-path winui3/agent-rs/Cargo.toml --target-dir "$env:RUNNER_TEMP/ci-agent"
           if ($LASTEXITCODE) { throw '独立测试代理构建失败' }
       - name: Rust 代理半帧断开、忙碌拒收和重连接管检查
@@ -336,7 +62,7 @@ jobs:
         run: |
           dotnet run --project winui3/tests/PackageRecoveryChecks -c Release 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/backend/package-recovery.log"
           if ($LASTEXITCODE) { throw '脚本包恢复测试失败' }
-      - name: 正式后端无授权拒绝、隔离审批、重连、实际计时与故障恢复
+      - name: 独立进程启动、重连、实际计时与故障恢复
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'backend'
@@ -344,22 +70,8 @@ jobs:
           python -u winui3/tests/check_backend.py "$out" "$env:RUNNER_TEMP/worker" "$env:RUNNER_TEMP/ci-agent/debug/yomori-agent.exe" 2>&1 | Tee-Object -FilePath "$out/backend.log"
           if ($LASTEXITCODE) { throw '后端联调失败' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        id: backend_archive
         if: ${{ !cancelled() }}
         with:
           name: backend-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: ${{ runner.temp }}/backend
-          if-no-files-found: error
-      - name: 单独归档长测所需的无害进程并绑定已上传的后端
-        if: ${{ success() }}
-        shell: pwsh
-        env:
-          BACKEND_ID: ${{ steps.backend_archive.outputs.artifact-id }}
-          BACKEND_SHA256: ${{ steps.backend_archive.outputs.artifact-digest }}
-        run: python -X utf8 -B winui3/tests/prepare_host_soak.py stage
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: ${{ success() }}
-        with:
-          name: host-soak-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
-          path: ${{ runner.temp }}/host-soak
           if-no-files-found: error

@@ -17,24 +17,8 @@ def _masked(code):
     return _TOKEN.sub(lambda m: " " * len(m[0]), code)
 
 
-def _condition(condition, symbols):
-    """Validate every operand, including those after a false term in a conjunction."""
-    enabled = True
-    for term in condition.split("&&"):
-        name = term.strip()
-        if name in ("true", "false"):
-            value = name == "true"
-        elif (symbols is not None and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-              and isinstance(symbols.get(name), bool)):
-            value = symbols[name]
-        else:
-            raise AssertionError(f"Unknown C# fixture condition: {condition}")
-        enabled = enabled and value
-    return enabled
-
-
-def _active(code, symbols=None):
-    """Only handle constants and symbols explicitly supplied by the caller's build context."""
+def _active(code):
+    """Handle constant fixture directives. A build symbol needs a real build context."""
     if "#" not in code:
         return code
     output, stack = [], []
@@ -52,21 +36,22 @@ def _active(code, symbols=None):
         if kind == "endif":
             active = parent
             continue
-        enabled = kind == "else" or _condition(condition, symbols)
-        active = parent and not taken and enabled
+        if kind != "else" and condition not in ("true", "false"):
+            raise AssertionError(f"Unknown C# fixture condition: {condition}")
+        active = parent and not taken and (kind == "else" or condition == "true")
         stack.append((parent, taken or active))
     if stack:
         raise AssertionError("Unterminated C# conditional directive")
     return "".join(output) + code[start:]
 
 
-def read_csharp(path: Path, *, keep_literals: bool = True, symbols=None) -> str:
+def read_csharp(path: Path, *, keep_literals: bool = True) -> str:
     def replace(match):
         if match["comment"] is not None:
             return " " + "\n" * match[0].count("\n")
         return match[0] if keep_literals else '""'
 
-    return _active(_TOKEN.sub(replace, path.read_text(encoding="utf-8-sig")), symbols)
+    return _active(_TOKEN.sub(replace, path.read_text(encoding="utf-8-sig")))
 
 
 def method(code: str, name: str) -> str:

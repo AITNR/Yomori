@@ -30,7 +30,7 @@ code:
 
 编排查询与执行使用 `yomori_tasks`；按规则、时段、通道、步骤位置与预期修订定位。写入和启动需要有效令牌。旧名称或全局序号不再是执行依据，停用请求返回 `LEGACY_QUEUE_RETIRED`，不修改任何任务。
 
-## 原版前端的配套后台
+## 独立工作区
 
 通过 `WorkspaceMcp` 和 `HostState.Mcp.cs` 核对回环监听和实时授权。写权限下，预览返回的 `revision` 和 `profile_version` 分别传入 `expected_revision` 和 `expected_profile`。配置过期时先重新预览。精确停止只需要原批次和通道范围，受理后继续查询实际终态。撤权后在途请求仍需通过后台的权限复查。
 

@@ -31,31 +31,19 @@ public sealed partial class TaskEditorControl
         BindUndo(parent);
         _subtaskUndo.RecordSubtaskEdit("library.subtasks", _undoEpoch, parent, previous, (restore, _) =>
         {
-            if (!IsEditorTarget(parent) || LibraryBusy || LibraryOwner?.CanEditLibrary != true) return false;
+            if (!IsEditorTarget(parent) || LibraryBusy || VM.IsRunning) return false;
             parent.Subtasks = restore;
             EndSubtaskEdit(commit: false);
-            LibraryOwner?.TrackDraft();
             return true;
         });
-        LibraryOwner?.TrackDraft();
     }
-    internal void RefreshLibraryUndo()
-    {
-        LibraryStepUndoButton.IsEnabled = _settingsGroup == "subtask" && LibraryOwner?.CanEditLibrary == true &&
-            !LibraryBusy && ReferenceEquals(EditorTask, _undoParent) && (_subtaskUndo.Count > 0 || PendingLibraryInput);
-    }
-
     private void OnUndoLibraryStep(object sender, RoutedEventArgs e) => UndoLibraryEdit();
     private bool UndoLibraryEdit()
     {
-        if (_settingsGroup != "subtask" || EditorTask is not { } parent || LibraryBusy ||
-            LibraryOwner?.CanEditLibrary != true) return false;
+        if (EditorTask is not { } parent || LibraryBusy || VM.IsRunning) return false;
         BindUndo(parent);
         if (!CommitPendingFormEdits()) return false;
-        var undone = _subtaskUndo.TryUndo(_undoEpoch, NewEditId(), out _);
-        if (undone) _detailDirty = false;
-        RefreshLibraryUndo();
-        return undone;
+        return _subtaskUndo.TryUndo(_undoEpoch, NewEditId(), out _);
     }
 
     private TaskConfig? EditorTask => LibraryOwner?.Draft;
@@ -108,7 +96,6 @@ public sealed partial class TaskEditorControl
         if (!_isPageLoaded) return;
         SyncForm();
         EnterSettingsGroup(group);
-        RefreshLibraryUndo();
         DetailScrollViewer.ChangeView(null, 0, null, true);
         if (group == "script" && string.IsNullOrWhiteSpace(task.Name))
         {
@@ -120,29 +107,16 @@ public sealed partial class TaskEditorControl
         }
     }
 
-    internal bool CommitLibraryFields()
-    {
-        if (_settingsTask is null) return true;
-        if (!IsEditorTarget(_settingsTask) || !CommitPendingFormEdits()) return false;
-        _detailDirty = false;
-        return true;
-    }
+    internal bool CommitLibraryFields() => _settingsTask is null || CommitPendingFormEdits();
 
     internal async Task<bool> FinishLibraryGroupAsync()
     {
         if (LibraryBusy) return false;
         if (_settingsTask is null) return true;
         if (!await FinishSettingsEditAsync()) return false;
-        CloseLibraryGroup();
-        return true;
-    }
-
-    internal void CloseLibraryGroup()
-    {
         _syncing = true;
         try
         {
-            ClearSubtaskEditState();
             FormHost.DataContext = null;
             _settingsGroup = null;
             _settingsTask = null;
@@ -151,6 +125,7 @@ public sealed partial class TaskEditorControl
             _expanderMemory.Clear();
         }
         finally { _syncing = false; }
+        return true;
     }
 
     internal void BackToSteps() => EndSubtaskEdit();

@@ -4,18 +4,18 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Yomori.Contracts;
+using Yomori.ViewModels;
 
 namespace Yomori.Views;
 
 public sealed partial class RdpMultiViewPage
 {
     private bool _loggingOff;
-    private (string Id, ProfileChannel Target)[] _logoffTargets = [];
+    private (string Id, ConnectedSurfaceTarget Target)[] _logoffTargets = [];
 
     private void RefreshLogoffButton(IReadOnlyList<string> ids)
     {
-        _logoffTargets = _loggingOff ? [] : ids.Select(id => (Id: id, Target: VM.ConnectedTarget(id)))
+        _logoffTargets = _loggingOff ? [] : ids.Select(id => (Id: id, Target: VM.GetConnectedSurfaceTarget(id)))
             .Where(item => item.Target is not null).Select(item => (item.Id, item.Target!)).ToArray();
         var count = _logoffTargets.Length;
         var label = _loggingOff ? "正在注销…" : count > 1 ? "注销全部" : "注销";
@@ -33,21 +33,21 @@ public sealed partial class RdpMultiViewPage
         menu.Items.Clear();
         foreach (var id in VM.SurfaceGridChannelIds)
         {
-            if (VM.ConnectedTarget(id) is not { } target) continue;
-            var item = new MenuFlyoutItem { Text = $"{VM.ChannelDisplayName(id)} · {target.Account}@{target.Host}" };
+            if (VM.GetConnectedSurfaceTarget(id) is not { } target) continue;
+            var item = new MenuFlyoutItem { Text = $"{VM.ChannelDisplayName(id)} · {target.User}@{target.Host}" };
             item.Click += async (_, _) => await LogoffChannelsAsync([(id, target)]);
             menu.Items.Add(item);
         }
     }
 
-    private async Task LogoffChannelsAsync(IReadOnlyList<(string Id, ProfileChannel Target)> targets)
+    private async Task LogoffChannelsAsync(IReadOnlyList<(string Id, ConnectedSurfaceTarget Target)> targets)
     {
         if (_loggingOff || !_pageAlive) return;
         _loggingOff = true;
         RefreshLogoffButton(VM.SurfaceGridChannelIds);
         try
         {
-            await VM.LogoffAsync(targets);
+            await VM.LogoffConnectedSurfacesAsync(targets);
         }
         finally
         {

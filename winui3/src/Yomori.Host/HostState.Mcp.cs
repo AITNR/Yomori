@@ -105,7 +105,7 @@ internal sealed partial class HostState
         tools = [.. tools, Tool("yomori_skydive", description, skyFields, false, "action"),
             Tool("yomori_window", "start 后用 poll 核对前台程序和尺寸，最多五次，间隔至少一秒。不会激活、关闭或操作窗口。" + approval, inspect, false, "action"),
             Tool("yomori_screenshot", "start 后用 poll 取一张单独同意的前台窗口 PNG 缩略图。不会提供整屏或自动回退。" + approval, inspect, false, "action"),
-            Tool("yomori_frames", "open 申请最多五张前台窗口 PNG 缩略图，间隔至少一秒。用 progress 获取本次 step，acquire 传 review 和 step，每次成功后重新查询。close 结束。连续共享默认关闭，须在本机设置开启指定窗口连续视频流，每次单独 pipe_open，传 request 和同账户同会话读者 client_pid，返回 stream 供本机核对。原客户端用 pipe_status 和 stream 领取 window_pipe_v1 连接参数，5 秒内完成握手。前台窗口只读 D3D11 双槽，从申请起最多 30 秒，pipe_close 携 stream 撤回。不得记录连接密钥。" + approval,
+            Tool("yomori_frames", "open 申请最多五张前台窗口 PNG 缩略图，间隔至少一秒。用 progress 获取本次 step，acquire 传 review 和 step，每次成功后重新查询。close 结束。连续共享须单独 pipe_open，传 request 和同账户同会话读者 client_pid，返回 stream 供本机核对。原客户端用 pipe_status 和 stream 领取 window_pipe_v1 连接参数，5 秒内完成握手。前台窗口只读 D3D11 双槽，最多 30 秒，pipe_close 携 stream 撤回。不得记录连接密钥。" + approval,
                 new { action = new { @enum = new[] { "open", "progress", "acquire", "close", "result", "pipe_open", "pipe_status", "pipe_close" } }, request = batch, review = batch, step = batch, stream = batch, client_pid = new { type = "integer", minimum = 1 } }, false, "action")];
         if (!write || !input) return tools;
         var pixel = new { type = "integer", minimum = 0, maximum = 8191 };

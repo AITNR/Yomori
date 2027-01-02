@@ -35,7 +35,7 @@ internal static class LegacyQueueIdentity
     }
 
     internal static Dictionary<string,string> Apply(LegacyQueueSource source, JsonObject projected, CalendarDocument initial,
-        DailyPlanDocument daily, QueueIdentityDecisions? decisions, bool includeReceipts = false)
+        DailyPlanDocument daily, QueueIdentityDecisions? decisions)
     {
         var selected = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         if (decisions is null) return selected;
@@ -45,11 +45,7 @@ internal static class LegacyQueueIdentity
         var rows = view.Rows.ToDictionary(r => r.Row);
         var chosen = decisions.Choices.ToDictionary(r => r.Row);
         var byOldId = view.Rows.Where(r => r.LegacyId.Length != 0).ToLookup(r => r.LegacyId, StringComparer.OrdinalIgnoreCase);
-        // Historical receipts resolve task names using the same source identities. Only
-        // rewrite the in-memory projection. Repeated IDs in a receipt are also ambiguous.
-        var plans = daily.Week.Concat(daily.Days.Values);
-        if (includeReceipts) plans = plans.Concat(daily.Runs.Values.Select(r => r.Snapshot).Where(s => s != null));
-        var schedules = plans.SelectMany(s => s.Channels).ToList();
+        var schedules = daily.Week.Concat(daily.Days.Values).SelectMany(s => s.Channels).ToList();
         foreach (var duplicate in byOldId.Where(g => g.Count() > 1 && g.Any(r => chosen.ContainsKey(r.Row))))
         {
             if (duplicate.Any(r => !chosen.ContainsKey(r.Row)) || schedules.Any(c => c.TaskIds.Any(id =>

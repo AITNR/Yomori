@@ -329,13 +329,6 @@ public sealed partial class AgentSessionServer : IDisposable
                     {
                         case StatusFrame status:
                             status.SourceGeneration = session.Generation;
-                            // The worker and the pause handler both publish status. An older
-                            // running frame must not replace a receipt or a terminal result.
-                            if (session.ConditionalId == status.Id && session.ConditionalStatus is { } prior &&
-                                status is { Phase: "running", TerminalOutcome: "" } &&
-                                (!string.IsNullOrEmpty(prior.TerminalOutcome) ||
-                                 prior.PauseRevision is long confirmed && status.PauseRevision is long observed &&
-                                 (observed < confirmed || observed == confirmed && status.Paused != prior.Paused))) break;
                             session.LastStatus = status;
                             if (session.ConditionalId != null && session.ConditionalId == status.Id &&
                                 string.IsNullOrEmpty(session.ConditionalStatus?.TerminalOutcome) &&
@@ -668,30 +661,15 @@ public sealed partial class AgentSessionServer : IDisposable
 
     public bool SupportsPause => _session is { IsFresh: true, SupportsPause: true };
 
-    public bool SendPause(string id, bool paused) => WritePause(id, paused);
-
-    // Both gateways use the same frame writer. The workspace path pins the original
-    // connection and rechecks its command after waiting for the writer lock.
-    internal bool WritePause(string id, bool paused, string? generation = null, long? revision = null,
-        CancellationToken stop = default)
+    public bool SendPause(string id, bool paused)
     {
         var session = _session;
-        if (session is not { IsFresh: true, SupportsPause: true } ||
-            (generation == null) != (revision == null) || generation != null && generation != session.Generation)
+        if (session is not { IsFresh: true, SupportsPause: true })
         {
             FailureLog.Write("agent-server.pause-unavailable", correlation: id);
             return false;
         }
-        bool Current()
-        {
-            if (generation == null) return true;
-            var (ack, status) = ReadConditionalResult(generation, id);
-            return revision is > 0 && ack is { Ok: true } && ack.Id == id &&
-                status is { Phase: "running", TerminalOutcome: "", Paused: bool previous } &&
-                previous != paused && status.Id == id && status.SourceGeneration == generation &&
-                status.PauseRevision == revision - 1 && ReferenceEquals(status, session.LastStatus);
-        }
-        try { session.Send(new SetPausedFrame { Id = id, Paused = paused, PauseRevision = revision }, stop, Current); }
+        try { session.Send(new SetPausedFrame { Id = id, Paused = paused }); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             FailureLog.Write("agent-server.send-pause", ex, id);
@@ -1554,12 +1532,12 @@ public sealed partial class AgentSessionServer : IDisposable
         public void Touch() => Volatile.Write(ref _lastMessageAt, Stopwatch.GetTimestamp());
         public void Retire() => Volatile.Write(ref _retired, 1);
 
-        public void Send(AgentFrame frame, CancellationToken cancellation = default, Func<bool>? current = null)
+        public void Send(AgentFrame frame, CancellationToken cancellation = default)
         {
             _writer.Write(frame, beforeWrite: () =>
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (IsRetired || current?.Invoke() == false) throw new SessionRetiredException();
+                if (IsRetired) throw new SessionRetiredException();
             });
         }
 

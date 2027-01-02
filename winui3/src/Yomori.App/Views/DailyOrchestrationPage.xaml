@@ -121,7 +121,7 @@
                         </Button>
                         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
                             <Button Click="OnAdd" Tag="{x:Bind Id}" Visibility="{x:Bind AddVisibility}"
-                                    IsEnabled="{x:Bind CanOpenPicker}" CornerRadius="16" Padding="10,0" Height="32"
+                                    IsEnabled="{x:Bind CanAdd}" CornerRadius="16" Padding="10,0" Height="32"
                                     AutomationProperties.AutomationId="{x:Bind AddId}" AutomationProperties.Name="{x:Bind AddLabel}">
                                 <StackPanel Orientation="Horizontal" Spacing="5">
                                     <FontIcon Glyph="&#xE710;" FontSize="12" />

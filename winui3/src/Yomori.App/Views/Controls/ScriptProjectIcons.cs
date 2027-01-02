@@ -14,7 +14,7 @@ internal static class ScriptProjectIcons
     {
         if (!ScriptAdaptationIconPackage.IsProjectId(projectId)) return Task.FromResult<ImageSource?>(null);
         var id = projectId!;
-        var png = App.PageModels.Adaptations.FindIcon(id);
+        var png = ScriptAdaptationUpdates.FindIcon(id);
         if (Cache.TryGetValue(id, out var cached) && ReferenceEquals(png, cached.Png)) return cached.Image;
         var loaded = LoadAsync(id, png, correlation);
         Cache[id] = (png, loaded);

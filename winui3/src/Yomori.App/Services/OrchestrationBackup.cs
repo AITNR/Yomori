@@ -28,7 +28,7 @@ public static class OrchestrationBackup
     /// 用备份中的 V2 内容恢复日历文档，同时保留当前日历模式与当轮派发占用。
     /// 调用方成功恢复后应调用主控的日历时钟刷新接口。
     /// </summary>
-    public static bool RestoreCalendarV2(string backupDirectory, string targetPath, long? expectedRevision = null)
+    public static bool RestoreCalendarV2(string backupDirectory, string targetPath)
     {
         if (string.IsNullOrWhiteSpace(backupDirectory))
             throw new ArgumentException("备份目录不能为空。", nameof(backupDirectory));
@@ -41,8 +41,6 @@ public static class OrchestrationBackup
 
         var directory = Path.GetFullPath(backupDirectory);
         var manifestPath = Path.Combine(directory, ManifestFileName);
-        if (expectedRevision.HasValue && new FileInfo(manifestPath).Length > 1024 * 1024)
-            throw new InvalidDataException("备份清单过大。");
         if (!File.Exists(manifestPath))
             throw new InvalidDataException("备份目录缺少 manifest.json，未恢复。");
 
@@ -72,8 +70,6 @@ public static class OrchestrationBackup
         if (!File.Exists(backupPath))
             throw new FileNotFoundException("备份中的日历 V2 文件不存在，未恢复。", backupPath);
         var length = new FileInfo(backupPath).Length;
-        if (expectedRevision.HasValue && length > 32 * 1024 * 1024)
-            throw new InvalidDataException("日历备份过大。");
         if (entry.Bytes != length)
             throw new InvalidDataException("备份中的日历 V2 文件大小与清单不符，未恢复。");
 
@@ -81,14 +77,7 @@ public static class OrchestrationBackup
         try
         {
             using var stream = new FileStream(backupPath, FileMode.Open, FileAccess.Read,
-                expectedRevision.HasValue ? FileShare.Read : FileShare.ReadWrite | FileShare.Delete);
-            if (expectedRevision.HasValue)
-            {
-                if (stream.Length != entry.Bytes || entry.Sha256 is not { Length: 64 } ||
-                    !string.Equals(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream)), entry.Sha256, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException("日历备份摘要与清单不一致。");
-                stream.Position = 0;
-            }
+                FileShare.ReadWrite | FileShare.Delete);
             restored = JsonSerializer.Deserialize<CalendarDocument>(stream, ReadOptions)
                 ?? throw new InvalidDataException("备份中的日历 V2 文件无效，未恢复。");
             restored.Normalize();
@@ -117,13 +106,7 @@ public static class OrchestrationBackup
                 throw new InvalidOperationException("当前日历计划无法读取，未覆盖原文件。请先处理当前文件后重试。", error);
             }
 
-            if (expectedRevision.HasValue && current.Revision != expectedRevision) return false;
             var next = restored.Copy();
-            if (expectedRevision.HasValue)
-            {
-                next.Migrated = current.Migrated;
-                next.Runs.Clear();
-            }
             // 恢复内容不能代替用户切换日历模式；当前已开启则保持开启，未开启则继续关闭。
             next.CalendarMode = current.CalendarMode;
             next.Revision = current.Revision;
@@ -161,6 +144,5 @@ public static class OrchestrationBackup
         public string? FileName { get; set; }
         public bool Exists { get; set; }
         public long Bytes { get; set; }
-        public string? Sha256 { get; set; }
     }
 }

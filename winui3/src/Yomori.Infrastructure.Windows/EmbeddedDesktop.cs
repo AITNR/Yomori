@@ -8,41 +8,12 @@ namespace Yomori.Backend.Windows;
 internal sealed class EmbeddedDesktop : IDisposable
 {
     private readonly RdpEmbeddedClient _client = new();
-    internal int? ConnectedSession
-    {
-        get
-        {
-            if (_client.State != RdpClientState.Connected) return null;
-            var session = _client.Session;
-            return session > 0 ? session : null;
-        }
-    }
     private CompositionWindow? _window;
     private nint _presenter;
     private long _arrived, _presented, _waitingSince;
     private bool _consumer, _direct;
     private Guid _lease;
     private uint _width, _height;
-    internal string Probe(ProbeStroke stroke, int peer)
-    {
-        if (!_direct || _client.ProbeDesktop is not { } desktop || desktop.Width != stroke.Width || desktop.Height != stroke.Height ||
-            _width != desktop.Width || _height != desktop.Height || !_client.BeginProbe(stroke, desktop)) return "rejected";
-        bool attempted = false;
-        try
-        {
-            bool accepted = _client.SubmitProbe(stroke, desktop, CancellationToken.None, session =>
-            {
-                if (!stroke.Current(peer)) return false;
-                attempted = true;
-                // Extended scan code for Right. SkyWire pairs each press with its release.
-                return SkyWire.Enqueue(stroke.Step, stroke.Move,
-                    flags => RdpNativeInterop.ycn_rdp_send_mouse(session, flags, (ushort)stroke.X, (ushort)stroke.Y) == 0,
-                    down => RdpNativeInterop.ycn_rdp_send_key(session, down ? 1 : 0, 1, 0x4d) == 0);
-            });
-            return accepted ? "queued" : attempted ? "unknown" : "rejected";
-        }
-        finally { _client.EndProbe(stroke); }
-    }
     public string Gesture(Yomori.Contracts.ManualGesture input, uint scan, Guid lease)
     {
         if (_client.State != RdpClientState.Connected || (!_direct && (_lease != lease || _window == null)) ||

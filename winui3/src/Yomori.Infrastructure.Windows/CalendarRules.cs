@@ -44,8 +44,7 @@ public sealed partial class LocalCalendar
         slots.SingleOrDefault(s => s.Id == target) ?? throw new InvalidOperationException("此规则中找不到选中的时段。");
 
     private void ChangeRule(CalendarDocument before, string? scope, string method, string? target,
-        string? task, string channel, string? fromChannel, int? index, int? destination, bool? enabled, int? seconds,
-        Func<bool>? stillCurrent = null)
+        string? task, string channel, string? fromChannel, int? index, int? destination, bool? enabled, int? seconds)
     {
         var doc = before.Copy();
         if (method == "reset-rule") Rule(doc, scope, reset: true);
@@ -103,7 +102,7 @@ public sealed partial class LocalCalendar
                         if (enabled == null || !CalendarEntryRules.CanSetEnabled(source.Entries, position, enabled.Value))
                             throw new InvalidOperationException("请核对连接前等待的位置。");
                         entry.Enabled = enabled.Value;
-                        Persist(doc, before.Revision, stillCurrent);
+                        Persist(doc, before.Revision);
                         return;
                     }
                     source.Entries.RemoveAt(position);
@@ -123,6 +122,6 @@ public sealed partial class LocalCalendar
                 if (slot.Queues.Count == 0) throw new InvalidOperationException("这是最后一个任务，请删除整个时段。");
             }
         }
-        Persist(doc, before.Revision, stillCurrent);
+        Persist(doc, before.Revision);
     }
 }

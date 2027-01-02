@@ -43,15 +43,8 @@ public sealed partial class LocalCalendar
         return head.Revision == revision ? head.Operation : null;
     }
     public string? Edit(Guid operation, long revision, string method, string? target, string? name,
-        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null, string? cleanupGeneration = null, Guid observation = default,
-        Func<bool>? stillCurrent = null)
+        string? executable, string? time, bool? enabled, string channel, string? scope, string? fromChannel, int? index, int? destination, int? seconds, string? child, Yomori.Contracts.LogSettings? logOptions = null, string? configVersion = null, string? finishGeneration = null, string? cleanupGeneration = null, Guid observation = default)
     {
-        // Versioned desktop requests must still refer to the confirmed channel
-        // configuration at the writer. Keep unversioned Control requests compatible.
-        using var pinnedProfile = method is ("undo" or "automatic") && configVersion != null
-            ? config.PinCurrent() : null;
-        if (pinnedProfile != null && configVersion != config.Version)
-            throw new InvalidOperationException("通道配置已变化，请重新核对编排。");
         var before = Read();
         if (before.Revision != revision) throw new InvalidOperationException("编排已改变，请刷新。");
         if (method == "task-stall")
@@ -180,7 +173,7 @@ public sealed partial class LocalCalendar
                 break;
             case "delete-slot": case "rest-day": case "reset-rule": case "append-entry":
             case "remove-entry": case "move-entry": case "toggle-queue": case "append-wait": case "edit-wait": case "toggle-entry":
-                ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds, stillCurrent);
+                ChangeRule(before, scope, method, target, name, channel, fromChannel, index, destination, enabled, seconds);
                 break;
             case "queue-finish":
                 SetFinish(before, target, scope, channel, name, enabled, configVersion, finishGeneration);
@@ -200,15 +193,10 @@ public sealed partial class LocalCalendar
                 foreach (var item in previous.Library)
                 {
                     var current = before.Library.SingleOrDefault(t => t.Id == item.Id);
-                    // An earlier undo may already have raised a task's version. A
-                    // subsequent queue-only undo must not revise that task again.
-                    var unchanged = current != null && current.Archived == item.Archived &&
-                        current.LegacyId == item.LegacyId &&
-                        JsonSerializer.Serialize(current.Task) == JsonSerializer.Serialize(item.Task);
-                    item.Version = unchanged ? current!.Version :
-                        checked(Math.Max(item.Version, current?.Version ?? 0) + 1);
+                    if (current == null || current.Version != item.Version)
+                        item.Version = checked(Math.Max(item.Version, current?.Version ?? 0) + 1);
                 }
-                Persist(previous, revision, stillCurrent);
+                Persist(previous, revision);
                 undo.Steps.RemoveAt(undo.Steps.Count - 1);
                 break;
             default: throw new InvalidOperationException("无法识别编辑操作。");

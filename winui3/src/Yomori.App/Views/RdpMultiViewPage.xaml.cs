@@ -53,6 +53,8 @@ public sealed partial class RdpMultiViewPage : Page
     private readonly Dictionary<RdpSurfaceCell, int> _slotOf = new();
 
     private DispatcherQueueTimer? _refreshTimer;
+    private IntPtr HostHwnd => App.MainWindow?.NativeHandle ?? IntPtr.Zero;
+
     /// <summary>本页是否还挂在可视树里（弹出窗口关闭回调据此决定要不要立即刷界面）。</summary>
     private bool _pageAlive;
     private int _pageGeneration;
@@ -89,16 +91,35 @@ public sealed partial class RdpMultiViewPage : Page
     private double _splitterStartPosition;
     private double _splitterLastRatio;
     private bool _splitterBlocked;
-    private bool _savingLayout;
-    private bool CanFreeze => _cells.Any(cell => cell.Visibility == Visibility.Visible && cell.HasFreeze);
-    private void FreezeWithCache(bool blurFreeze = false)
-    {
-        foreach (var cell in _cells.Where(c => c.Visibility == Visibility.Visible)) cell.Freeze(blurFreeze);
-    }
-    private void UnfreezeHosts()
-    {
-        foreach (var cell in _cells) cell.HideFreezeFrame();
-    }
+
+    /// <summary>
+    /// 每格上一次同步给宿主的屏幕矩形（物理像素）。
+    /// <see cref="OnLayoutUpdatedForHosts"/> 每帧都会来一次，靠它把「没变化」的帧短路掉。
+    /// </summary>
+    private readonly Dictionary<string, (int X, int Y, int Width, int Height)> _hostRectCache = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>画面缓存刷新定时器（只有 mstscax 模式、有画面时才跑）。</summary>
+    private DispatcherQueueTimer? _cacheTimer;
+
+    /// <summary>是否处于「拖动冻结」：宿主已藏，格子里显示缓存的静态帧。</summary>
+    private bool _hostsFrozen;
+
+    /// <summary>拖动期间盯着左键的定时器（松开才解冻）。</summary>
+    private DispatcherQueueTimer? _keyWatcher;
+
+    /// <summary>本次冻结开始的时刻，用于 8 秒兜底。</summary>
+    private long _freezeWatchStart;
+
+    private readonly Dictionary<(string Phase, int? Slot), FailureLog.RepeatedFailure> _freezeCacheFailures = new();
+    private readonly Dictionary<int, IntPtr> _freezeCacheWindowBySlot = new();
+    private int _freezeCacheGeneration;
+    private int _cacheBusy;
+
+    private readonly record struct FreezeAttempt(int Generation, string Correlation);
+
+    private sealed record FreezeCell(int Slot, RdpSurfaceCell Cell, string ChannelId, IMstscaxSurface Surface,
+        IntPtr ControlHwnd, Rectangle Content, Rectangle Window, SurfaceFreezeCache.Capture Capture);
+
     public RdpMultiViewPage()
     {
         InitializeComponent();
@@ -106,13 +127,19 @@ public sealed partial class RdpMultiViewPage : Page
         _cells.AddRange(new[] { Cell0, Cell1, Cell2, Cell3 });
         foreach (var cell in _cells)
         {
+            // 同通道页：把画面诊断日志接进运行日志，否则多画面下看不出渲染路径
+            cell.View.DiagnosticLog = App.MultiView.AppendLog;
             cell.ShowFullScreenButton = true;
             cell.EnableResponsiveToolbar();
+            _embeddedFullScreens.Add(cell, new RdpFullScreenCoordinator(cell.View, VM.AppendLog, listenForHostToggle: false));
             cell.PopOutRequested += OnCellPopOut;
             cell.CodexRequested += OnCodexRequested;
             cell.FullScreenRequested += OnCellFullScreen;
+            cell.CaptureView.FullScreenToggleRequested += (_, _) =>
+                MstscaxCaptureWindow.Show(cell.ChannelId, cell.CaptureView, fullScreen: true, OnSurfaceRefreshRequested);
             cell.DisconnectRequested += OnCellDisconnect;
             cell.ConnectRequested += OnCellConnect;
+            cell.MstscaxLockRequested += OnCellMstscaxLock;
             cell.SwapGripPressed += OnSwapGripPressed;
             cell.SwapGripMoved += OnSwapGripMoved;
             cell.SwapGripReleased += OnSwapGripReleased;
@@ -152,13 +179,30 @@ public sealed partial class RdpMultiViewPage : Page
     }
 
     private void OnSurfaceRefreshRequested()
-    {
-        var pageGeneration = Volatile.Read(ref _pageGeneration);
-        DispatcherQueue.TryEnqueue(() =>
+        => DispatcherQueue.TryEnqueue(() =>
         {
-            if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration) && !_savingLayout)
+            if (_pageAlive)
             {
                 SyncLayoutModeFromModel();
+                LayoutSurfaces();
+            }
+        });
+
+    private void OnEmbedClientChanged()
+    {
+        if (DispatcherQueue.HasThreadAccess)
+        {
+            if (_pageAlive)
+            {
+                LayoutSurfaces();
+            }
+            return;
+        }
+
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_pageAlive)
+            {
                 LayoutSurfaces();
             }
         });
@@ -182,10 +226,31 @@ public sealed partial class RdpMultiViewPage : Page
         // 与 OnNavigatedFrom 成对：先退后订保证重复导航时也只订一次。
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
         VM.SurfaceRefreshRequested += OnSurfaceRefreshRequested;
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+        VM.EmbedClientChanged += OnEmbedClientChanged;
 
         _pageAlive = true;
         SyncLayoutModeFromModel();
         LayoutSurfaces();
+
+        // 拖动窗口边框 / 拖分隔条时，XAML 每帧重排，但原生宿主（mstscax 是真实 HWND）
+        // 只靠 1Hz 定时器同步 → 画面明显滞后，会越出格子甚至压住相邻格。
+        // 挂到 LayoutUpdated 上：每帧布局结束后立即重定位，且只在矩形真的变了才动手。
+        LayoutUpdated -= OnLayoutUpdatedForHosts;
+        LayoutUpdated += OnLayoutUpdatedForHosts;
+
+        // 尺寸一变就进冻结（用缓存帧顶住，零延迟）
+        foreach (var cell in _cells)
+        {
+            cell.MstscaxHostTarget.SizeChanged -= OnHostSizeChanged;
+            cell.MstscaxHostTarget.SizeChanged += OnHostSizeChanged;
+        }
+
+        StartCacheTimer(pageGeneration);
+
+        // 回来时先用各格「离开前那一帧」顶上，再渐变到清晰
+        BeginReturnTransitions(pageGeneration);
+
         // 与主控端 1Hz 轮询同节奏刷新展示。重复导航先停掉上一实例，
         // 否则旧定时器不会自动回收，会累积成每拍多次重排。
         _refreshTimer?.Stop();
@@ -215,21 +280,88 @@ public sealed partial class RdpMultiViewPage : Page
         _pageAlive = false;
         Interlocked.Increment(ref _pageGeneration);
         EndSwapDrag();
-
+        RelativeMouseController.Instance.Exit(null);
+        lock (_freezeCacheFailures)
+        {
+            Interlocked.Increment(ref _freezeCacheGeneration);
+            foreach (var failure in _freezeCacheFailures.Values) failure.End(recovered: false);
+            _freezeCacheFailures.Clear();
+            _freezeCacheWindowBySlot.Clear();
+        }
         _animateNextLayout = false;
+        LayoutUpdated -= OnLayoutUpdatedForHosts;
+        _hostRectCache.Clear();
+
+        // 画面宿主是原生窗口，不随 XAML 页面消失 —— 离开前全部藏起来，
+        // 否则会留在原屏幕位置，变成盖在下一个页面上的黑块。
+        foreach (var cell in _cells) HideMstscaxHost(cell.ChannelId);
+
+        foreach (var cell in _cells)
+        {
+            cell.MstscaxHostTarget.SizeChanged -= OnHostSizeChanged;
+        }
+
+        _cacheTimer?.Stop();
+        _cacheTimer = null;
+        _keyWatcher?.Stop();
+        _keyWatcher = null;
+        _returnTimer?.Stop();
+        if (_returnTimer is not null && _returnTimerTick is not null)
+            _returnTimer.Tick -= _returnTimerTick;
+        _returnTimer = null;
+        _returnTimerTick = null;
+        UnfreezeHosts();
+        // 页面卸载后动画回调不能再碰控件
+        CancelSurfaceLayoutAnimation();
         _refreshTimer?.Stop();
         _refreshTimer = null;
         VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;
-        CancelPromoteAnimation();
-        CancelSurfaceLayoutAnimation();
-        foreach (var cell in _cells) cell.Detach();
+        VM.EmbedClientChanged -= OnEmbedClientChanged;
+
+        // 只解挂、不断开：会话与画面流照旧，切回来继续用同一个 client
+        foreach (var cell in _cells)
+        {
+            // 布局强制锁只属于「多画面页的缩略格」这一处境：离开页面必须解除，
+            // 否则同一条通道在单画面页里也点不动（那种「点了没反应」极难自查）。
+            cell.SetLayoutInputLocked(false);
+            // 纹理视图随页面销毁自动不可见，但捕获要显式解绑（GPU 资源不能跟着泄漏）
+            cell.CaptureView.Detach();
+            // mstscax 宿主是真实窗口，离开页面必须藏起来，否则会留在屏幕上
+            if (cell.IsMstscaxMode && cell.ChannelId.Length > 0)
+            {
+                // 藏之前先把模糊帧留在原位：新页面盖上来之前能看到一眼「刚才的画面」
+                if (VM.TryReadSurfaceFreeze(cell.ChannelId, out var leaving))
+                {
+                    cell.ShowFreezeTransition(leaving);
+                }
+
+                HideMstscaxHost(cell.ChannelId);
+            }
+
+            cell.SetClient(null);
+        }
+
+        // 页面退场：布局强制锁全部收回。逐格 SetLayoutInputLocked(false) 只覆盖当前页的
+        // 可见格，字典里其它通道（别的页 / 已折叠）的 true 会留到下次进单画面页才发作。
+        VM.ClearMstscaxLayoutLocks();
     }
+
+    // ---------------- 画面网格 ----------------
+
+    /// <summary>
+    /// 主窗口收进状态栏时暂停 1Hz 重排。
+    ///
+    /// <para>窗口隐藏期间各格位的实际尺寸可能变成 0，那一拍纯属白跑；更要紧的是
+    /// <see cref="LayoutSurfaces"/> 会去碰画面元素的尺寸与可见性 —— 隐藏时这些值不可信，
+    /// 属于"摸到失效对象"的高风险路径（见 MEMORY 里多画面页 1Hz 重排的崩溃记录）。
+    /// 只停不拆：会话与画面流都保留，恢复时接着用同一个 client。</para>
+    /// </summary>
     public void SuspendRefresh() => _refreshTimer?.Stop();
 
     /// <summary>主窗口恢复时重启重排，并立刻补一拍（否则要等最多 1 秒画面才对齐）。</summary>
     public void ResumeRefresh()
     {
-        if (!_pageAlive || _savingLayout)
+        if (!_pageAlive)
         {
             return;
         }
@@ -238,6 +370,10 @@ public sealed partial class RdpMultiViewPage : Page
         _refreshTimer?.Start();
     }
 
+    /// <summary>
+    /// 按当前页摆放格位、挂上各通道的内嵌画面，并刷新角标。
+    /// 每拍调用是安全的：<see cref="RdpSurfaceCell.SetClient"/> 对同一实例会短路，不会把画面重挂成闪断。
+    /// </summary>
     // ---------------- M1：布局模式入口 ----------------
 
     private static readonly (string Mode, string Title, string Hint)[] LayoutModeOptions =
@@ -406,16 +542,7 @@ public sealed partial class RdpMultiViewPage : Page
         board.Begin();
     }
 
-    private async Task<bool> SaveLayoutChangeAsync(Func<Task<bool>> save)
-    {
-        if (!_pageAlive || _savingLayout) return false;
-        var generation = _pageGeneration;
-        _savingLayout = true;
-        try { return await save() && _pageAlive && _pageGeneration == generation; }
-        finally { _savingLayout = false; }
-    }
-
-    private async void ApplyLayoutMode(string mode)
+    private void ApplyLayoutMode(string mode)
     {
         mode = WindowConfig.NormalizeSurfaceLayoutMode(mode);
         if (mode == _layoutMode)
@@ -423,7 +550,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        if (!await SaveLayoutChangeAsync(() => VM.SaveLayoutAsync(mode)))
+        if (!VM.TrySaveRdpSurfaceLayoutMode(mode))
         {
             SyncLayoutModeFromModel();
             return;
@@ -452,8 +579,8 @@ public sealed partial class RdpMultiViewPage : Page
     /// <summary>
     /// 重排并播 FLIP 动画：先记每格旧矩形 → 重排 → 从旧矩形插值回新矩形。
     ///
-    /// <para>动画复用同一通道和实例的缓存帧，避免重排时内容跳动。
-    /// 对没有缓存的画面保留实时呈现。</para>
+    /// <para>原生宿主（mstscax）在动画期间要冻住，否则它会按新矩形立刻跳位，
+    /// 而 XAML 层还在动画，两层错位看起来像分裂。</para>
     /// </summary>
     private void RelayoutWithFlip(string? announce = null)
     {
@@ -463,11 +590,11 @@ public sealed partial class RdpMultiViewPage : Page
         EndSwapDrag();
         CancelPromoteAnimation();
 
-        var freeze = CanFreeze;
+        var freeze = VM.IsMstscaxMode && _cells.Any(c => c.Visibility == Visibility.Visible && c.IsMstscaxMode);
         if (freeze)
         {
             // 只铺模糊帧，不播清晰→模糊过渡：换主的语义是「这一格换位置」，
-            // 冻结层只覆盖动画时段，底层继续按同一租约呈现。
+            // 画面本体不参与动画（原生宿主本来就动不了，让它跟着淡变就是撕裂）。
             FreezeWithCache(blurFreeze: true);
         }
 
@@ -530,17 +657,17 @@ public sealed partial class RdpMultiViewPage : Page
 
     /// <summary>
     /// 把指定通道切成主画面，并播 FLIP 动画。
-    /// <para>优先复用已有同步缓存，换完再撤下过渡帧。
-    /// 无缓存时直接播放布局动画。</para>
+    /// <para>mstscax 路径先冻结（复用 750ms 缓存帧，不新增抓帧），换完再解冻重定位；
+    /// FreeRDP / D3D 没有原生宿主，直接换。</para>
     /// </summary>
-    private async void PromoteToMain(string channelId)
+    private void PromoteToMain(string channelId)
     {
         if (!_pageAlive || _promoteAnimating)
         {
             return;
         }
 
-        if (!await SaveLayoutChangeAsync(() => VM.SaveMainAsync(channelId))) return;
+        if (!VM.TrySaveRdpSurfaceMainChannel(channelId)) return;
 
         // 重排 + FLIP 由 RelayoutWithFlip 统一处理（冻结、记录旧矩形、动画、解冻）。
         _lastLayoutSignature = string.Empty; // 强制重排
@@ -693,12 +820,15 @@ public sealed partial class RdpMultiViewPage : Page
         // 尺寸 / 可见性 / tooltip 都是作用在脱离的树上。
         // 这里只判 _pageAlive 而不判 IsLoaded —— OnNavigatedTo 里第一次调用时页面
         // 还没上屏（IsLoaded 为 false），判 IsLoaded 会把首次布局也挡掉。
-        if (!_pageAlive || _savingLayout)
+        if (!_pageAlive)
         {
             return;
         }
 
         var ids = VM.SurfaceGridChannelIds;
+        if (_nativeFullScreenChannel is { } fullScreenChannel &&
+            (!VM.IsMstscaxMode || VM.MstscaxState(fullScreenChannel) != MstscaxSurfaceState.Connected))
+            _nativeFullScreen?.Exit();
         RefreshLogoffButton(ids);
 
         var pageCount = Math.Max(1, (ids.Count + GridPageSize - 1) / GridPageSize);
@@ -797,13 +927,34 @@ public sealed partial class RdpMultiViewPage : Page
         // 先折再放会让它们中途掉一帧宽高为 0 的布局，FLIP 的旧矩形就白记了。
         foreach (var cell in spareCells)
         {
-            cell.Detach();
+            cell.SetClient(null);
             cell.SetPrimarySurface(false);
             cell.IsPromoteTarget = false;
+            // 折叠起来的格子不属于「缩略画面」，别让它带着布局锁回场：
+            // 下一轮它可能被当成主格，锁着就操作不了。
+            cell.SetLayoutInputLocked(false);
+            if (cell.IsMstscaxFamily && cell.ChannelId.Length > 0)
+            {
+                // mstscax 宿主是真实窗口，不藏起来就会悬在画面上当幽灵；
+                // 纹理视图是 XAML 元素，折叠即可，但捕获要解绑省 GPU。
+                HideMstscaxHost(cell.ChannelId);
+                cell.CaptureView.Detach();
+            }
+
             cell.Visibility = Visibility.Collapsed;
         }
-        // Retire any reassigned slots before a different cell asks for their leases.
-        foreach (var (cell, id) in placed) if (cell.ChannelId != id) cell.Detach();
+
+        // 先摘后挂：两格互换通道时，若边遍历边挂，目标 client 会短暂被两个
+        // RdpView 同时持有（原生侧一个 client 只允许挂一个渲染视图）。
+        // 这里凡是「即将换人」的格子一律先解挂，主循环里再按新通道逐个挂回去。
+        foreach (var (cell, id) in placed)
+        {
+            if (!string.Equals(cell.ChannelId, id, StringComparison.OrdinalIgnoreCase))
+            {
+                cell.SetClient(null);
+            }
+        }
+
         for (var i = 0; i < placed.Count; i++)
         {
             var (cell, id) = placed[i];
@@ -823,6 +974,16 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             cell.SetPrimarySurface(isMainCell);
+
+            // 缩略画面直接禁止操作 RDP，只有主画面能操作。
+            // 只在「主画面 + 小画面」布局下成立 —— 其它布局里各格地位平等，
+            // 锁掉任意一格都是砍功能。
+            cell.SetLayoutInputLocked(
+                CurrentLayoutMode == WindowConfig.SurfaceLayoutMain
+                && displayIds.Count >= 2
+                && !isMainCell
+                && !(VM.IsMstscaxCaptureMode && MstscaxCaptureWindow.HasOrdinaryWindow(id)));
+
             // OSD 的 Tab 序跟着槽位走（格子会换位置，控件下标不再等于槽位号）。
             cell.SetOsdTabIndices(10 + i * 10);
             // 「点我变大画面」只挂在缩略画面上；主格必须关掉，否则透明命中层会盖住原生 HWND。
@@ -833,7 +994,50 @@ public sealed partial class RdpMultiViewPage : Page
             AutomationProperties.SetName(cell,
                 $"画面 {i + 1}，{VM.ChannelDisplayName(id)}，{DescribeChannelState(id)}，宽度 {(Grid.GetColumn(cell) == 0 ? columnRatio : 1 - columnRatio) * 100:0}%");
 
-            if (App.MainWindow is { } window) cell.ShowSurface(window, multi: true);
+            if (VM.UsesMstscaxMode)
+            {
+                // mstscax 后端：FreeRDP 的 client 一律解挂。
+                //  · 原生子窗口 → 宿主按格定位；
+                //  · 纹理模式   → 格子里的 SwapChainPanel 直接绑捕获会话，宿主不参与布局。
+                cell.SetClient(null);
+                cell.SetMstscaxMode(true, VM.IsMstscaxCaptureMode);
+
+                if (VM.IsMstscaxCaptureMode)
+                {
+                    HideMstscaxHost(id);
+                    if (!VM.HasMstscaxSession(id))
+                    {
+                        // 断开后会话已销毁：旧视图必须先解绑，Attach 才会重建
+                        cell.CaptureView.Detach();
+                    }
+
+                    cell.CaptureView.Attach(id);
+                }
+                else
+                {
+                    cell.CaptureView.Detach();
+                    PlaceMstscaxHost(cell, id);
+                }
+
+                cell.ApplyMstscaxChrome(
+                    VM.MstscaxState(id) is MstscaxSurfaceState.Connected,
+                    VM.IsMstscaxInputLocked(id),
+                    DescribeChannelState(id), allowNativeFullScreen: true);
+                continue;
+            }
+
+            // 切回 FreeRDP 后端：把 mstscax 宿主 / 纹理视图都收掉
+            if (cell.IsMstscaxFamily)
+            {
+                HideMstscaxHost(cell.ChannelId);
+                cell.CaptureView.Detach();
+                cell.SetMstscaxMode(false);
+            }
+
+            // 画面已被独立窗口占用的通道：本格让位（两个渲染器不能挂同一个 client）
+            cell.SetClient(VM.IsSurfacePoppedOut(id) ? null : VM.GetSurfaceClient(id));
+            cell.UpdateChrome();
+            if (!VM.IsEmbeddedMode) cell.EnableExternalFullScreen(VM.GetMultiViewMstscWindow(id) != 0);
         }
 
         // 分页条：不止一页时出现
@@ -846,9 +1050,21 @@ public sealed partial class RdpMultiViewPage : Page
         ApplyRatios();
 
         // 一条可显示的通道都没有时的空态
-        SurfaceEmptyHint.Visibility = ids.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        SurfaceEmptyText.Text = "还没有可显示的通道。请到通道管理新建并启用一条通道。";
-        MultiViewHintText.Text = "点击小画面切换主画面。多画面为只读，弹出或全屏后可单独授权控制。";
+        var empty = ids.Count == 0;
+        SurfaceEmptyHint.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        if (empty)
+        {
+            // ⚠️ 三态，不是二选一：原来只判 IsEmbeddedMode，mstscax（内嵌控件）
+            // 也被算成「独立窗口（mstsc）」，用户选了内嵌控件却一直被告知是 mstsc 模式。
+            SurfaceEmptyText.Text = VM.IsEmbeddedMode || VM.UsesMstscaxMode
+                ? "还没有可显示的通道。到「通道管理…」新建并启用一条通道，或者直接开始执行任务。"
+                : "当前客户端模式是「独立窗口（mstsc）」，画面在系统自带的远程桌面窗口里，应用内不显示。";
+        }
+
+        MultiViewHintText.Text = VM.IsEmbeddedMode || VM.UsesMstscaxMode
+            ? "点击画面顶部的全屏按钮，可单独全屏显示该通道，按 F11 返回。"
+            : "画面在 Windows 远程桌面窗口中显示，可从对应通道切换全屏。";
+
         // 只在翻页那一拍播入场动画；1Hz 的常规重排不播，否则每秒闪一次。
         if (_animateNextLayout)
         {
@@ -1244,7 +1460,7 @@ public sealed partial class RdpMultiViewPage : Page
             }
 
             _splitterDragging = true;
-            if (CanFreeze)
+            if (VM.IsMstscaxMode)
             {
                 _splitterFrozen = true;
                 FreezeWithCache();
@@ -1274,7 +1490,7 @@ public sealed partial class RdpMultiViewPage : Page
         EndSplitterDrag(sender as SplitterThumb, e.Pointer, commit: true);
     }
 
-    private async void EndSplitterDrag(SplitterThumb? thumb, Pointer pointer, bool commit)
+    private void EndSplitterDrag(SplitterThumb? thumb, Pointer pointer, bool commit)
     {
         if (!_splitterPressing && !_splitterDragging)
         {
@@ -1294,7 +1510,7 @@ public sealed partial class RdpMultiViewPage : Page
             SetSplitterChrome(thumb, hover: false, dragging: false, blocked: false);
         }
 
-
+        StopKeyWatcher();
         if (_splitterFrozen)
         {
             _splitterFrozen = false;
@@ -1303,15 +1519,15 @@ public sealed partial class RdpMultiViewPage : Page
 
         if (commit && ratio >= 0)
         {
-            await VM.SaveRatioAsync(CurrentLayoutMode, axis, ratio);
+            VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ratio, SurfaceRatioChange.Drag);
 
             ApplyRatios();
         }
     }
 
+    private void StopKeyWatcher() => _keyWatcher?.Stop();
 
-
-    private async void OnSplitterKeyDown(object sender, KeyRoutedEventArgs e)
+    private void OnSplitterKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (sender is not SplitterThumb thumb
             || thumb.Visibility != Visibility.Visible
@@ -1333,8 +1549,7 @@ public sealed partial class RdpMultiViewPage : Page
             return;
         }
 
-        e.Handled = true;
-        await VM.SaveRatioAsync(CurrentLayoutMode, axis, ClampRatio(axis, step));
+        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, ClampRatio(axis, step), SurfaceRatioChange.Keyboard);
 
         ApplyRatios();
         e.Handled = true;
@@ -1343,10 +1558,10 @@ public sealed partial class RdpMultiViewPage : Page
     private void OnSplitterDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
         => ResetSplitterRatio();
 
-    private async void ResetSplitterRatio()
+    private void ResetSplitterRatio()
     {
         var axis = _splitterOrientation == SplitterThumbOrientation.Horizontal ? "horizontal" : "vertical";
-        await VM.SaveRatioAsync(CurrentLayoutMode, axis, 0.5);
+        VM.TrySaveRdpSurfaceLayoutRatio(CurrentLayoutMode, axis, 0.5, SurfaceRatioChange.Reset);
 
         ApplyRatios();
     }
@@ -1438,24 +1653,891 @@ public sealed partial class RdpMultiViewPage : Page
     private void OnOpenChannelManagerClicked(object sender, RoutedEventArgs e) => VM.Navigate("channel-mgmt");
 
     /// <summary>给当前网格里还没画面的通道各建一条内嵌连接（只看画面，不下发任务）。</summary>
-
     private async void OnConnectAllClicked(object sender, RoutedEventArgs e)
     {
-        if (!ConnectAllButton.IsEnabled) return;
-        ConnectAllButton.IsEnabled = false;
-        var generation = _pageGeneration;
+        var pending = VM.SurfaceGridChannelIds.Where(id => !VM.HasSurface(id)).ToList();
+        if (pending.Count == 0)
+        {
+            VM.AppendLog("[汇总] 全部通道都已经有画面了。");
+            return;
+        }
+
         try
         {
-            foreach (var id in VM.SurfaceGridChannelIds)
+            if (await VM.ConfirmSingleSessionBeforeConnectAsync($"「连接全部通道」（{pending.Count} 条）"))
+                await VM.ConnectChannelsSurfaceNowAsync(pending);
+        }
+        catch (Exception ex)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.on-connect-all-clic.7e1496d1", handledRoute: true);
+            AppPaths.WriteStartupError(ex);
+        }
+    }
+
+    private void OnCellConnect(object? sender, string channelId)
+    {
+        if (!VM.UsesMstscaxMode)
+        {
+            VM.ConnectChannelSurface(channelId);
+            return;
+        }
+
+        // mstscax：按该格锚点的物理尺寸建宿主，免得先生成一个大窗口再缩回来（会闪）
+        var cell = _cells.FirstOrDefault(c => c.ChannelId == channelId);
+        var scale = XamlRoot?.RasterizationScale ?? 1.0;
+        var target = cell?.MstscaxHostTarget;
+        var width = target is not null && target.ActualWidth > 0
+            ? (int)Math.Round(target.ActualWidth * scale)
+            : 1280;
+        var height = target is not null && target.ActualHeight > 0
+            ? (int)Math.Round(target.ActualHeight * scale)
+            : 720;
+
+        VM.ConnectChannelSurface(channelId, width, height);
+    }
+
+    /// <summary>「断开」：只释放该通道的内嵌连接，目标会话与代理照常保留。</summary>
+    private void OnCellDisconnect(object? sender, string channelId)
+    {
+        var fullScreen = string.Equals(_nativeFullScreenChannel, channelId, StringComparison.OrdinalIgnoreCase)
+            ? _nativeFullScreen : null;
+        fullScreen?.Exit();
+        if (VM.UsesMstscaxMode)
+        {
+            // mstscax：断开 = 销毁这一路的宿主与控件（远端会话保留）
+            VM.CloseMstscaxChannel(channelId);
+            if (fullScreen?.IsFullScreen == true) fullScreen.Exit();
+            LayoutSurfaces();
+            return;
+        }
+
+        VM.DisposeSurface(channelId);
+        LayoutSurfaces();
+    }
+
+    /// <summary>某格点了「锁定」：把状态取反并落到该通道的宿主窗口上。</summary>
+    private void OnCellMstscaxLock(object? sender, string channelId)
+    {
+        VM.SetMstscaxInputLocked(channelId, !VM.IsMstscaxInputLocked(channelId));
+        LayoutSurfaces();
+    }
+
+    /// <summary>
+    /// 把某格的 mstscax 宿主摆到该格锚点的屏幕矩形上（物理像素）。
+    ///
+    /// <para>页面本身在 DIP 坐标里排版，宿主要物理像素 —— 必须乘 <c>RasterizationScale</c>，
+    /// 否则高 DPI 下每格画面会偏小且错位。</para>
+    /// </summary>
+    private void PlaceMstscaxHost(RdpSurfaceCell cell, string channelId)
+    {
+        // 纹理模式的宿主是固定位置的隐身窗口，不参与格子布局。
+        if (VM.IsMstscaxCaptureMode)
+        {
+            return;
+        }
+
+        // 冻结期间宿主是故意藏着的（显示的是缓存帧）。
+        // 1Hz 的 LayoutSurfaces 也会走到这里 —— 不拦住它会把宿主又显示出来。
+        if (_hostsFrozen)
+        {
+            return;
+        }
+
+        var hwnd = HostHwnd;
+        if (!_pageAlive || hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var surface = VM.GetMstscaxSurface(channelId);
+        if (surface is null || surface.HostHwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var target = cell.MstscaxHostTarget;
+        if (target.ActualWidth <= 0 || target.ActualHeight <= 0)
+        {
+            return;
+        }
+
+        var scale = XamlRoot?.RasterizationScale ?? 1.0;
+        var origin = target.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point());
+        var x = (int)Math.Round(origin.X * scale);
+        var y = (int)Math.Round(origin.Y * scale);
+        var width = (int)Math.Round(target.ActualWidth * scale);
+        var height = (int)Math.Round(target.ActualHeight * scale);
+
+        VM.SyncMstscaxBounds(channelId, hwnd, x, y, width, height, visible: true);
+        // 记下来，LayoutUpdated 那一侧据此判断「没变就别再调」
+        _hostRectCache[channelId] = (x, y, width, height);
+    }
+
+    /// <summary>
+    /// 每帧布局结束后把宿主窗口对齐到锚点的屏幕矩形。
+    ///
+    /// <para>为什么要挂在 <c>LayoutUpdated</c> 上：拖动窗口边框 / 拖分隔条时，XAML 是每帧重排的，
+    /// 而原生 HWND 只能靠我们主动 <c>SetWindowPos</c>。只走 1Hz 定时器会明显滞后 ——
+    /// 画面拖在旧位置，越出格子甚至压住相邻格。</para>
+    ///
+    /// <para>短路：锚点矩形没变就不调（<c>LayoutUpdated</c> 每帧都来，不判会白白刷 SetWindowPos）。</para>
+    /// </summary>
+    private void OnLayoutUpdatedForHosts(object? sender, object e)
+    {
+        // 冻结期间宿主是隐藏的，位置等解冻时一次性对齐
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen)
+        {
+            return;
+        }
+
+        var hwnd = HostHwnd;
+        if (hwnd == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var scale = XamlRoot?.RasterizationScale ?? 1.0;
+
+        foreach (var cell in _cells)
+        {
+            if (cell.Visibility != Visibility.Visible || !cell.IsMstscaxMode)
             {
-                if (!_pageAlive || generation != _pageGeneration) break;
-                if (!VM.HasSurface(id)) await VM.ConnectChannelSurfaceAsync(id);
+                continue;
+            }
+
+            var channelId = cell.ChannelId;
+            if (channelId.Length == 0)
+            {
+                continue;
+            }
+
+            var surface = VM.GetMstscaxSurface(channelId);
+            if (surface is null || surface.HostHwnd == IntPtr.Zero)
+            {
+                continue;
+            }
+
+            var target = cell.MstscaxHostTarget;
+            if (target.ActualWidth <= 0 || target.ActualHeight <= 0)
+            {
+                continue;
+            }
+
+            var origin = target.TransformToVisual(null).TransformPoint(new Windows.Foundation.Point());
+            var rect = (
+                X: (int)Math.Round(origin.X * scale),
+                Y: (int)Math.Round(origin.Y * scale),
+                Width: (int)Math.Round(target.ActualWidth * scale),
+                Height: (int)Math.Round(target.ActualHeight * scale));
+
+            if (_hostRectCache.TryGetValue(channelId, out var previous) && previous == rect)
+            {
+                continue;
+            }
+
+            _hostRectCache[channelId] = rect;
+            VM.SyncMstscaxBounds(channelId, hwnd,
+                rect.X, rect.Y, rect.Width, rect.Height, visible: true);
+        }
+    }
+
+    /// <summary>
+    /// 回到页面时每格各自做「模糊 → 清晰」渐变，全部结束后把画面交回宿主。
+    /// 缓存从 主视图模型中已核对连接身份的共享缓存 取 —— 页面重建后页面字段已经没了。
+    /// </summary>
+    private void BeginReturnTransitions(int pageGeneration)
+    {
+        var any = false;
+
+        foreach (var cell in _cells)
+        {
+            if (cell.Visibility != Visibility.Visible || !cell.IsMstscaxMode)
+            {
+                continue;
+            }
+
+            var channelId = cell.ChannelId;
+            if (channelId.Length == 0)
+            {
+                continue;
+            }
+
+            if (!VM.TryReadSurfaceFreeze(channelId, out var cache))
+            {
+                continue;
+            }
+
+            cell.ShowReturnTransition(cache);
+            any = true;
+        }
+
+        if (!any)
+        {
+            return;
+        }
+
+        // 过渡期间宿主保持隐藏（airspace：HWND 会盖住 XAML 帧）
+        _hostsFrozen = true;
+
+        _returnTimer?.Stop();
+        if (_returnTimer is not null && _returnTimerTick is not null)
+            _returnTimer.Tick -= _returnTimerTick;
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(840);
+        timer.IsRepeating = false;
+        Windows.Foundation.TypedEventHandler<Microsoft.UI.Dispatching.DispatcherQueueTimer, object> tick = null!;
+        tick = (sender, _) =>
+        {
+            sender.Stop();
+            sender.Tick -= tick;
+            if (!_pageAlive || pageGeneration != Volatile.Read(ref _pageGeneration) ||
+                !ReferenceEquals(sender, _returnTimer))
+                return;
+            _returnTimer = null;
+            _returnTimerTick = null;
+            _hostsFrozen = false;
+            UnfreezeHosts();
+        };
+        _returnTimer = timer;
+        _returnTimerTick = tick;
+        timer.Tick += tick;
+        timer.Start();
+    }
+
+    /// <summary>回来过渡的收尾定时器（保活，局部变量会被 GC）。</summary>
+    private DispatcherQueueTimer? _returnTimer;
+    private Windows.Foundation.TypedEventHandler<Microsoft.UI.Dispatching.DispatcherQueueTimer, object>? _returnTimerTick;
+
+    // ---------------- 画面缓存 + 拖动冻结 ----------------
+
+    /// <summary>
+    /// 每 750ms 给每格存一张 1/8 的静态帧。
+    ///
+    /// <para>为什么要缓存：拖动时如果现场抓帧，4 路要 100ms+，用户按下边框后要等一阵才看到东西。
+    /// 缓存好之后拖动首帧直接拿最近一张显示 —— 零延迟。代价是缓存最多 750ms 旧，
+    /// 但模糊帧本来就是过渡画面，看不出差别。</para>
+    /// </summary>
+    private void StartCacheTimer(int pageGeneration)
+    {
+        _cacheTimer?.Stop();
+        _cacheTimer = DispatcherQueue.CreateTimer();
+        _cacheTimer.Interval = TimeSpan.FromMilliseconds(750);
+        _cacheTimer.IsRepeating = true;
+        _cacheTimer.Tick += (_, _) =>
+        {
+            if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))
+                RefreshFreezeCache();
+        };
+        _cacheTimer.Start();
+    }
+
+    /// <summary>
+    /// 刷新一次缓存。
+    ///
+    /// <para>UI 线程抓图，后台缩放、模糊和编码。创建位图、发起解码及发布都显式投递到 UI 线程。</para>
+    ///
+    /// <para>为什么必须显式 enqueue：WinUI 3 桌面版的 <c>await Task.Run(...)</c> 续体
+    /// **不保证回到 UI 线程**（实测 <c>RPC_E_WRONG_THREAD / 0x8001010E</c>，
+    /// <c>DispatcherQueue.GetForCurrentThread() is null</c>）。<c>BitmapImage.SetSourceAsync</c>
+    /// 在非 UI 线程上必失败。</para>
+    /// </summary>
+    private void RefreshFreezeCache()
+    {
+        // 冻结期间宿主是藏着的，抓到的是黑底 —— 跳过，保住上一张好图。
+        // 弹窗期间同理：画面窗口已被闸门藏起来，这时候抓会把模糊底图刷成黑的。
+        if (!_pageAlive || !VM.IsMstscaxMode || _hostsFrozen || MstscaxVisibilityGate.IsSuspended)
+        {
+            return;
+        }
+
+        // 上一拍还没跑完就跳过这一拍（避免堆积）
+        if (Interlocked.CompareExchange(ref _cacheBusy, 1, 0) != 0)
+        {
+            return;
+        }
+
+        var attempt = new FreezeAttempt(Volatile.Read(ref _freezeCacheGeneration), Guid.NewGuid().ToString("N")[..12]);
+        Bitmap? screen = null;
+        var handedOff = false;
+        try
+        {
+            var cells = CollectCells(attempt);
+            if (cells.Count == 0) return;
+
+            // 两个矩形不是一回事，别混用：
+            //   Window  = 控件窗口的屏幕矩形（PrintWindow 抓的是这个尺寸，用来对齐）
+            //   Content = 其中「远端桌面内容」的那块（16:9 等比，裁帧用这个）
+            var bounds = Rectangle.Empty;
+            foreach (var cell in cells)
+            {
+                bounds = bounds.IsEmpty ? cell.Window : Rectangle.Union(bounds, cell.Window);
+            }
+
+            if (bounds.Width <= 0 || bounds.Height <= 0)
+            {
+                ReportFreezeFailure("prepare", attempt, new InvalidOperationException("缓存抓取区域无效。"));
+                return;
+            }
+
+            var dispatcher = DispatcherQueue;
+            screen = CaptureScreenSnapshot(bounds, cells, attempt);
+            EndFreezeFailure("prepare", attempt);
+            if (screen is null) return;
+
+            var captured = screen;
+            _ = Task.Run(() => ProcessFreezeFramesAsync(captured, bounds, cells, dispatcher, attempt));
+            handedOff = true;
+        }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.refresh-freeze-cach.4b73aec8", handledRoute: true);
+            ReportFreezeFailure("prepare", attempt, error);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                try { screen?.Dispose(); }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.refresh-freeze-cach.744a400d", handledRoute: true);
+                    ReportFreezeFailure("dispose-bitmap", attempt, error);
+                }
+                finally { Interlocked.Exchange(ref _cacheBusy, 0); }
             }
         }
-        finally { ConnectAllButton.IsEnabled = true; }
     }
-    private async void OnCellConnect(object? sender, string channelId) => await VM.ConnectChannelSurfaceAsync(channelId);
-    private async void OnCellDisconnect(object? sender, string channelId) => await VM.DisconnectAsync(channelId, XamlRoot);
-    private string DescribeChannelState(string channelId) => App.SurfaceCell.StateText(channelId);
-    private void OnCellPopOut(object? sender, string channelId) => VM.OpenWindow(channelId, false);
+
+    private async Task ProcessFreezeFramesAsync(Bitmap screen, Rectangle bounds, List<FreezeCell> cells,
+        DispatcherQueue dispatcher, FreezeAttempt attempt)
+    {
+        try
+        {
+            var encoded = new (byte[] Sharp, byte[] Blurred)?[cells.Count];
+            using (screen)
+            {
+                for (var i = 0; i < cells.Count; i++)
+                {
+                    if (attempt.Generation != Volatile.Read(ref _freezeCacheGeneration)) return;
+                    var cell = cells[i];
+                    var content = cell.Content;
+                    content.Offset(-bounds.X, -bounds.Y);
+                    try
+                    {
+                        encoded[i] = FreezeFrameEncoder.Encode(screen, content);
+                        if (encoded[i] is not null) EndFreezeFailure("encode", attempt, cell.Slot);
+                    }
+                    catch (Exception error) {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.process-freeze-fram.7c9c1e71", handledRoute: true);
+                        ReportFreezeFailure("encode", attempt, error, cell.Slot);
+                    }
+                }
+            }
+
+            for (var i = 0; i < encoded.Length; i++)
+            {
+                if (attempt.Generation != Volatile.Read(ref _freezeCacheGeneration)) return;
+                if (encoded[i] is not { } pair) continue;
+                var cell = cells[i];
+                var phase = "decode-sharp";
+                try
+                {
+                    var sharp = await DecodeFreezeImageAsync(pair.Sharp, dispatcher, attempt, cell.Slot).ConfigureAwait(false);
+                    EndFreezeFailure(phase, attempt, cell.Slot);
+                    phase = "decode-blurred";
+                    var blurred = await DecodeFreezeImageAsync(pair.Blurred, dispatcher, attempt, cell.Slot).ConfigureAwait(false);
+                    EndFreezeFailure(phase, attempt, cell.Slot);
+                    phase = "publish";
+                    var published = await DispatchFreezeCacheAsync(dispatcher, attempt, cell.Slot, () =>
+                    {
+                        if (!CanPublishFreezeFrame(attempt, cell)) return false;
+                        return VM.TryPublishSurfaceFreeze(cell.Capture, sharp, blurred);
+                    }).ConfigureAwait(false);
+                    if (published) EndFreezeFailure(phase, attempt, cell.Slot);
+                }
+                catch (FreezeDispatchException) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.forwarded.rdp-multi-view-page-xa.process-freeze-fram.0ae6dcfb", handledRoute: true);
+                    return;
+                }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.process-freeze-fram.8c032efe", handledRoute: true);
+                    ReportFreezeFailure(phase, attempt, error, cell.Slot);
+                }
+            }
+            EndFreezeFailure("process-frames", attempt);
+        }
+        catch (Exception error) {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.process-freeze-fram.72663ffe", handledRoute: true);
+            ReportFreezeFailure("process-frames", attempt, error);
+        }
+        finally { Interlocked.Exchange(ref _cacheBusy, 0); }
+    }
+
+    private bool CanPublishFreezeFrame(FreezeAttempt attempt, FreezeCell cell) =>
+        attempt.Generation == Volatile.Read(ref _freezeCacheGeneration) && _pageAlive && !_hostsFrozen && VM.IsMstscaxMode
+        && !MstscaxVisibilityGate.IsSuspended && cell.Cell.Visibility == Visibility.Visible && cell.Cell.IsMstscaxMode
+        && string.Equals(cell.Cell.ChannelId, cell.ChannelId, StringComparison.OrdinalIgnoreCase)
+        && ReferenceEquals(VM.GetMstscaxSurface(cell.ChannelId), cell.Surface) && cell.Surface.ControlHwnd == cell.ControlHwnd;
+
+    private void ReportFreezeFailure(string phase, FreezeAttempt attempt, Exception error, int? slot = null)
+    {
+        lock (_freezeCacheFailures)
+        {
+            var operation = "surface-freeze." + phase;
+            if (attempt.Generation != _freezeCacheGeneration)
+            {
+                FailureLog.Write(operation, error, attempt.Correlation, code: slot);
+                return;
+            }
+            if (!_freezeCacheFailures.TryGetValue((phase, slot), out var failure))
+            {
+                failure = new FailureLog.RepeatedFailure(operation, code: slot);
+                _freezeCacheFailures.Add((phase, slot), failure);
+            }
+            failure.Report(error, attempt.Correlation);
+        }
+    }
+
+    private void EndFreezeFailure(string phase, FreezeAttempt attempt, int? slot = null)
+    {
+        lock (_freezeCacheFailures)
+        {
+            if (attempt.Generation == _freezeCacheGeneration && _freezeCacheFailures.Remove((phase, slot), out var failure))
+                failure.End(recovered: true);
+        }
+    }
+
+    /// <summary>
+    /// 收集本次要处理的格：可见 + mstscax 模式 + 有通道 + 有画面。
+    ///
+    /// <para>返回两个矩形：<c>Window</c> = 控件窗口的屏幕矩形（PrintWindow 抓图对齐用），
+    /// <c>Content</c> = 其中远端桌面内容所占的等比子矩形（裁帧用）。</para>
+    /// </summary>
+    private List<FreezeCell> CollectCells(FreezeAttempt attempt)
+    {
+        var cells = new List<FreezeCell>(_cells.Count);
+
+        for (var i = 0; i < _cells.Count; i++)
+        {
+            var cell = _cells[i];
+            var slot = i + 1;
+            if (cell.Visibility != Visibility.Visible || !cell.IsMstscaxMode)
+            {
+                UpdateFreezeSlot(slot, IntPtr.Zero);
+                continue;
+            }
+
+            var channelId = cell.ChannelId;
+            if (channelId.Length == 0)
+            {
+                UpdateFreezeSlot(slot, IntPtr.Zero);
+                continue;
+            }
+
+            var capture = VM.BeginSurfaceFreezeCapture(channelId);
+            var surface = capture?.Source.Surface;
+            var controlHwnd = capture?.Source.ControlHwnd ?? IntPtr.Zero;
+            UpdateFreezeSlot(slot, controlHwnd);
+            if (capture is null || surface is null || surface.HostHwnd == IntPtr.Zero || controlHwnd == IntPtr.Zero)
+            {
+                continue;
+            }
+
+            // 只抓画面本身（控件窗口的屏幕矩形），不抓格子的留白和黑边。
+            if (!NativeMethods.GetWindowRect(controlHwnd, out var windowRect))
+            {
+                var error = Marshal.GetLastPInvokeError();
+                ReportFreezeFailure("get-window-rect", attempt, new Win32Exception(error), slot);
+                continue;
+            }
+            EndFreezeFailure("get-window-rect", attempt, slot);
+
+            var width = windowRect.Right - windowRect.Left;
+            var height = windowRect.Bottom - windowRect.Top;
+            if (width <= 0 || height <= 0)
+            {
+                continue;
+            }
+
+            // ⚠️ 控件窗口 ≠ 远端桌面内容：mstscax 的 SmartSizing 会把远端桌面按**原比例**
+            // 缩放后**居中**放进控件，控件多出来的部分是控件自己画的黑色边条。
+            // 直接把整个控件矩形抓下来，缓存帧的宽高比就成了「格子比例」——
+            // 回到别的格子（换主 / 换布局）时再怎么设 Stretch 都对不上，看着就是被拉伸铺满。
+            // 这里按远端桌面比例把内容区裁出来，缓存帧从此恒为 16:9（或该分辩率本身的比），
+            // 显示端 Uniform 就能原样等比摆回去，黑边由黑底锚点补 —— 和实时画面完全一致。
+            var content = FitContentRect(windowRect.Left, windowRect.Top, width, height,
+                surface.DesktopWidth, surface.DesktopHeight);
+            if (content.Width < 8 || content.Height < 8)
+            {
+                continue;
+            }
+
+            var window = new Rectangle(windowRect.Left, windowRect.Top, width, height);
+            cells.Add(new FreezeCell(slot, cell, channelId, surface, controlHwnd, content, window, capture));
+        }
+
+        return cells;
+    }
+
+    private void UpdateFreezeSlot(int slot, IntPtr controlHwnd)
+    {
+        if (_freezeCacheWindowBySlot.GetValueOrDefault(slot) == controlHwnd) return;
+        _freezeCacheWindowBySlot[slot] = controlHwnd;
+        lock (_freezeCacheFailures)
+        {
+            foreach (var key in _freezeCacheFailures.Keys.Where(key => key.Slot == slot).ToArray())
+            {
+                _freezeCacheFailures[key].End(recovered: false);
+                _freezeCacheFailures.Remove(key);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 在 widget 矩形里算出「远端桌面内容」所占的子矩形（居中、等比）。
+    ///
+    /// <para>mstscax 的 SmartSizing 语义：把远端桌面（<paramref name="desktopWidth"/>×
+    /// <paramref name="desktopHeight"/>）按原比例缩放到能放进控件，居中，四周留黑。
+    /// 所以内容区就是控件矩形里最大的那个同比例居中矩形。</para>
+    ///
+    /// <para>远端分辨率缺失（0）时退回整个矩形 —— 宁可按格子比例抓，也别返回空。</para>
+    /// </summary>
+    private static Rectangle FitContentRect(int x, int y, int width, int height, int desktopWidth, int desktopHeight)
+    {
+        if (desktopWidth <= 0 || desktopHeight <= 0)
+        {
+            return new Rectangle(x, y, width, height);
+        }
+
+        var aspect = (double)desktopWidth / desktopHeight;
+        var contentWidth = width;
+        var contentHeight = (int)Math.Round(width / aspect);
+        if (contentHeight > height)
+        {
+            contentHeight = height;
+            contentWidth = (int)Math.Round(height * aspect);
+        }
+
+        if (contentWidth <= 0 || contentHeight <= 0)
+        {
+            return new Rectangle(x, y, width, height);
+        }
+
+        return new Rectangle(
+            x + (width - contentWidth) / 2,
+            y + (height - contentHeight) / 2,
+            contentWidth,
+            contentHeight);
+    }
+
+    /// <summary>某一格尺寸变了 → 进入拖动冻结（用缓存帧顶住，零延迟）。</summary>
+    private void OnHostSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (!_pageAlive || !VM.IsMstscaxMode)
+        {
+            return;
+        }
+
+        if (!_hostsFrozen)
+        {
+            FreezeWithCache();
+        }
+    }
+
+    /// <summary>
+    /// 进入冻结：立刻藏宿主 + 显示缓存帧。两者都是同步操作，按下边框那一刻就生效。
+    /// 没缓存过的格留黑底（等价于 letterbox）。
+    /// </summary>
+    private void FreezeWithCache()
+    {
+        FreezeWithCache(blurFreeze: false);
+    }
+
+    /// <summary>
+    /// 进入冻结：藏宿主 + 显示缓存帧。
+    ///
+    /// <para><paramref name="blurFreeze"/>=true 用于「换主 / 换布局」：只铺模糊帧、不播
+    /// 清晰→模糊的 280ms 过渡。换主动画自己也 280ms，两者叠在一起会变成
+    /// 「画面一边缩放一边变糊」，也就是用户说的「画面跟着动画跑」。</para>
+    ///
+    /// <para><paramref name="blurFreeze"/>=false 用于拖动分隔条 / 交换槽位这类手势：
+    /// 那里需要「拖着慢慢变糊」的手感。</para>
+    /// </summary>
+    private void FreezeWithCache(bool blurFreeze)
+    {
+        _hostsFrozen = true;
+
+        // 手势冻结的「松手就解冻」守望要停掉：换主时它会第一拍就看到左键已松开，
+        // 当场解冻，把宿主放回动画中途的位置。
+        if (blurFreeze)
+        {
+            _keyWatcher?.Stop();
+        }
+
+        foreach (var cell in _cells)
+        {
+            if (cell.Visibility != Visibility.Visible || !cell.IsMstscaxMode)
+            {
+                continue;
+            }
+
+            var channelId = cell.ChannelId;
+            if (channelId.Length == 0)
+            {
+                continue;
+            }
+
+            if (VM.TryReadSurfaceFreeze(channelId, out var frame))
+            {
+                if (blurFreeze)
+                    cell.ShowBlurFreeze(frame);
+                else
+                    cell.ShowFreezeTransition(frame);
+            }
+            else if (blurFreeze)
+                cell.ShowBlurFreeze(null);
+
+            HideMstscaxHost(channelId);
+        }
+
+        // ⚠️ 手势冻结才起「松手就解冻」的守望。
+        //
+        // 换主/换布局是程序主动的重排，与鼠标按键毫无关系：那个 60ms 计时器
+        // 第一拍就会看到左键已松开（点按钮/按 Ctrl+方向键之后），当场解冻 ——
+        // 于是宿主动画中途就跳位，两层错位，正是「画面跟着动画跑」的现场。
+        // 这条路径的冻结只由动画的 Completed 解除。
+        if (!blurFreeze)
+        {
+            StartKeyWatcher();
+        }
+    }
+
+    /// <summary>退出冻结：撤掉静态帧，宿主摆回锚点。</summary>
+    private void UnfreezeHosts()
+    {
+        if (!_hostsFrozen)
+        {
+            return;
+        }
+
+        _hostsFrozen = false;
+
+        foreach (var cell in _cells)
+        {
+            cell.HideFreezeFrame();
+        }
+
+        _hostRectCache.Clear();
+
+        foreach (var cell in _cells)
+        {
+            if (cell.Visibility != Visibility.Visible || !cell.IsMstscaxMode)
+            {
+                continue;
+            }
+
+            if (cell.ChannelId.Length > 0)
+            {
+                PlaceMstscaxHost(cell, cell.ChannelId);
+            }
+        }
+    }
+
+    /// <summary>盯着鼠标左键：松开才解冻。8 秒兜底防止一直冻着。</summary>
+    private void StartKeyWatcher()
+    {
+        _keyWatcher ??= DispatcherQueue.CreateTimer();
+        _keyWatcher.Stop();
+        _keyWatcher.Interval = TimeSpan.FromMilliseconds(60);
+        _keyWatcher.IsRepeating = true;
+        _keyWatcher.Tick -= OnKeyWatchTick;
+        _keyWatcher.Tick += OnKeyWatchTick;
+        _freezeWatchStart = Environment.TickCount64;
+        _keyWatcher.Start();
+    }
+
+    private void OnKeyWatchTick(DispatcherQueueTimer sender, object args)
+    {
+        if (!_pageAlive || !ReferenceEquals(sender, _keyWatcher))
+        {
+            sender.Stop();
+            return;
+        }
+
+        var stillDown = (GetAsyncKeyState(VkLeftButton) & 0x8000) != 0;
+        if (stillDown && Environment.TickCount64 - _freezeWatchStart < 8000)
+        {
+            return;
+        }
+
+        sender.Stop();
+        UnfreezeHosts();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
+
+    private const int VkLeftButton = 0x01;
+
+    /// <summary>
+    /// 抓屏幕上的一块区域成一张**独立**位图（调用方负责 Dispose）。
+    /// 给后台线程用时必须走这个，不能复用缓冲。
+    /// </summary>
+    private Bitmap? CaptureScreenSnapshot(Rectangle bounds, List<FreezeCell> cells, FreezeAttempt attempt)
+    {
+        Bitmap? bitmap = null;
+        var phase = "screen-copy";
+        try
+        {
+            bitmap = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format32bppArgb);
+            using (var graphics = Graphics.FromImage(bitmap))
+            {
+                graphics.CopyFromScreen(bounds.X, bounds.Y, 0, 0,
+                    new Size(bounds.Width, bounds.Height), CopyPixelOperation.SourceCopy);
+                EndFreezeFailure(phase, attempt);
+
+                // PrintWindow 取得窗口自身的画面。空白、尺寸变化或失败时沿用屏幕像素。
+                foreach (var cell in cells)
+                {
+                    var cellPhase = "window-copy";
+                    try
+                    {
+                        using var direct = MstscaxFrameProbe.CaptureWindowContentChecked(cell.ControlHwnd);
+                        EndFreezeFailure(cellPhase, attempt, cell.Slot);
+                        if (direct is null) continue;
+
+                        var local = cell.Window;
+                        local.Offset(-bounds.X, -bounds.Y);
+                        if (Math.Abs(direct.Width - local.Width) > 4 || Math.Abs(direct.Height - local.Height) > 4) continue;
+                        cellPhase = "window-overlay";
+                        graphics.DrawImage(direct, local);
+                        EndFreezeFailure(cellPhase, attempt, cell.Slot);
+                    }
+                    catch (Exception error) {
+                        if (FailureLog.HandledRouteTraceEnabled)
+                            FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.capture-screen-snap.019743fd", handledRoute: true);
+                        ReportFreezeFailure(cellPhase, attempt, error, cell.Slot);
+                    }
+                }
+                phase = "release-graphics";
+            }
+            EndFreezeFailure(phase, attempt);
+            return bitmap;
+        }
+        catch (Exception error)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.capture-screen-snap.4305095d", handledRoute: true);
+            ReportFreezeFailure(phase, attempt, error);
+            try { bitmap?.Dispose(); }
+            catch (Exception disposeError) {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.delegated.rdp-multi-view-page-xa.capture-screen-snap.550f3298", handledRoute: true);
+                ReportFreezeFailure("dispose-bitmap", attempt, disposeError);
+            }
+            return null;
+        }
+    }
+
+    private sealed class FreezeDispatchException() : InvalidOperationException("静止帧缓存的 UI 操作已结束。") { }
+
+    private Task<T> DispatchFreezeCacheAsync<T>(DispatcherQueue dispatcher, FreezeAttempt attempt, int slot, Func<T> action)
+    {
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!dispatcher.TryEnqueue(() =>
+            {
+                try
+                {
+                    if (attempt.Generation != Volatile.Read(ref _freezeCacheGeneration) || !_pageAlive)
+                    {
+                        completion.TrySetException(new FreezeDispatchException());
+                        return;
+                    }
+                    EndFreezeFailure("ui-dispatch", attempt, slot);
+                    completion.TrySetResult(action());
+                }
+                catch (Exception error) {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.forwarded.rdp-multi-view-page-xa.dispatch-freeze-cac.be7e359d", handledRoute: true);
+                    completion.TrySetException(error);
+                }
+            }))
+        {
+            var rejected = new FreezeDispatchException();
+            ReportFreezeFailure("ui-dispatch", attempt, rejected, slot);
+            completion.TrySetException(rejected);
+        }
+        return completion.Task;
+    }
+
+    /// <summary>后台写内存流，在 UI 线程创建 XAML 位图并发起解码。</summary>
+    private async Task<BitmapImage> DecodeFreezeImageAsync(byte[] png, DispatcherQueue dispatcher, FreezeAttempt attempt, int slot)
+    {
+        using var stream = new InMemoryRandomAccessStream();
+        using (var writer = new DataWriter(stream))
+        {
+            writer.WriteBytes(png);
+            var written = await writer.StoreAsync();
+            if (written != png.Length || !await writer.FlushAsync())
+                throw new IOException("静止帧内存流未完整写入。");
+            writer.DetachStream();
+        }
+
+        stream.Seek(0);
+        var decoding = await DispatchFreezeCacheAsync(dispatcher, attempt, slot, () =>
+        {
+            var image = new BitmapImage();
+            return (Image: image, Action: image.SetSourceAsync(stream));
+        }).ConfigureAwait(false);
+        await decoding.Action;
+        return decoding.Image;
+    }
+
+    /// <summary>把某路的宿主藏起来（翻页 / 离开页面 / 切回 FreeRDP 后端时）。</summary>
+    private void HideMstscaxHost(string channelId)
+    {
+        if (channelId.Length == 0)
+        {
+            return;
+        }
+
+        VM.SetMstscaxBounds(channelId, HostHwnd, 0, 0, 0, 0, visible: false);
+    }
+
+    /// <summary>
+    /// 格子顶条的状态文字：**画面（RDP）状态 + 目标机会话代理状态**。
+    ///
+    /// <para>两者分开看很重要：画面连着但代理没起（连的是上次残留的会话）、
+    /// 代理在跑但画面没连（可以连），是两种完全不同的处境。</para>
+    /// </summary>
+    private string DescribeChannelState(string channelId)
+    {
+        var rdp = VM.DescribeMstscaxConnection(channelId);
+
+        var agent = VM.IsChannelAgentOnline(channelId) switch
+        {
+            true => "代理在线",
+            false => "代理离线",
+            _ => "代理…",
+        };
+
+        return $"{rdp} · {agent}";
+    }
+
+    /// <summary>「弹出窗口」：把这路画面交到一个普通独立窗口，用户自己并排摆放。</summary>
+    private void OnCellPopOut(object? sender, string channelId)
+    {
+        if (VM.IsMstscaxCaptureMode && sender is RdpSurfaceCell cell)
+        {
+            MstscaxCaptureWindow.Show(channelId, cell.CaptureView, fullScreen: false, OnSurfaceRefreshRequested);
+            return;
+        }
+        SurfacePopOut.Open(VM, channelId, Volatile.Read(ref _pageGeneration),
+            generation => _pageAlive && generation == Volatile.Read(ref _pageGeneration), LayoutSurfaces);
+    }
 }

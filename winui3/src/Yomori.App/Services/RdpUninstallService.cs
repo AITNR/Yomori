@@ -9,15 +9,9 @@ using Yomori.Models;
 
 namespace Yomori.Services;
 
-// Kept inside the Host. No path, tool choice or installation record comes from the caller.
-internal sealed record RdpBundledUninstallTarget(string Generation, string InstallationId, string DllSha256,
-    string ManifestSha256, string InstallDirectory, string ImagePath, RdpServiceState ServiceState, uint ServiceProcessId);
-
 /// <summary>卸载请求。</summary>
 public sealed class RdpUninstallRequest
 {
-    internal RdpBundledUninstallTarget? ExpectedBundledTarget { get; init; }
-
     /// <summary>用户同意从上游获取用于旧版部署的卸载器。</summary>
     public bool AllowDownload { get; init; }
 
@@ -48,44 +42,6 @@ public static class RdpUninstallService
     private static readonly TimeSpan LockTimeout = TimeSpan.FromSeconds(2);
     private const int TotalSteps = 6;
 
-    internal static RdpBundledUninstallTarget InspectBundledTarget(RdpUnlockSnapshot snapshot,
-        string? ownTransaction = null)
-    {
-        if (!snapshot.IsElevated || snapshot.WrapperState != RdpWrapperState.Installed ||
-            snapshot.ServiceState is not (RdpServiceState.Running or RdpServiceState.Stopped) ||
-            string.IsNullOrWhiteSpace(snapshot.ImagePath) || !Version.TryParse(snapshot.TermsrvVersion, out var version) ||
-            version.Revision < 0 || !RdpBundledWrapper.IsManagedPath(snapshot.ServiceDllPath) ||
-            RdpSystemIntegrity.Check() is { IsStripped: true } or { HasUnreadableSignal: true })
-            throw new InvalidOperationException();
-
-        // A paired UI may confirm one installation only. Stale recovery could silently
-        // change another installation under that confirmation, so defer it to repair.
-        var catalog = RdpTransactionStore.ReadCatalog();
-        if (catalog.EnumerationError != null || catalog.Failed != 0 || catalog.Items.Any(i =>
-            i.Id != ownTransaction && i.Status is RdpTransactionStatus.Running or RdpTransactionStatus.CompensationFailed))
-            throw new InvalidOperationException();
-
-        var installation = RdpBundledWrapper.FindInstallation(snapshot.ServiceDllPath);
-        if (installation is not { InstalledByUs: true, BackupAclVerified: true, LedgerIncomplete: false,
-                Status: RdpTransactionStatus.Completed, FinishedAt: not null, ServiceTouched: true } ||
-            installation.Registry.Count == 0 || installation.Registry.Any(delta =>
-                !RdpRegistryService.IsAllowed(delta.Before.KeyPath, delta.Before.Name) ||
-                delta.Before.KeyPath != delta.After.KeyPath || delta.Before.Name != delta.After.Name) ||
-            !string.Equals(RdpBundledWrapper.ReadPackage().DllSha256, installation.BundledDllSha256,
-                StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException();
-        var dll = RdpBundledWrapper.VerifyInstalledDll(installation);
-        if (File.GetAttributes(dll).HasFlag(FileAttributes.ReparsePoint) ||
-            File.Exists(snapshot.IniPath) && File.GetAttributes(snapshot.IniPath).HasFlag(FileAttributes.ReparsePoint))
-            throw new InvalidOperationException();
-
-        var manifest = Path.Combine(RdpTransactionStore.DirectoryFor(installation.Id), RdpTransactionStore.ManifestFileName);
-        var digest = RdpTransactionStore.Sha256File(manifest);
-        if (digest.Length != 64) throw new InvalidOperationException();
-        return new(snapshot.TermsrvVersion + ":" + installation.Id, installation.Id,
-            installation.BundledDllSha256, digest, snapshot.InstallDirectory, snapshot.ImagePath,
-            snapshot.ServiceState, snapshot.ServiceProcessId);
-    }
-
     public static Task<RdpOperationResult> UninstallAsync(
         RdpUninstallRequest request,
         UpdateNetworkSettings network,
@@ -114,23 +70,6 @@ public static class RdpUninstallService
             if (!before.IsElevated)
             {
                 return Fail(steps, "卸载需要管理员权限。", "", before);
-            }
-
-            // Revalidate inside the system-wide lease, before recovery, backups or tool lookup.
-            // Only the bundled restore path is reachable here, even after replacement.
-            if (request.ExpectedBundledTarget is { } expected)
-            {
-                try
-                {
-                    if (request.AllowDownload || request.AllowMismatchedUninstaller || InspectBundledTarget(before) != expected)
-                        return Fail(steps, "安装或系统版本已变化，请重新检测。", "", before);
-                }
-                catch
-                {
-                    FailureLog.Write("rdp-uninstall.bundled-precheck", localOnly: true);
-                    return Fail(steps, "无法核实随包组件或事务记录。", "", before);
-                }
-                return UninstallBundled(before, steps, progress, cancellationToken, lease?.DiagnosticId, expected);
             }
 
             // 半截事务：能结案就结案（原因见 RdpUnlockService.ResolveStaleTransactions）
@@ -460,17 +399,13 @@ public static class RdpUninstallService
     }
 
     private static RdpOperationResult UninstallBundled(RdpUnlockSnapshot before, List<RdpStepRecord> steps,
-        IProgress<RdpProgressInfo>? progress, CancellationToken token, string? diagnosticId,
-        RdpBundledUninstallTarget? expected = null)
+        IProgress<RdpProgressInfo>? progress, CancellationToken token, string? diagnosticId)
     {
         RdpTransactionManifest? transaction = null;
         var restoreStarted = false;
         try
         {
             token.ThrowIfCancellationRequested();
-            // Keep the confirmed baseline immutable while it is copied into the rollback journal.
-            using var baseline = expected == null ? null : File.OpenRead(Path.Combine(
-                RdpTransactionStore.DirectoryFor(expected.InstallationId), RdpTransactionStore.ManifestFileName));
             var installation = RdpBundledWrapper.FindInstallation(before.ServiceDllPath);
             transaction = RdpTransactionStore.Begin(RdpTransactionKind.Uninstall, diagnosticId);
             if (!transaction.BackupAclVerified)
@@ -502,8 +437,6 @@ public static class RdpUninstallService
             }
 
             Report(progress, 3, "还原原有远程桌面服务");
-            if (expected != null && InspectBundledTarget(RdpReadOnlyDetector.Detect(), transaction.Id) != expected)
-                throw new InvalidOperationException("系统版本或卸载目标在备份期间发生变化。");
             restoreStarted = true;
             var restored = RdpBundledWrapper.Restore(transaction);
             var final = RdpReadOnlyDetector.Detect();

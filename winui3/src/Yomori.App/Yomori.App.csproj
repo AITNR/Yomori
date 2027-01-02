@@ -34,56 +34,11 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- 用自己的 Main（Program.cs）：XAML 初始化失败时也能先落日志 -->
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
-    <!-- Enables the local opt-in UI only. Host authorization and Bridge readiness are checked separately. -->
-    <YomoriWebObservationVerified Condition="'$(YomoriWebObservationVerified)' == ''">false</YomoriWebObservationVerified>
-    <YomoriWebInputVerified Condition="'$(YomoriWebInputVerified)' == ''">false</YomoriWebInputVerified>
-    <DefineConstants Condition="'$(YomoriWebObservationVerified)' == 'true'">$(DefineConstants);YOMORI_WEB_OBSERVATION_VERIFIED</DefineConstants>
-    <DefineConstants Condition="'$(YomoriWebObservationVerified)' == 'true' and '$(YomoriWebInputVerified)' == 'true'">$(DefineConstants);YOMORI_WEB_INPUT_VERIFIED</DefineConstants>
   </PropertyGroup>
-
-  <Target Name="ValidateWebVerificationProperties" BeforeTargets="CoreCompile">
-    <Error Condition="'$(YomoriWebObservationVerified)' != 'true' and '$(YomoriWebObservationVerified)' != 'false'"
-           Text="YomoriWebObservationVerified must be explicitly true or false." />
-    <Error Condition="'$(YomoriWebInputVerified)' != 'true' and '$(YomoriWebInputVerified)' != 'false'"
-           Text="YomoriWebInputVerified must be explicitly true or false." />
-    <Error Condition="'$(YomoriWebInputVerified)' == 'true' and '$(YomoriWebObservationVerified)' != 'true'"
-           Text="YomoriWebInputVerified=true requires YomoriWebObservationVerified=true." />
-  </Target>
 
   <ItemGroup>
     <ProjectReference Include="../Yomori.Shared.Windows/Yomori.Shared.Windows.csproj" />
-    <ProjectReference Include="../Yomori.Lan/Yomori.Lan.csproj" />
     <Compile Remove="Models/RdpModels.cs" />
-    <!-- 账户和事务类型由 Shared.Windows 统一编译。 -->
-    <Compile Remove="Models/RdpAccountModels.cs" />
-    <Compile Remove="Models/RdpAccelerationSettings.cs" />
-    <Compile Remove="Models/RdpReleaseModels.cs" />
-    <Compile Remove="Models/RdpTransactionModels.cs" />
-    <Compile Remove="Models/RdpUnlockModels.cs" />
-    <Compile Remove="Services/LocalGroupMembershipService.cs" />
-    <Compile Remove="Services/LocalUserAccountService.cs" />
-    <Compile Remove="Services/LocalUserPasswordPolicy.cs" />
-    <Compile Remove="Services/LocalUserVisibility.cs" />
-    <Compile Remove="Services/MonitoredProcess.cs" />
-    <Compile Remove="Services/ProcessHelper.cs" />
-    <Compile Remove="Services/RdpAcceleration.cs" />
-    <Compile Remove="Services/RdpBundledWrapper.cs" />
-    <Compile Remove="Services/RdpReadOnlyDetector.cs" />
-    <Compile Remove="Services/RdpRegistryService.cs" />
-    <Compile Remove="Services/RdpServiceControl.cs" />
-    <Compile Remove="Services/RdpToolProcessTree.cs" />
-    <Compile Remove="Services/RdpToolRunner.cs" />
-    <Compile Remove="Services/RdpTransactionStore.cs" />
-    <!-- 以下操作仅由 Host 执行，节点选择器的探测逻辑仍在 App。 -->
-    <Compile Remove="Services/LocalUserDirectory.cs" />
-    <Compile Remove="Models/RdpIniMerge.cs" />
-    <Compile Remove="Services/RdpOperationLock.cs" />
-    <Compile Remove="Services/RdpReleaseResolver.cs" />
-    <Compile Remove="Services/RdpSystemIntegrity.cs" />
-    <Compile Remove="Services/RdpToolDownloader.cs" />
-    <Compile Remove="Services/RdpToolHashes.cs" />
-    <Compile Remove="Services/RdpUninstallService.cs" />
-    <Compile Remove="Services/RdpUnlockService.cs" />
     <Compile Remove="Models/RdpChannel.cs" />
     <Compile Remove="Models/RdpChannelPaths.cs" />
     <Compile Remove="Services/RuntimeStatsManager.cs" />
@@ -111,8 +66,6 @@
     <Compile Remove="Models/TaskStallGuard.cs" />
     <Compile Remove="Models/AgentVersionInfo.cs" />
     <Compile Remove="Services/SkySampleGate.cs" />
-    <Compile Remove="Services/SkyReceipt.cs" />
-    <Compile Remove="Services/CodexRpc.cs" />
     <Compile Remove="Services/CodexObservationGuard.cs" />
     <Compile Remove="Models/CalendarPlan.cs" />
     <Compile Remove="Models/DailyOrchestration.cs" />
@@ -128,7 +81,6 @@
     <Compile Remove="Helpers/ObservableObject.cs" />
     <Compile Remove="Helpers/KeywordHelper.cs" />
     <Compile Remove="Services/FailureLog.cs" />
-    <Compile Remove="Services/WorkingSetTrimmer.cs" />
     <Compile Remove="Models/AppNotification.cs" />
     <Compile Remove="Services/ArtifactFileWriter.cs" />
     <Compile Remove="Services/NotificationCenter.cs" />
@@ -217,19 +169,14 @@
     <Compile Remove="Services/UpdateService.cs" />
     <Compile Remove="Services/ScriptSetup.cs" />
     <Compile Remove="Services/GitHubTokenStore.cs" />
-    <Compile Remove="Services/GitHubTokenProbe.cs" />
     <Compile Remove="Services/UpdateProxySecretStore.cs" />
     <Compile Remove="Services/MirrorChyanUpdate.cs" />
     <Compile Remove="Services/ScriptAdaptationPackage.cs" />
-    <Compile Remove="Services/ScriptAdaptationIconPackage.cs" />
-    <Compile Remove="Services/ScriptAdaptationUpdates.cs" />
     <Compile Remove="Services/GitHubTokenFormat.cs" />
     <Compile Remove="Services/CommandLine.cs" />
     <Compile Remove="Services/LocalMcpAccess.cs" />
     <Compile Remove="Services/InitWizardState.cs" />
     <Compile Remove="Services/CalendarStore.cs" />
-    <Compile Remove="Services/OrchestrationBackup.cs" />
-    <Compile Remove="Services/ProcessAudioMute.cs" />
     <Compile Remove="Services/CalendarCoordinator.cs" />
     <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />
     <Compile Remove="Application/Scheduling/CalendarScheduler.cs" />
@@ -250,7 +197,7 @@
     <PackageReference Include="CommunityToolkit.WinUI.Controls.Segmented" Version="8.2.251219" />
     <PackageReference Include="Markdig" Version="1.6.0" />
     <!-- 仅用于超时现场截图（全屏抓图） -->
-    <PackageReference Include="System.Drawing.Common" Version="8.0.34" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
     <!-- .NET 8 默认不含 GBK(936) 等代码页编码，读 netsh / cmdkey 等原生工具的 GBK 输出要靠它提供的 CodePagesEncodingProvider -->
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
@@ -272,8 +219,11 @@
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 桌面端和整包中的单文件 Host 共用根目录组件。校验清单随 RdpBundledWrapper 嵌入 Shared.Windows。 -->
+  <!-- 构建工作流先验证此组件清单。运行时以程序集内的摘要校验部署源。 -->
   <ItemGroup>
+    <EmbeddedResource Include="$(RdpWrapperPackageDir)/manifest.json"
+                      Condition="'$(RdpWrapperPackageDir)' != ''"
+                      LogicalName="Yomori.RdpWrapper.manifest.json" />
     <Content Include="$(RdpWrapperPackageDir)/rdpwrap.dll;$(RdpWrapperPackageDir)/rdpwrap.ini;$(RdpWrapperPackageDir)/LICENSE.txt;$(RdpWrapperPackageDir)/manifest.json"
              Condition="'$(RdpWrapperPackageDir)' != ''"
              Link="rdp-wrapper/%(Filename)%(Extension)"
@@ -290,8 +240,6 @@
   <!-- Presets and GPU model resources are embedded with their readers in Shared.Windows. -->
   <ItemGroup>
     <AssemblyMetadata Include="SkydivePeerHash" Value="$(YOMORI_SKY_PEER_SHA256)" />
-    <AssemblyMetadata Include="YomoriWebObservationVerified" Value="$(YomoriWebObservationVerified)" />
-    <AssemblyMetadata Include="YomoriWebInputVerified" Value="$(YomoriWebInputVerified)" />
     <AssemblyMetadata Include="SkydiveNativeHash" Value="$(YOMORI_SKY_NATIVE_SHA256)" />
     <AssemblyMetadata Include="YomoriAdaptationPublicKey" Value="$(YomoriAdaptationPublicKey)"
                       Condition="'$(YomoriAdaptationPublicKey)' != ''" />

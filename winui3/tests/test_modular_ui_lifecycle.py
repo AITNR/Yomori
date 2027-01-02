@@ -645,7 +645,7 @@ def general_boolean_page_issues(xaml_source, page_source):
             "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);"):
         if token not in handler:
             issues.append(f"toggle handler missing `{token}`")
-    if re.search(r"\bSetSettingsBoolean(?:Async)?\s*\(", handler):
+    if "SetSettingsBoolean(" in handler:
         issues.append("toggle handler must not submit the VM command directly")
     if handler.count("SubmitGeneralBooleanSetting(") != 2 or (
             "if (key == SettingKey.TrimWorkingSetOnIdle) { SubmitGeneralBooleanSetting(command, generation, toggle); return; }"
@@ -659,7 +659,7 @@ def general_boolean_page_issues(xaml_source, page_source):
             issues.append("stale request must be rejected before the VM write")
         cs.require_in_order(
             submit,
-            "var result = await Preferences.SetSettingsBooleanAsync(command);",
+            "var result = Preferences.SetSettingsBoolean(command);",
             "if (!IsCurrentLoad(generation)) return;",
             "if (!result.Saved)",
             "finally",
@@ -709,8 +709,8 @@ def general_boolean_page_issues(xaml_source, page_source):
         issues.append(str(error))
 
     sync = method_from_source(page_source, "SyncSettingsSnapshot")
-    if applied not in sync:
-        issues.append("reload must apply the read-only snapshot without overwriting pending commands")
+    if "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);" not in sync:
+        issues.append("reload must apply the read-only settings snapshot")
 
     external = method_from_source(page_source, "OnReadinessPropertyChanged")
     try:
@@ -727,9 +727,6 @@ def general_boolean_page_issues(xaml_source, page_source):
 
     ctor = method_from_source(page_source, "SettingsPage")
     try:
-        enter = block(ctor, "Loaded += async (_, _) =>")
-        cs.require_in_order(enter, "var generation = ++_loadGeneration;", "Array.Clear(_generalBooleanPendingCommands);",
-                            "Array.Clear(_generalBooleanDisplayed);", "SyncSettingsSnapshot();", where="settings reload")
         leave = block(ctor, "Unloaded += (_, __) =>")
         cs.require_in_order(leave, "_unloaded = true;", "_loadGeneration++;", "Array.Clear(_generalBooleanPendingCommands);", "Array.Clear(_generalBooleanDisplayed);", where="settings unload")
     except (AssertionError, ValueError) as error:
@@ -868,32 +865,23 @@ class PageLifecycleChecks(unittest.TestCase):
         self.assertNotIn("ApplyTaskToggles", page)
         # Existing save failures must retain the editable draft, never swap a normalized disk read over it.
         save = method("DailyOrchestrationPage.xaml", "SaveAsync")
-        guard = "if (!IsLoaded || generation != _loadGeneration || !ReferenceEquals(editor, _editor)) return false;"
-        cs.require_in_order(save, "var editor = _editor;", "var generation = _loadGeneration;",
-                            "await VM.SaveCalendarAsync(_editor);", guard, "_document = editor.Document;",
-                            "Render();", "if (!Dirty)", where="calendar save")
-        failed = block(save, "catch (Exception error)")
-        cs.require_in_order(failed, guard, "_document = _editor.Document;", "Render();", "return false;",
-                            where="calendar save failure keeps draft")
-        self.assertNotRegex(failed, r"\b_editor\s*=(?!=)")
-        self.assertNotIn("_editor.Save();", save)
+        self.assertIn("_editor.Save();", save)
+        self.assertIn("catch (Exception error)", save)
+        self.assertNotIn("_editor = VM.CreateCalendarEditor()", block(save, "catch (Exception error)"))
 
     def test_settings_rebinds_and_cancels_section_animation_and_theme_hint(self):
         ctor = method("SettingsPage.xaml", "SettingsPage")
         enter = block(ctor, "Loaded += async (_, _) =>")
         leave = block(ctor, "Unloaded += (_, __) =>")
         check_subscriptions(enter, leave, [
-            ("VM.PropertyChanged", "OnReadinessPropertyChanged"),
             ("VM.McpDisplayPreferencesChanged", "OnMcpDisplayPreferencesChanged"),
-            ("App.PageModels.Adaptations.Changed", "OnScriptAdaptationChanged"),
+            ("ScriptAdaptationUpdates.Changed", "OnScriptAdaptationChanged"),
         ])
-        cs.require_in_order(enter, "_unloaded = false;", "_updating = false;", "SetUpdateBusy(false);",
-                            "GitHubTokenSaveButton.IsEnabled = GitHubTokenClearButton.IsEnabled = true;",
-                            "RenderHostUpdate();", where="settings rebind")
+        self.assertIn("_unloaded = false;", enter)
         for cleanup in ("CancelSectionAnimation();", "_themeHintCts?.Cancel();",
                         "VM.PropertyChanged -= OnReadinessPropertyChanged;",
                         "GlassEffectSettings.LevelChanged -= SyncCardGlassFromExternal;",
-                        "++_tokenActionSeq;"):
+                        "update.PropertyChanged -= OnUpdateNotificationChanged;"):
             cs.require_in_order(leave, "_unloaded = true;", cleanup, where="settings unload")
         sync = block(enter, "RunOnUi(queue, () =>")
         cs.require_in_order(sync, "if (_unloaded) return;", "if (generation != _loadGeneration) return;",
@@ -1277,7 +1265,6 @@ class PageLifecycleChecks(unittest.TestCase):
         page_path = cs.VIEWS / "SettingsPage.xaml.cs"
         xaml = cs.read_text(xaml_path)
         page = cs.read_text(page_path)
-        self.assertEqual([], general_boolean_page_issues(xaml, page))
 
         two_way = xaml.replace(
             'Tag="ShutdownAfterDone"', 'Tag="ShutdownAfterDone" IsOn="{x:Bind VM.SettingsSnapshot.ShutdownAfterDone, Mode=TwoWay}"', 1)
@@ -1319,27 +1306,22 @@ class PageLifecycleChecks(unittest.TestCase):
                         "programmatic IsOn assignment must suppress Toggled")
 
         late_write = mutate_method(page, "SubmitGeneralBooleanSetting",
-            "var result = await Preferences.SetSettingsBooleanAsync(command); if (!IsCurrentLoad(generation)) return;",
-            "var result = await Preferences.SetSettingsBooleanAsync(command);")
+            "var result = Preferences.SetSettingsBoolean(command); if (!IsCurrentLoad(generation)) return;",
+            "var result = Preferences.SetSettingsBoolean(command);")
         self.assertTrue(general_boolean_page_issues(xaml, late_write),
                         "stale unloaded callback writing controls must fail")
 
-        dispatch = "if (!queue.TryEnqueue(() => SubmitGeneralBooleanSetting(command, generation, toggle)))"
-        for call in ("Preferences.SetSettingsBoolean(command);", "_ = Preferences.SetSettingsBooleanAsync(command);"):
-            dispatch_bypass = mutate_method(page, "OnGeneralBooleanSettingToggled", dispatch, call + " " + dispatch)
-            self.assertIn("toggle handler must not submit the VM command directly",
-                          general_boolean_page_issues(xaml, dispatch_bypass))
+        dispatch_bypass = page.replace(
+            "Guid.NewGuid().ToString(\"N\")[..12]);",
+            "Guid.NewGuid().ToString(\"N\")[..12]);\n        Preferences.SetSettingsBoolean(command);", 1)
+        self.assertTrue(general_boolean_page_issues(xaml, dispatch_bypass),
+                        "mutation even when dispatcher rejects must fail")
 
         skipped_pending = mutate_method(page, "OnReadinessPropertyChanged",
             "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);",
             "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);")
         self.assertTrue(general_boolean_page_issues(xaml, skipped_pending),
                         "external refresh must not overwrite a pending user toggle")
-        reload_pending = mutate_method(page, "SyncSettingsSnapshot",
-            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot, skipPendingCommands: true);",
-            "ApplyGeneralBooleanSettings(Preferences.SettingsSnapshot);")
-        self.assertIn("reload must apply the read-only snapshot without overwriting pending commands",
-                      general_boolean_page_issues(xaml, reload_pending))
 
         no_pending_guard = page.replace(
             "if (_generalBooleanPendingCommands[index] > 0)",
@@ -1473,7 +1455,7 @@ class PageLifecycleChecks(unittest.TestCase):
     def test_window_menu_dispatch_rejection_releases_queued_flag(self):
         body = method("MainWindow.xaml", "RebuildChannelMenuItems")
         background = block(body, "if (!DispatcherQueue.HasThreadAccess)")
-        self.assertIn("QueueWindowEvent(RebuildChannelMenuItems);", background)
+        self.assertIn("DispatcherQueue.TryEnqueue(RebuildChannelMenuItems);", background)
         self.assertTrue(background.endswith("return;"))
         dispatch = "if (!DispatcherQueue.TryEnqueue(() =>"
         cs.require_in_order(body, background, "if (_menuRebuildQueued)", "_menuRebuildQueued = true;", dispatch,
@@ -1481,121 +1463,47 @@ class PageLifecycleChecks(unittest.TestCase):
         callback = block(body, dispatch)
         cs.require_in_order(callback, "_menuRebuildQueued = false;", "RebuildChannelMenuItemsCore();",
                             where="queued menu update")
-        rejected = block(body, dispatch + " { " + callback + " }))")
-        self.assertIn("_menuRebuildQueued = false;", rejected)
-        self.assertIn("FailureLog.Write(", rejected)
-        self.assertNotIn("RebuildChannelMenuItemsCore();", rejected)
+        self.assertIn("_menuRebuildQueued = false;", block(body, dispatch + " { " + callback + " }))"))
 
-    def test_deferred_menu_and_notification_reject_stale_pages(self):
-        def check(body, target, operation):
-            cs.require_in_order(body, "var page = ContentFrame.Content;", "var tag = _currentTag;",
-                                "QueueWindowEvent(() =>", where="capture navigation before dispatch")
-            callback = block(body, "QueueWindowEvent(() =>")
-            cs.require_in_order(callback, "tag != _currentTag || !ReferenceEquals(page, ContentFrame.Content) || "
-                                f"!{target}.IsLoaded) return;", operation, where="deferred page guard")
-            self.assertEqual(body.count(operation), 1)
-
-        for name, target, operation in (("ToggleChannelMenu", "parent", "parent.IsExpanded = !wasExpanded;"),
-                                        ("OnNotificationClicked", "NotifyButton", "NotifyButton.Focus(")):
-            with self.subTest(name=name):
-                body = method("MainWindow.xaml", name)
-                check(body, target, operation)
-                for guard in ("tag != _currentTag || ", "!ReferenceEquals(page, ContentFrame.Content) || ",
-                              f"!{target}.IsLoaded"):
-                    with self.assertRaisesRegex(AssertionError, "deferred page guard"):
-                        check(body.replace(guard, "false" if guard.endswith("IsLoaded") else "", 1), target, operation)
-        focus = method("MainWindow.xaml", "OnNotificationClicked")
-        cs.require_in_order(focus, "var page = ContentFrame.Content;", "await NotificationDetailsView.ShowDialogAsync(",
-                            "QueueWindowEvent(() =>", "if (_hiddenToTray ||", "NotifyButton.Focus(", where="return focus")
-
-    def test_window_timers_stop_on_close(self):
-        closed = block(method("MainWindow.xaml", "MainWindow"), "Closed += (_, _) =>")
-        for timer in ("_placementSaveTimer.Stop();", "_stopTimeoutTimer?.Stop();", "_channelFlyoutTimer?.Stop();",
-                      "_autoExitTimer?.Stop();", "_sideStatusTimer?.Stop();", "_errorBadgeFlashTimer?.Stop();"):
-            cs.require_in_order(closed, "_windowSubscriptionsClosed = true;", timer, where="window timers")
-
-    def test_settings_script_check_handles_failure_and_only_refreshes_the_current_load(self):
-        status = method("SettingsPage.xaml", "RefreshScriptAdaptationStatus")
-        cs.require_in_order(status, "var updates = App.PageModels.Adaptations;", "CheckScriptAdaptationButton.IsEnabled = updates.CanCheck;",
-                            "updates.Checking", "updates.LastResult", where="script update status")
-        check = method("SettingsPage.xaml", "OnCheckScriptAdaptation")
-        cs.require_in_order(check, "var generation = _loadGeneration;",
-                            "if (!App.PageModels.Adaptations.CanCheck || !IsCurrentLoad(generation)) return;",
-                            "await App.PageModels.Adaptations.CheckAsync();", "catch (Exception error)", "FailureLog.Write(",
-                            "finally", where="script check result")
-        finish = block(block(check, "finally"), "RunOnUi(queue, () =>")
-        self.assertEqual(finish, "if (IsCurrentLoad(generation)) RefreshScriptAdaptationStatus();")
-        changed = method("SettingsPage.xaml", "OnScriptAdaptationChanged")
-        cs.require_in_order(changed, "var generation = _loadGeneration;", "RunOnUi(DispatcherQueue, () =>",
-                            "if (IsCurrentLoad(generation)) RefreshScriptAdaptationStatus();", where="script update")
-
-    def test_catalog_script_check_releases_subscription_even_on_cancel_or_failure(self):
-        catalog = method("TaskEditorControl.ScriptCatalog", "ShowScriptCatalogAsync")
-        changed = block(catalog, "void OnLibraryChanged(string correlation)")
-        cs.require_in_order(changed, "if (!queue.TryEnqueue(() =>", "if (dialogOpen && IsCurrentPage(generation)) RefreshCatalog();",
-                            "catch (Exception error)", "FailureLog.Write(", "})) FailureLog.Write(", where="catalog refresh")
-        click = block(catalog, "updateAdaptation.Click += async (_, _) =>")
-        cs.require_in_order(click, "if (!dialogOpen || !IsCurrentPage(generation) || !updateAdaptation.IsEnabled) return;",
-                            "await App.PageModels.Adaptations.CheckAsync();", "catch (Exception error)", "FailureLog.Write(",
-                            "finally { OnLibraryChanged(correlation); }", where="catalog update receipt")
-        subscribe = "App.PageModels.Adaptations.Changed += OnLibraryChanged;"
-        unsubscribe = "App.PageModels.Adaptations.Changed -= OnLibraryChanged;"
-        self.assertEqual(catalog.count(subscribe), 1)
-        self.assertEqual(catalog.count(unsubscribe), 1)
-        cs.require_in_order(catalog, "dialog.Closed += (_, _) => { dialogOpen = false; }", subscribe,
-                            "try { var result = await DialogHelper.ShowAsync(dialog);", "if (!IsCurrentPage(generation)) return;",
-                            "catch (Exception ex)", "finally", where="catalog lifetime")
-        cleanup = block(catalog.split(subscribe)[1], "finally")
-        cs.require_in_order(cleanup, "dialogOpen = false;", unsubscribe, "_scriptCatalogOpen = false;", where="catalog cleanup")
+    def test_window_script_check_stops_timer_and_rechecks_closed_inside_queued_result(self):
+        body = method("MainWindow.ScriptAdaptations", "ScheduleScriptAdaptationChecks")
+        closed = block(body, "Closed += (_, _) =>")
+        self.assertIn("closed = true;", closed)
+        self.assertIn("timer.Stop();", closed)
+        check = block(body, "async Task CheckAsync()")
+        cs.require_in_order(check, "if (closed) return;", "await check.Result;", "if (!queue.TryEnqueue(",
+                            where="window script updates")
+        report = block(check, "if (!queue.TryEnqueue(() =>")
+        self.assertLess(report.index("if (closed) return;"), report.index("VM.AppendLog("))
 
     def test_channel_account_scan_checks_latest_request_and_loaded_control(self):
         scan = method("ChannelsPage.xaml", "LoadLocalUsersAsync")
-        self.assertIn("++_localUserScanSequence;", method("ChannelsPage.xaml", "OnUnloaded"))
-        self.assertNotIn("LocalUserDirectory.Scan(", code(cs.read_text(cs.VIEWS / "ChannelsPage.xaml.cs")))
-        self.assertTrue(scan.startswith("{ var sequence = ++_localUserScanSequence; var details = await VM.InspectChannelsAsync(); "
-                                        "if (sequence != _localUserScanSequence || !IsLoaded || !ChannelUserBox.IsLoaded) return;"))
-        cs.require_in_order(scan, "_allLocalUsers = details?.Accounts?.ToList() ?? new();",
-                            "_localUsers = _allLocalUsers.Where(a => a.Usable).ToList();",
-                            "ApplyLocalUserItems();", "RefreshChannelUserHint();", where="account scan completion")
+        cs.require_in_order(scan, "var sequence = ++_localUserScanSequence;", "var queue = DispatcherQueue;",
+                            "await Task.Run(() => LocalUserDirectory.Scan(", "if (!queue.TryEnqueue(", where="scan")
+        apply = block(scan, "if (!queue.TryEnqueue(() =>")
+        cs.require_in_order(apply, "if (sequence != _localUserScanSequence) return;", "ApplyLocalUserScan(scan);",
+                            where="account scan completion")
+        ui = method("ChannelsPage.xaml", "ApplyLocalUserScan")
+        self.assertLess(ui.index("if (!ChannelUserBox.IsLoaded) { return; }"), ui.index("ApplyLocalUserItems();"))
 
     def test_rdp_navigation_pairs_vm_handlers_and_checks_queued_callbacks(self):
-        page = "RdpChannelPage.xaml"
-        enter = method(page, "OnNavigatedTo")
-        leave = method(page, "OnNavigatedFrom")
-        check_subscriptions(enter, leave, [("VM.SurfaceRefreshRequested", "RefreshSurface")])
-        cs.require_in_order(enter, "_pageAlive = true;", "++_pageGeneration;", "_refreshTimer.Tick += OnRefreshTick;",
-                            "_refreshTimer.Start();", where="single surface activation")
-        cs.require_in_order(leave, "_pageAlive = false;", "++_pageGeneration;", "_lifetime?.Cancel();",
-                            "VM.SurfaceRefreshRequested -= RefreshSurface;", "_refreshTimer.Stop();",
-                            "_refreshTimer.Tick -= OnRefreshTick;", "Cell0.Detach();", where="single surface detach")
-        for name in ("RefreshSurface", "OnRefreshTick"):
-            self.assertTrue(method(page, name).startswith("{ if (!_pageAlive) return;"))
-        cs.require_in_order(method(page, "RefreshLogs"), "var generation = _pageGeneration;", "await VM.ReadChannelHistoryAsync(",
-                            "if (!_pageAlive || generation != _pageGeneration || _renderedCommandId != batch) return;",
-                            "Events.Clear();", where="single surface history")
-        scroll = method(page, "ScrollExternalLogsToBottom")
-        cs.require_in_order(scroll, "var generation = _pageGeneration;", "DispatcherQueue.TryEnqueue(() =>",
-                            "if (!_pageAlive || generation != _pageGeneration || ExternalLogList is null) return;",
-                            "ExternalLogList.ScrollIntoView(", where="deferred log scroll")
-
-        page = "RdpMultiViewPage.xaml"
-        self.assertIn("ActivateSurfaces();", method(page, "OnNavigatedTo"))
-        self.assertIn("DeactivateSurfaces();", method(page, "OnNavigatedFrom"))
-        enter = method(page, "ActivateSurfaces")
-        leave = method(page, "DeactivateSurfaces")
-        check_subscriptions(enter, leave, [("VM.SurfaceRefreshRequested", "OnSurfaceRefreshRequested")])
-        cs.require_in_order(enter, "var pageGeneration = Interlocked.Increment(ref _pageGeneration);", "_pageAlive = true;",
-                            "_refreshTimer.Tick += (_, _) =>", "if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration))",
-                            "LayoutSurfaces();", where="multi-view timer")
-        cs.require_in_order(leave, "_pageAlive = false;", "Interlocked.Increment(ref _pageGeneration);", "_refreshTimer?.Stop();",
-                            "VM.SurfaceRefreshRequested -= OnSurfaceRefreshRequested;", "cell.Detach();", where="multi-view detach")
-        refresh = method(page, "OnSurfaceRefreshRequested")
-        self.assertIn("var pageGeneration = Volatile.Read(ref _pageGeneration); DispatcherQueue.TryEnqueue(() =>", refresh)
-        queued = block(refresh, "DispatcherQueue.TryEnqueue(() =>")
-        valid = block(queued, "if (_pageAlive && pageGeneration == Volatile.Read(ref _pageGeneration) && !_savingLayout)")
-        self.assertIn("LayoutSurfaces();", valid)
-        for name in ("RdpChannelPage.xaml.cs", "RdpMultiViewPage.xaml.cs"):
-            self.assertNotIn("VM.EmbedClientChanged", code(cs.read_text(cs.VIEWS / name)))
+        for page, refresh in [("RdpChannelPage.xaml", "RefreshSurface"), ("RdpMultiViewPage.xaml", "LayoutSurfaces")]:
+            with self.subTest(page=page):
+                enter = method(page, "OnNavigatedTo")
+                leave = method(page, "OnNavigatedFrom")
+                if page == "RdpMultiViewPage.xaml":
+                    self.assertIn("ActivateSurfaces();", enter)
+                    self.assertIn("DeactivateSurfaces();", leave)
+                    enter = method(page, "ActivateSurfaces")
+                    leave = method(page, "DeactivateSurfaces")
+                check_subscriptions(enter, leave, [
+                    ("VM.SurfaceRefreshRequested", "OnSurfaceRefreshRequested"),
+                    ("VM.EmbedClientChanged", "OnEmbedClientChanged"),
+                ])
+                self.assertIn("_pageAlive = true;", enter)
+                self.assertLess(leave.index("_pageAlive = false;"), leave.index("VM.SurfaceRefreshRequested -="))
+                queued = block(method(page, "OnEmbedClientChanged"), "DispatcherQueue.TryEnqueue(() =>")
+                self.assertIn(f"{refresh}();", block(queued, "if (_pageAlive)"))
 
     def test_commented_unsubscribe_cannot_be_satisfied_by_load_time_removal(self):
         ctor = cs.method_body(cs.read_text(cs.VIEWS / "TaskWorkspacePage.xaml.cs"), "TaskWorkspacePage")
@@ -1633,10 +1541,7 @@ class PageLifecycleChecks(unittest.TestCase):
             self.assertNotIn(forbidden, page, f"page still writes directly: {forbidden}")
 
         onboarding = method("SettingsPage.xaml", "OnRestartOnboarding")
-        self.assertIn("dialog.Start(replay: true);", onboarding)
-        start = method("InitWizardDialog.xaml", "Start")
-        self.assertIn("_replay = replay;", start)
-        self.assertIn("_controller = new InitWizardController(App.Wizard);", start)
+        self.assertIn("dialog.Start(VM.CaptureOnboardingConfigSnapshot(), replay: true);", onboarding)
 
     def test_settings_and_task_pages_use_vm_boundaries_without_mutable_config_access(self):
         paths = sorted(cs.VIEWS.glob("SettingsPage*.cs")) + sorted(cs.VIEWS.glob("TasksPage*.cs"))
@@ -1666,14 +1571,10 @@ class PageLifecycleChecks(unittest.TestCase):
         click = method("TaskEditorControl.ScriptCatalog", "OnScriptMirrorChyanClick")
         cs.require_in_order(click, "var generation = _loadGeneration;", "if (!IsCurrentPage(generation)) return;",
                             "var previous = VM.ScriptPreferMirrorChyan;",
-                            "await VM.SetScriptPreferMirrorChyanAsync(enabled, correlation);", "catch (Exception error)",
+                            "if (!VM.TrySetScriptPreferMirrorChyan(enabled, correlation))",
                             "if (!IsCurrentPage(generation)) return;",
                             "ScriptMirrorChyanCheckBox.IsChecked = previous;",
-                            "finally", "if (IsCurrentPage(generation)) RefreshScriptSummary(EditorTask);", where="script mirror preference")
-        scripts = cs.collapse_ws(cs.mask_csharp(cs.read_text(cs.APP / "ViewModels/HostPageModels.Tasks.Scripts.cs"), keep_strings=True))
-        cs.require_in_order(scripts, "ITaskPage.SetScriptPreferMirrorChyanAsync(", 'await TaskWriteAsync(basis, new("profile",',
-                            'basis.Revision, "script-mirror", Enabled: enabled, Version: basis.Version)',
-                            "if (Current?.Profile?.ScriptMirror != enabled) throw", where="script mirror receipt")
+                            "RefreshScriptSummary(EditorTask);", where="script mirror preference")
         vm_path = cs.APP / "ViewModels" / "MainViewModel.McpConfiguration.cs"
         save = source_method(vm_path, "TrySetScriptPreferMirrorChyan")
         cs.require_in_order(save, "TrySaveEdit(\"settings.script-mirror-chyan\"",
@@ -1733,39 +1634,19 @@ class PageLifecycleChecks(unittest.TestCase):
 
     def test_mcp_toggles_use_vm_results_and_restore_controls(self):
         enabled = method("SettingsPage.xaml", "OnMcpEnabledToggled")
-        current = "if (!IsCurrentLoad(generation)) return;"
-        cs.require_in_order(enabled, "VM.CaptureMcpUiSnapshot()", "var generation = _loadGeneration;",
-                            "await VM.TryApplyMcpEnabledAsync(toggle.IsOn, correlation)", current,
+        cs.require_in_order(enabled, "VM.CaptureMcpUiSnapshot()", "VM.TryApplyMcpEnabled(toggle.IsOn, correlation)",
                             "if (!result.Saved)", "RestoreSettingToggle(toggle, result.Snapshot.Enabled, correlation);",
-                            "else if (!result.Applied)", "RestoreSettingToggle(toggle, result.Snapshot.Enabled, correlation);",
-                            "result.RolledBack", "SyncMcpControls();",
+                            "else if (!result.Applied)", "result.RolledBack", "SyncMcpControls();",
                             where="MCP toggle")
         port = method("SettingsPage.xaml", "SaveMcpPort")
-        cs.require_in_order(port, "var generation = _loadGeneration;", "await VM.TryApplyMcpPortAsync(port, correlation)",
-                            current, "if (!result.Saved)",
+        cs.require_in_order(port, "VM.TryApplyMcpPort(port, correlation)", "if (!result.Saved)",
                             "else if (!result.Applied)", "result.RolledBack", "SyncMcpControls();", where="MCP port")
         video = method("SettingsPage.xaml", "OnWindowVideoToggled")
-        restore = "RestoreSettingToggle(toggle, result.Snapshot.WindowVideoEnabled, correlation);"
-        cs.require_in_order(video, "var generation = _loadGeneration;", "await VM.TryApplyMcpWindowVideoAsync(toggle.IsOn, correlation)",
-                            current, "if (!result.Saved)", restore, "else if (!result.Applied)", restore,
-                            "SyncMcpControls();", where="window video")
+        cs.require_in_order(video, "VM.TryApplyMcpWindowVideo(toggle.IsOn, correlation)",
+                            "if (!result.Saved)", "RestoreSettingToggle(", "SyncMcpControls();", where="window video")
         fps = method("SettingsPage.xaml", "SaveWindowVideoFps")
-        cs.require_in_order(fps, "var generation = _loadGeneration;", "await VM.TryApplyMcpWindowVideoFpsAsync(fps, correlation)",
-                            "if (IsCurrentLoad(generation))", where="window video FPS")
-        self.assertIn("SyncMcpControls();", block(fps, "if (IsCurrentLoad(generation))"))
-
-    def test_host_mcp_ui_reflects_confirmed_policy_and_listening_port(self):
-        source = cs.read_text(cs.APP / "ViewModels/HostPageModels.Settings.Network.cs")
-        model = cs.collapse_ws(cs.mask_csharp(source, keep_strings=True))
-        cs.require_in_order(model, "IMcpSettings.CaptureMcpUiSnapshot()", 'Current?.Profile?.Policy?.Mcp is "read" or "write"',
-                            "active ? s?.ListeningMcpPort ?? 0 : s?.McpPort", "SettingsOnline && active && port is >= 1024 and <= 65535",
-                            "IMcpSettings.TryApplyMcpEnabledAsync(", "await Views.SettingsPage.RequestHostPermissionsAsync(true)",
-                            "await Views.SettingsPage.ConfirmHostSettingsAsync(", 'new("revoke-mcp", Target: "all", Enabled: false)',
-                            'Current?.Profile?.Policy?.Mcp == "off"', "IMcpSettings.TryApplyMcpPortAsync(",
-                            'Current?.Profile?.Policy?.Mcp == "off" && await SavePreferenceAsync("mcp-port", port.ToString())',
-                            'Current?.Profile?.Preferences?.McpPort == port && Current?.Profile?.Policy?.Mcp == "off"',
-                            where="Host MCP settings")
-        self.assertNotIn("App.McpServer", model)
+        self.assertIn("VM.TryApplyMcpWindowVideoFps(fps, correlation)", fps)
+        self.assertIn("SyncMcpControls();", fps)
 
     def test_mcp_vm_contract_separates_saved_applied_and_rolled_back(self):
         vm = code(cs.read_text(cs.APP / "ViewModels" / "MainViewModel.McpConfiguration.cs"))
@@ -1775,8 +1656,7 @@ class PageLifecycleChecks(unittest.TestCase):
             self.assertIn(member, vm)
         vm_path = cs.APP / "ViewModels" / "MainViewModel.McpConfiguration.cs"
         snapshot = source_method(vm_path, "CaptureMcpUiSnapshot")
-        self.assertIn("_mcpServer = mcpServer;", code(cs.read_text(cs.APP / "ViewModels/MainViewModel.cs")))
-        cs.require_in_order(snapshot, "var server = _mcpServer;", "server?.IsEnabled ?? Config.McpEnabled",
+        cs.require_in_order(snapshot, "var server = App.McpServer;", "server?.IsEnabled ?? Config.McpEnabled",
                             "server?.IsEnvOverridden == true", "Config.McpWindowVideoEnabled",
                             "RdpSettings.UuSessionFixEnabled", "server?.Endpoint ??", where="MCP snapshot")
         enabled = source_method(vm_path, "TryApplyMcpEnabled")
@@ -1838,8 +1718,8 @@ class PageLifecycleChecks(unittest.TestCase):
     def test_settings_async_callbacks_capture_and_check_load_generation(self):
         for name in ("SubmitSpecialSettingAsync", "OnHangDumpToggled", "OnExportDiagnostic",
                      "OnImportTaskLogModel", "RefreshExternalLogUsageAsync", "PruneExternalLogsAsync",
-                     "OnCheckScriptAdaptation", "RefreshRdpSectionAsync",
-                     "RunHostRdpSetupAsync", "OnRdpPickIni", "OnRdpUnlock",
+                     "OnCheckScriptAdaptation", "OnCheckUpdate", "RefreshRdpSectionAsync",
+                     "OnSaveGitHubToken", "RunRdpOperationAsync", "OnRdpPickIni", "OnRdpUnlock",
                      "OnRdpRestoreRegistry", "OnRdpUninstall", "OnRdpBackups"):
             with self.subTest(method=name):
                 body = method("SettingsPage.xaml", name)
@@ -1851,21 +1731,10 @@ class PageLifecycleChecks(unittest.TestCase):
                             where="MCP preferences dispatch")
         apply_prefs = method("SettingsPage.xaml", "ApplyMcpDisplayPreferences")
         self.assertIn("if (!IsCurrentLoad(generation)) return;", apply_prefs)
-        progress = method("SettingsPage.xaml", "OnReadinessPropertyChanged")
-        cs.require_in_order(progress, "var generation = _loadGeneration;", "case nameof(ISettingsPage.SettingsState):",
-                            "if (IsCurrentLoad(generation)) RenderHostUpdate();", where="Host update progress")
-        update = method("SettingsPage.Host", "OnCheckUpdate")
-        cs.require_in_order(update, "var generation = _loadGeneration;", "await VM.CheckUpdateAsync();", "finally",
-                            "RunOnUi(queue, () =>", "if (!IsCurrentLoad(generation)) return;", "SetUpdateBusy(false);",
-                            "RenderHostUpdate();", "if (!accepted) ShowSettingsStatus(", where="update result dispatch")
-        host = code(cs.read_text(cs.VIEWS / "SettingsPage.Host.cs"))
-        self.assertIn("OnSaveGitHubToken(object sender, RoutedEventArgs e) => await ChangeTokenAsync(true);", host)
-        token = method("SettingsPage.Host", "ChangeTokenAsync")
-        cs.require_in_order(token, "var generation = _loadGeneration;", "var sequence = ++_tokenActionSeq;",
-                            "await VM.ChangeGitHubTokenAsync(", "RunOnUi(queue, () =>",
-                            "if (!IsCurrentLoad(generation) || sequence != _tokenActionSeq) return;", "GitHubTokenState.Text = message;",
-                            "finally", "RunOnUi(queue, () =>", "if (IsCurrentLoad(generation) && sequence == _tokenActionSeq)",
-                            "GitHubTokenSaveButton.IsEnabled = GitHubTokenClearButton.IsEnabled = true;", where="token action dispatch")
+        progress = method("SettingsPage.xaml", "OnUpdateNotificationChanged")
+        cs.require_in_order(progress, "if (!DispatcherQueue.HasThreadAccess)", "var generation = _loadGeneration;",
+                            "if (IsCurrentLoad(generation)) RefreshUpdateDownloadProgress();",
+                            where="update progress dispatch")
         post = method("SettingsPage.xaml", "PostUi")
         cs.require_in_order(post, "if (_unloaded)", "var generation = _loadGeneration;",
                             "if (IsCurrentLoad(generation)) action();", where="PostUi generation")

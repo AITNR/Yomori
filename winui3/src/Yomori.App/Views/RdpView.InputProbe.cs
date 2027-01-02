@@ -16,8 +16,6 @@ public sealed partial class RdpView
     // Only called on a fresh experimental pop-out. Do not restore ordinary forwarding on stop.
     internal UIElement InstallInputProbe(Window owner, RdpEmbeddedClient client, string channelId)
     {
-        if (App.Session != null)
-            throw new InvalidOperationException("后台管理的画面只能从已授权的单路视图发送输入。");
         PointerMoved -= OnPointerMoved;
         PointerPressed -= OnPointerPressed;
         PointerReleased -= OnPointerReleased;
@@ -45,9 +43,10 @@ public sealed partial class RdpView
         Grid.SetRow(this, 1);
         root.Children.Add(this);
 
-        var label = channelId;
+        var vm = App.RemoteChannel;
+        var label = vm.ChannelDisplayName(channelId);
         var session = client.Session;
-        var target = client.ConnectionInstance;
+        var target = vm.InputProbeTarget(channelId);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         var duration = Stopwatch.StartNew();
         bool timed = RdpNativeInterop.HasInputProbe();
@@ -59,10 +58,10 @@ public sealed partial class RdpView
         if (!timed) status.Text += " · 仅测入队，已入队操作不可撤回";
 
         bool Current() => active && probe.Matches(client.Session) && client.State == RdpClientState.Connected &&
-            ReferenceEquals(client, _client) && IsSurfaceCurrent &&
+            ReferenceEquals(client, _client) && ReferenceEquals(client, vm.GetSurfaceClient(channelId)) &&
             !BlockedProbeChannels.Contains(channelId) &&
             InputForwardingEnabled && FramesRendered != 0 && !RelativeMouseController.Instance.IsActive &&
-            client.ConnectionInstance == target;
+            target.HasValue && vm.InputProbeTarget(channelId) == target;
 
         bool Drain(long cancelThrough = 0)
         {

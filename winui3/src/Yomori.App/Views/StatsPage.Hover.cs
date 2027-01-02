@@ -8,8 +8,7 @@ using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
-using Windows.Storage.Streams;
-using Yomori.ViewModels;
+using Windows.Storage;
 using Yomori.Services;
 
 namespace Yomori.Views;
@@ -246,9 +245,9 @@ public sealed partial class StatsPage
             SetHover(false);
             CloseErrorPreview(button);
         }), true);
-        if (VM is not HostPageModels { HistoryHasShots: true } || item.Run is not { Channel.Length: > 0 })
+        if (item.Error.ScreenshotPath is null)
         {
-            ToolTipService.SetToolTip(button, $"{item.Task} · {item.Error.TimeText} · {item.Error.Label}");
+            ToolTipService.SetToolTip(button, $"{item.Task} · {item.Error.PreviewLabel}");
             return;
         }
 
@@ -264,60 +263,45 @@ public sealed partial class StatsPage
 
     private async Task ShowErrorPreviewAsync(Button button, TimelineEvent item)
     {
-        if (!_active || _showingErrorScreenshot || VM is not HostPageModels { HistoryHasShots: true } source ||
-            item.Run is not { Channel.Length: > 0 } run || _statsLifetime == null ||
+        if (!_active || _showingErrorScreenshot || item.Error.ScreenshotPath is not { } path ||
             ReferenceEquals(_errorPreviewOwner, button)) return;
         CloseErrorPreview();
         _errorPreviewOwner = button;
         var request = ++_errorPreviewRequest;
-        using var preview = CancellationTokenSource.CreateLinkedTokenSource(_statsLifetime.Token, source.HistoryConnection);
-        _historyPreview = preview;
         try
         {
-            await Task.Delay(GetErrorThumbnailHoverDelay(), preview.Token);
+            await Task.Delay(GetErrorThumbnailHoverDelay());
             if (request != _errorPreviewRequest || button.XamlRoot is null) return;
             TimelineErrorPreviewTitle.Text = $"{item.Task} · {item.Error.TimeText} · {item.Error.Label}";
             TimelineErrorPreviewStatus.Text = "正在加载截图…";
             TimelineErrorPreview.PlacementTarget = button;
             TimelineErrorPreview.IsOpen = true;
 
-            var image = await source.HistoryPreviewAsync(run, preview.Token);
-            if (request != _errorPreviewRequest || preview.IsCancellationRequested) return;
-            if (image == null) { TimelineErrorPreviewStatus.Text = "此批次没有该通道的截图。"; return; }
-            using var stream = new InMemoryRandomAccessStream();
-            using (var writer = new DataWriter(stream))
-            {
-                writer.WriteBytes(image);
-                await writer.StoreAsync();
-                writer.DetachStream();
-            }
-            stream.Seek(0);
+            var file = await StorageFile.GetFileFromPathAsync(path);
+            if (request != _errorPreviewRequest) return;
+            using var stream = await file.OpenReadAsync();
+            if (request != _errorPreviewRequest) return;
             var thumbnail = new BitmapImage { DecodePixelWidth = 480 };
             await thumbnail.SetSourceAsync(stream);
-            if (request != _errorPreviewRequest || preview.IsCancellationRequested) return;
+            if (request != _errorPreviewRequest) return;
             TimelineErrorPreviewImage.Source = thumbnail;
             TimelineErrorPreviewImage.Visibility = Visibility.Visible;
-            TimelineErrorPreviewStatus.Text = "本批次的通道截图 · 点击黄点查看详情";
+            TimelineErrorPreviewStatus.Text = "点击黄点查看原图";
         }
-        catch (Exception error)
+        catch (Exception ex)
         {
-            if (!preview.IsCancellationRequested && request == _errorPreviewRequest)
-            {
-                FailureLog.Write("stats.error-preview", code: error.HResult, localOnly: true, coalesce: true);
-                TimelineErrorPreviewStatus.Text = "无法读取截图";
-            }
+            FailureLog.Write("stats-page.read-screenshot-preview", ex, item.Run?.ArchiveCorrelation);
+            if (request != _errorPreviewRequest) return;
+            TimelineErrorPreviewStatus.Text = "无法读取截图";
+            VM.AppendLog($"无法显示错误截图预览：{ex.Message}");
         }
-        finally { if (ReferenceEquals(_historyPreview, preview)) _historyPreview = null; }
     }
-
-    private CancellationTokenSource? _historyPreview;
 
     private void CloseErrorPreview(Button? owner = null)
     {
         if (_errorPreviewOwner is null || (owner is not null && !ReferenceEquals(_errorPreviewOwner, owner))) return;
         _errorPreviewOwner = null;
         _errorPreviewRequest++;
-        _historyPreview?.Cancel();
         TimelineErrorPreview.IsOpen = false;
         TimelineErrorPreview.PlacementTarget = null;
         TimelineErrorPreviewImage.Source = null;

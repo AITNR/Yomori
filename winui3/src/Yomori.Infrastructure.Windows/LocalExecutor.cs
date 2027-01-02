@@ -4,43 +4,19 @@ using Yomori.Services;
 
 namespace Yomori.Backend.Windows;
 
-public sealed partial class WorkspaceAgent
-{
-    internal void BindPause(Work work, RunPause pause)
-    {
-        if (work.Channel != Channel || work.Generation is not { Length: > 0 } generation ||
-            work.Command is not { Length: > 0 } command) return;
-        var count = work.Steps.Count - (work.Before == null ? 0 : 1);
-        var total = count + (work.Finish == SessionFinishModes.Keep ? 0 : 1);
-        PauseReceipt? Observe()
-        {
-            if (!_server.SupportsPause || Readiness(generation) != "busy") return null;
-            var (ack, status) = _server.ReadConditionalResult(generation, command);
-            if (ack is not { Ok: true } || ack.Id != command ||
-                status is not { Phase: "running", TerminalOutcome: "", Paused: bool paused, PauseRevision: long revision } ||
-                revision < 0 || status.SourceGeneration != generation || status.Id != command ||
-                status.Total != total || status.Progress < 1 || status.Progress > count ||
-                !ReferenceEquals(_server.LastStatus, status) || !_server.IsCurrentGeneration(generation)) return null;
-            return new(revision, paused);
-        }
-        pause.BindRemote(Observe, (request, token) => Observe() == new PauseReceipt(request.Revision - 1, !request.Paused) &&
-            _server.WritePause(command, request.Paused, generation, request.Revision, token));
-    }
-}
-
 public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, ExecutionLog log,
     Func<Work, CancellationToken, Task<bool>> resume, Func<Work, CancellationToken, Task<string>> admit) : IExecutor
 {
-    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, Func<bool> scriptOnly, RunPause pause)
+    public async Task<Completion> ExecuteAsync(Work work, CancellationToken stop, Func<bool> scriptOnly)
     {
         if (work.Before != null)
         {
-            var started = pause.Elapsed;
+            var timer = Stopwatch.StartNew();
             log.Record(work, 1, "started");
             var state = "failed";
             try
             {
-                await pause.WaitLocalAsync(TimeSpan.FromSeconds(work.Steps[0].WaitSeconds), stop);
+                await Task.Delay(TimeSpan.FromSeconds(work.Steps[0].WaitSeconds), stop);
                 if (!await resume(work, stop)) return new("failed", null, "等待后日期、计划、通道或代理已变化，未启动。");
                 stop.ThrowIfCancellationRequested();
                 state = "completed";
@@ -48,7 +24,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { state = "stopped"; throw; }
             catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException)
             { return new("failed", null, "等待后无法核实计划或目标，请重新预检。"); }
-            finally { log.Record(work, 1, state, (long)(pause.Elapsed - started).TotalMilliseconds); }
+            finally { log.Record(work, 1, state, timer.ElapsedMilliseconds); }
             if (work.Steps.Count == 1) return new("completed", 0, null);
         }
         if (work.Admission != null)
@@ -63,33 +39,28 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             stop.ThrowIfCancellationRequested();
         }
         if (work.Channel.Length != 0)
-        {
-            if (agent == null) return new("failed", null, "代理入口未启用。");
-            var endpoint = agent.Require(work.Channel);
-            endpoint.BindPause(work, pause);
-            return await endpoint.ExecuteAsync(work, stop, log, scriptOnly);
-        }
+            return agent == null ? new("failed", null, "代理入口未启用。") : await agent.Require(work.Channel).ExecuteAsync(work, stop, log, scriptOnly);
         Completion? timedOut = null;
         for (int i = work.Before == null ? 0 : 1; i < work.Steps.Count; i++)
         {
             stop.ThrowIfCancellationRequested();
             var step = work.Steps[i];
-            var started = pause.Elapsed;
+            var clock = Stopwatch.StartNew();
             log.Record(work, i + 1, "started");
             Completion result;
             try
             {
                 if (step.File == null)
                 {
-                    await pause.WaitLocalAsync(TimeSpan.FromSeconds(step.WaitSeconds), stop);
+                    await Task.Delay(TimeSpan.FromSeconds(step.WaitSeconds), stop);
                     result = new("completed", null, null);
                 }
                 else result = await log.Panel.FollowAsync(work, i + 1, step, () => RunProcessAsync(work.Batch, step.File, step.Args, step.TimeoutMinutes, stop,
-                    (process, token) => ChildrenAsync(work, i + 1, step, process, pause, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword, step.Children, step.CleanupTarget, pause));
+                    (process, token) => ChildrenAsync(work, i + 1, step, process, token), step.TimeoutAction, step.WaitMode, step.MonitorPath, step.MonitorKeyword, step.Children, step.CleanupTarget));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
             catch (Exception) { result = new("uncertain", null, "请核实程序退出和子任务清理结果。"); }
-            log.Record(work, i + 1, result.State, (long)(pause.Elapsed - started).TotalMilliseconds, result.ExitCode);
+            log.Record(work, i + 1, result.State, clock.ElapsedMilliseconds, result.ExitCode);
             if (result.State == "timeout" && step.TimeoutAction != TimeoutActions.StopAll)
             {
                 timedOut ??= result;
@@ -99,32 +70,30 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
         return timedOut ?? new Completion("completed", 0, null);
     }
-    private async Task<Completion?> ChildrenAsync(Work work, int index, Launch step, Process parent, RunPause pause, CancellationToken stop)
+    private async Task<Completion?> ChildrenAsync(Work work, int index, Launch step, Process parent, CancellationToken stop)
     {
-        var origin = pause.Elapsed;
+        var origin = Stopwatch.StartNew();
         // Offsets are relative to the parent. OrderBy preserves the editor order for equal delays.
         foreach (var child in step.Children.OrderBy(c => c.DelaySeconds))
         {
-            try
+            var remaining = TimeSpan.FromSeconds(child.DelaySeconds) - origin.Elapsed;
+            if (remaining > TimeSpan.Zero)
             {
-                await pause.DelayAsync(TimeSpan.FromSeconds(child.DelaySeconds) - (pause.Elapsed - origin), stop);
-                // Launch and active input replay cannot be interrupted by a queue pause.
-                await pause.LeaveLocalAsync(stop);
+                try { await Task.Delay(remaining, stop); }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return null; }
             }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return null; }
             if (stop.IsCancellationRequested || parent.HasExited) return null;
-            var started = pause.Elapsed;
+            var timer = Stopwatch.StartNew();
             log.Record(work, index, "started", child: child);
             Completion result;
             try
             {
-                result = child.Locator == null ? await RunProcessAsync(work.Batch, child.File, child.Args, 2, stop, pause: pause)
+                result = child.Locator == null ? await RunProcessAsync(work.Batch, child.File, child.Args, 2, stop)
                     : await ReplayAsync(work.Batch, step, child, parent, stop);
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { result = new("stopped", null, null); }
-            catch (Exception) { log.Record(work, index, "uncertain", (long)(pause.Elapsed - started).TotalMilliseconds, child: child); throw; }
-            finally { if (!stop.IsCancellationRequested) pause.BeginLocal(); }
-            log.Record(work, index, result.State, (long)(pause.Elapsed - started).TotalMilliseconds, result.ExitCode, child);
+            catch (Exception) { log.Record(work, index, "uncertain", timer.ElapsedMilliseconds, child: child); throw; }
+            log.Record(work, index, result.State, timer.ElapsedMilliseconds, result.ExitCode, child);
             if (result.State == "uncertain") throw new InvalidOperationException("无法确认子任务清理结果。");
             if (child.Locator != null && result.State != "completed" && !stop.IsCancellationRequested)
                 return new("failed", result.ExitCode, "本机回放未完成，请检查原进程和回放记录。");
@@ -201,16 +170,16 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         finally { foreach (var candidate in candidates) candidate.Dispose(); }
     }
 
-    private static async Task<Completion> MonitorAsync(Process launcher, Func<bool?> observe, RunPause pause, CancellationToken stop)
+    private static async Task<Completion> MonitorAsync(Process launcher, Func<bool?> observe, CancellationToken stop)
     {
         var progress = new Yomori.Services.Scripting.ScriptMonitorPolicy.Progress();
-        var origin = pause.Elapsed;
+        var timer = Stopwatch.StartNew();
         double? unknownSince = null;
         while (true)
         {
-            await pause.DelayAsync(TimeSpan.Zero, stop);
+            stop.ThrowIfCancellationRequested();
             var present = observe();
-            var now = (pause.Elapsed - origin).TotalSeconds;
+            var now = timer.Elapsed.TotalSeconds;
             if (present.HasValue) unknownSince = null;
             else if (now - (unknownSince ??= now) >= 180)
                 return new("uncertain", null, "连续 180 秒无法核实目标进程，请检查运行状态。");
@@ -223,22 +192,13 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                 if (!launcher.HasExited) return new("uncertain", null, "目标已消失，但启动程序仍在运行。");
                 return launcher.ExitCode == 0 ? new("completed", 0, null) : new("failed", launcher.ExitCode, "启动程序返回非零退出码。");
             }
-            await pause.DelayAsync(TimeSpan.FromMilliseconds(500), stop);
+            await Task.Delay(500, stop);
         }
-    }
-
-    private static async Task TimeoutAsync(RunPause pause, int minutes, CancellationTokenSource limit)
-    {
-        // Expiry closes the pause window before timeout cleanup can begin.
-        try { await pause.WaitLocalAsync(TimeSpan.FromMinutes(minutes), limit.Token); }
-        catch (OperationCanceledException) when (limit.IsCancellationRequested) { return; }
-        limit.Cancel();
     }
 
     private async Task<Completion> RunProcessAsync(string batch, string file, string arguments, int timeout, CancellationToken stop,
         Func<Process, CancellationToken, Task<Completion?>>? children = null, string timeoutAction = TimeoutActions.StopAll,
-        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null, IReadOnlyList<Child>? steps = null, string? cleanup = null,
-        RunPause? pause = null)
+        string waitMode = WaitModes.DirectProcess, string? monitorPath = null, string? keyword = null, IReadOnlyList<Child>? steps = null, string? cleanup = null)
     {
         var path = workspace.ApprovedPath(workspace.ProgramKey(file));
         if (!string.Equals(path, file, StringComparison.OrdinalIgnoreCase)) return new("failed", null, "任务目标已改变。");
@@ -301,11 +261,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
             FailureLog.Write("workspace.recovery-stamp", error, batch, localOnly: true);
         }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        // External processes continue running. Freeze the queue's timers, checks and next launch.
-        if (waitMode == WaitModes.FireAndContinue) pause = null;
-        if (timeout <= 0) pause?.BeginLocal();
-        var timeoutTask = timeout > 0 && pause != null ? TimeoutAsync(pause, timeout, limit) : Task.CompletedTask;
-        if (timeout > 0 && pause == null) limit.CancelAfter(TimeSpan.FromMinutes(timeout));
+        if (timeout > 0) limit.CancelAfter(TimeSpan.FromMinutes(timeout));
         var worker = children?.Invoke(process, limit.Token) ?? Task.FromResult<Completion?>(null);
         async Task StopLauncherAsync()
         {
@@ -318,9 +274,9 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         }
         try
         {
-            if (monitorPath != null) return await MonitorAsync(process, () => ObserveTarget(monitorPath), pause!, limit.Token);
+            if (monitorPath != null) return await MonitorAsync(process, () => ObserveTarget(monitorPath), limit.Token);
             if (waitMode == WaitModes.WindowTitle)
-                return await MonitorAsync(process, () => LauncherWindows.Contains(process, keyword!), pause!, limit.Token);
+                return await MonitorAsync(process, () => LauncherWindows.Contains(process, keyword!), limit.Token);
             if (waitMode == WaitModes.CmdlineKeyword)
             {
                 // Start succeeded with the verified arguments. Even a fast exit counts as a witnessed launch.
@@ -330,7 +286,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                     if (!launched) return !process.HasExited;
                     launched = false;
                     return true;
-                }, pause!, limit.Token);
+                }, limit.Token);
             }
             if (waitMode == WaitModes.FireAndContinue)
             {
@@ -355,7 +311,6 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
                 return failure;
             }
             await parentExit;
-            if (pause != null) await pause.LeaveLocalAsync(stop);
             if (job != null && !stop.IsCancellationRequested && !job.CloseTarget(cleanup!, stop))
                 return new("uncertain", process.ExitCode, "脚本已退出，无法确认本次启动的游戏进程已关闭。请核对后再继续。");
             return process.ExitCode == 0 ? new("completed", 0, null) : new("failed", process.ExitCode, "本机程序返回非零退出码。");
@@ -370,9 +325,7 @@ public sealed class LocalExecutor(Workspace workspace, WorkspaceAgents? agent, E
         finally
         {
             limit.Cancel();
-            await timeoutTask;
             await worker;
-            if (pause != null && !stop.IsCancellationRequested) await pause.LeaveLocalAsync(stop);
         }
     }
 }

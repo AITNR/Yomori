@@ -35,8 +35,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     private PlanScope _scope;
     private DateOnly _day = Today;
     private DateOnly _lastToday;
-    private bool _ready, _sync, _busy, _conflict, _calendarRefreshPending;
-    private long _loadGeneration;
+    private bool _ready, _sync, _busy, _conflict;
     private string? _pendingRoute;
     private int Weekday => DailyCalendar.Weekday(_day);
     private string WeekName => DailyCalendar.WeekNames[Weekday];
@@ -50,8 +49,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     private bool Single => _scope == PlanScope.Date;
     private bool History => Single && _day < Today;
     private bool Dirty => _editor?.IsDirty == true;
-    private bool Editable => _ready && !History && !_conflict && VM.CanEdit &&
-        _editor != null && VM.IsCurrentEditor(_editor);
+    private bool Editable => _ready && !History && !_conflict;
     private bool CanSave => Editable && Dirty;
     private string Target => _scope switch
     {
@@ -152,9 +150,6 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
-        ++_loadGeneration;
-        VM.SessionsChanged -= OnHostCalendarChanged;
-        VM.SessionsChanged += OnHostCalendarChanged;
         _lastToday = Today;
         _clock.Start();
         SubscribeMotionPreferences();
@@ -176,34 +171,8 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         if (routeBlocked) Inform("保留当前修改", "当前草稿尚未保存，未切换指定的日期安排。");
     }
 
-    private void OnHostCalendarChanged(object? sender, EventArgs e)
-    {
-        if (!IsLoaded) return;
-        if (_busy) { _calendarRefreshPending = true; return; }
-        if (_drag != null && Editable) return;
-        if (!VM.CalendarReady)
-        {
-            if (_ready) Render();
-            else UpdateFooter();
-            return;
-        }
-        if (!_ready || _editor == null || !VM.IsCurrentEditor(_editor))
-        {
-            ReadCurrent(keepDraft: Dirty, preserveSlot: true);
-            return;
-        }
-        _conflict = false;
-        _document = _editor.Document;
-        _document.Runs = VM.ReadCalendar().Runs;
-        Render();
-    }
-
     private void OnUnloaded(object sender, RoutedEventArgs args)
     {
-        ++_loadGeneration;
-        _calendarRefreshPending = false;
-        VM.SessionsChanged -= OnHostCalendarChanged;
-        VM.TrackTaskDraft("calendar", false);
         _clock.Stop();
         UnsubscribeMotionPreferences();
         ResetBoardMotion();
@@ -228,7 +197,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             var editor = VM.CreateCalendarEditor();
             var saved = editor.Document;
             _ready = true;
-            _conflict = keepDraft && _editor is not null && !VM.IsCurrentEditor(_editor);
+            _conflict = keepDraft && _editor is not null && saved.Revision != _document.Revision;
             Notice.IsOpen = false;
             if (!keepDraft)
             {
@@ -239,10 +208,10 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
                 if (!preserveSlot) _slotIndex = 0;
                 BoardScroll.ChangeView(null, 0, null, true);
             }
-            else if (_editor != null)
+            else if (!_conflict && _editor is null)
             {
-                _document = _editor.Document;
-                if (!_conflict) _document.Runs = saved.Runs;
+                _editor = editor;
+                _document = saved;
             }
             ClampSlotIndex();
             Render();
@@ -251,7 +220,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         catch (Exception error)
         {
             FailureLog.Write("daily-plan.read", error);
-            if (_editor is not null && (keepDraft || !VM.CalendarReady))
+            if (keepDraft && _editor is not null && _editor.IsDirty)
             {
                 _document = _editor.Document;
                 _conflict = true;
@@ -398,8 +367,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         var (channels, scripts, _) = CountSlots(CurrentSlots());
         Counts.Text = $"已启用 {channels} 条通道   ·   {scripts} 个脚本";
         var claimed = Single && HasRuns(_document, Key);
-        SaveState.Text = !VM.CalendarReady ? "后台未就绪，当前只读" :
-            !_ready ? "读取失败" : _conflict ? "安排已变化，请重新读取" :
+        SaveState.Text = !_ready ? "读取失败" : _conflict ? "安排已变化，请重新读取" :
             History ? "历史只读" : Dirty ? "有未保存的修改" :
             claimed ? "已保存   ·   当天已有派发记录" : "已保存";
         SaveLabel.Text = _scope switch
@@ -409,9 +377,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             _ => "只保存这天",
         };
         SaveButton.IsEnabled = CanSave;
-        UndoButton.IsEnabled = Editable && _editor != null &&
-            (_editor.CanUndo || !Dirty && VM.SavedUndoTarget(_editor).HasValue);
-        VM.TrackTaskDraft("calendar", IsLoaded && Dirty);
+        UndoButton.IsEnabled = Editable && _editor?.CanUndo == true;
         RunButton.Visibility = Show(Single && _day == Today);
         RunButton.IsEnabled = Editable && !Dirty;
         ToolTipService.SetToolTip(RunButton, Dirty ? "请先保存今天的修改" : "查看当前选中时段可运行的通道并确认");
@@ -450,15 +416,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             FailureLog.Write("daily-plan.edit", error);
             Inform("操作未完成", error.Message + " 请检查编排文件或重新读取。");
         }
-        finally
-        {
-            _busy = false;
-            if (_calendarRefreshPending && IsLoaded)
-            {
-                _calendarRefreshPending = false;
-                OnHostCalendarChanged(this, EventArgs.Empty);
-            }
-        }
+        finally { _busy = false; }
     }
 
     private Task SwitchTo(PlanScope scope, DateOnly date, bool refresh = false, bool animate = true)
@@ -475,8 +433,6 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
                 if (result == ContentDialogResult.None || !IsLoaded) return;
                 if (result == ContentDialogResult.Primary && !await SaveAsync()) return;
             }
-            if (!IsLoaded) return;
-            if (refresh) await VM.ReloadCalendarAsync();
             if (!IsLoaded) return;
             var previous = MotionSelection();
             var focused = CaptureSelectorFocus();
@@ -531,23 +487,17 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
     private async Task<bool> SaveAsync()
     {
         if (!CanSave || _editor is null) return false;
-        var editor = _editor;
-        var generation = _loadGeneration;
         try
         {
-            await VM.SaveCalendarAsync(_editor);
-            if (!IsLoaded || generation != _loadGeneration || !ReferenceEquals(editor, _editor)) return false;
-            _document = editor.Document;
+            _editor.Save();
+            VM.RefreshCalendarClock();
             Notice.IsOpen = false;
-            Render();
-            if (!Dirty) return _ready && !_conflict;
-            Inform("仍有未保存的修改", "保存期间的排期调整已保留，请再次核对。");
-            return false;
+            ReadCurrent(preserveSlot: true);
+            return _ready && !_conflict;
         }
         catch (Exception error)
         {
             FailureLog.Write("daily-plan.save", error);
-            if (!IsLoaded || generation != _loadGeneration || !ReferenceEquals(editor, _editor)) return false;
             var conflict = IsSaveConflict(error);
             if (conflict) _conflict = true;
             // Keep the CalendarEditor draft intact: replacing it loses every unsaved slot/wait edit.
@@ -564,16 +514,29 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         if (!Single || !Editable || _editor is null) return;
         var source = _document.Week?.ContainsKey(Weekday) == true ? $"{WeekName}模板" : "每日循环";
         var confirm = Dialog("恢复继承？", $"移除{Target}的单独设置和当前草稿，重新跟随{source}。已派发的任务不受影响。", "恢复继承");
-        var editor = _editor;
-        var generation = _loadGeneration;
-        if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded ||
-            generation != _loadGeneration || !ReferenceEquals(editor, _editor) || !Editable) return;
-        // Keep the original draft and all twenty undo entries until confirmation.
-        // An unsaved override may have no corresponding saved rule to remove.
-        var restore = VM.CreateCalendarEditor();
-        restore.Restore(Key);
-        if (restore.IsDirty) await VM.SaveCalendarAsync(restore);
-        if (IsLoaded && generation == _loadGeneration && ReferenceEquals(editor, _editor)) ReadCurrent();
+        if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return;
+        var restored = false;
+        try
+        {
+            _editor.Restore(Key);
+            restored = true;
+            _editor.Save();
+            VM.RefreshCalendarClock();
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("daily-plan.restore", error);
+            if (restored)
+            {
+                try { _editor.Undo(); }
+                catch (Exception undoError) { FailureLog.Write("daily-plan.restore-rollback", undoError); }
+            }
+            _document = _editor.Document;
+            Render();
+            Inform("恢复未完成", error.Message + " 原草稿已保留，请稍后重试或重新读取。");
+            return;
+        }
+        ReadCurrent();
     });
 
     private async void OnPreview(object sender, RoutedEventArgs args) => await WithDialog(async () =>
@@ -599,8 +562,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
         var slot = saved.Resolve(_day).FirstOrDefault(candidate => candidate is not null &&
             Ids.Equals(candidate.Id, selected.Id));
         if (slot is null) { ReportConflict(); return; }
-        var preview = await VM.CheckCalendarSlotAsync(saved, slot, _day);
-        if (!IsLoaded) return;
+        var preview = VM.PreviewCalendarSlotStart(saved, slot, _day);
         var check = Dialog($"今天可运行 {preview.ReadyChannels} 条通道", new ScrollViewer
         {
             MaxHeight = Math.Max(100, XamlRoot.Size.Height - 300),
@@ -622,7 +584,7 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
 
     private async void OnShortcut(object sender, KeyRoutedEventArgs args)
     {
-        if (_busy || args.Handled || args.KeyStatus.WasKeyDown) return;
+        if (_busy) return;
         if (args.Key == VirtualKey.Escape && _drag != null) { CancelDrag(); args.Handled = true; return; }
         if (!Pressed(VirtualKey.Control)) return;
         if (args.Key == VirtualKey.S)
@@ -630,10 +592,10 @@ public sealed partial class DailyOrchestrationPage : Page, ITaskDraftPage
             args.Handled = true;
             await WithDialog(SaveAsync);
         }
-        else if (args.Key == VirtualKey.Z && FocusManager.GetFocusedElement(XamlRoot) is not (TextBox or RichEditBox or PasswordBox))
+        else if (args.Key == VirtualKey.Z)
         {
             args.Handled = true;
-            await WithDialog(UndoAsync);
+            Undo();
         }
     }
 }

@@ -143,14 +143,15 @@ class ReadOnlyPageSources(unittest.TestCase):
                 ".GroupBy(task => task.Name, StringComparer.OrdinalIgnoreCase)",
                 ".Where(group => group.Select(task => task.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1)",
                 ".ToDictionary(group => group.Key, group => group.First().Path, StringComparer.OrdinalIgnoreCase)", ".ToArray();")
-        page_log = body(files[STATS_LOG], "ShowRunHistoryAsync(RuntimeStatsRun run)")
-        ordered(page_log, "VM is not HostPageModels source", "source.HistoryConnection", "dialog.Opened +=",
-                "replay = ReplayAsync()", "reading.Cancel()", "await replay", "source.HistoryFindingsAsync(run, reading.Token)",
-                "if (!reading.IsCancellationRequested) text.Text = result;")
+        page_log = body(files[STATS_LOG], "LoadTimelineErrorLogAsync(TimelineEvent item)")
+        ordered(page_log, "VM.CaptureStatsTimelineLogSource(item.Source, item.Task, item.Error.Channel, item.Error.ScreenshotPath);",
+                "var channel = source.Channel;", "if (channel is null)", "return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = source.ScriptPath });")
         analysis = compact(executable(files[STATS_ANALYSIS]))
-        ordered(analysis, "VM.StatsRuns.Where", "r.Record.SessionId", "r.Channel", "r.Record.TaskIndex")
-        for token in ("TaskLogModel.", "AppPaths.", "TaskLogArchiveReplay.", "File.Read"):
-            self.assertNotIn(token, page_log + analysis)
+        self.assertIn("TimelineArchiveSources()=>VM.CaptureStatsTimelineArchiveSources();", analysis)
+        ordered(analysis, "sources = TimelineArchiveSources();", "(archives, events) = await Task.Run(",
+                "TaskLogArchiveReplay.Load(day, sources, cancellation, analyze)", "finally { if (!cancellation.IsCancellationRequested) _readingFindings = false; }",
+                "if (cancellation.IsCancellationRequested) return;", "!ReferenceEquals(runs, VM.StatsRuns)", "_findings = events;",
+                "TaskLogArchiveReplay.ReplayAsync(archives, sources, runs, cancellation)", "if (cancellation.IsCancellationRequested) return;")
         self.assertIn("VM.CaptureStatsPageSourceLabels()", executable(files[STATS_PAGE]))
 
     def test_stats_archive_and_log_sources_are_captured_before_async_work(self):
@@ -186,7 +187,7 @@ class ReadOnlyPageSources(unittest.TestCase):
             (VM, "_source.CollectionChanged -= OnChanged;", "_changed = null;", self.check_home),
             (VM, "|| mstscaxLoggedIn;", "|| mstscaxState == MstscaxSurfaceState.Connected;", self.check_home),
             (VM, "paths.Length == 1 ? paths[0] : null", "paths.Length > 0 ? paths[0] : null", self.check_stats),
-            (STATS_LOG, "source.HistoryFindingsAsync(run, reading.Token)", "VM.Config.Tasks.First().ScriptPath", self.check_no_live_sources),
+            (STATS_LOG, "ScriptPath = source.ScriptPath", "ScriptPath = VM.Config.Tasks.First().ScriptPath", self.check_no_live_sources),
             (DAILY_CHANNELS, "!VM.CaptureCalendarPageChannels().Any(c => Ids.Equals(id, c.Id))", "!_channels.ContainsKey(id)", self.check_calendar),
             (WORKSPACE_QUEUES, "channels.FirstOrDefault(c => c.Id == id)", "channels.FirstOrDefault(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase))", self.check_calendar),
         )

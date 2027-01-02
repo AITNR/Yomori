@@ -61,7 +61,7 @@ public sealed partial class StatsPage
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false,
         };
         AddErrorHover(button, dot, yellow, item);
-        AutomationProperties.SetName(button, $"{item.Task} · {item.Error.TimeText} · {item.Error.Label} · 查看批次异常");
+        AutomationProperties.SetName(button, $"{item.Task} · {item.Error.PreviewLabel}");
         button.Click += async (_, _) => await SelectTimelineEventAsync(item, true);
         return button;
     }

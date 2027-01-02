@@ -15,7 +15,6 @@ public enum CloseOutcome
 
     /// <summary>结束进程。</summary>
     Exit,
-    ExitUi,
 }
 
 /// <summary>
@@ -23,17 +22,16 @@ public enum CloseOutcome
 ///
 /// <para>把判断从 <c>MainWindow.AppWindow.Closing</c> 里抽出来的理由：那个事件是同步的、
 /// 还夹着弹窗与隐藏窗口的副作用，逻辑一旦埋进去就只能靠手点验证。抽成纯函数之后，
-/// "五种策略 × 是否在跑" 这十种组合可以在冒烟里一次跑完。</para>
+/// "四种策略 × 是否在跑" 这八种组合可以在冒烟里一次跑完。</para>
 /// </summary>
 public static class CloseDecision
 {
-    /// <summary>设置页下拉框的五个选项（顺序即展示顺序）。</summary>
+    /// <summary>设置页下拉框的四个选项（顺序即展示顺序）。</summary>
     public static readonly IReadOnlyList<KeyValuePair<string, string>> Items = new List<KeyValuePair<string, string>>
     {
-        new(WindowConfig.CloseActionUi, "仅退出界面"),
         new(WindowConfig.CloseActionAsk, "每次询问"),
         new(WindowConfig.CloseActionTray, "最小化到状态栏"),
-        new(WindowConfig.CloseActionExit, "退出界面和后台"),
+        new(WindowConfig.CloseActionExit, "直接退出"),
         new(WindowConfig.CloseActionAuto, "任务执行时隐藏，空闲时退出"),
     };
 
@@ -47,7 +45,6 @@ public static class CloseDecision
     {
         return WindowConfig.NormalizeCloseAction(action) switch
         {
-            WindowConfig.CloseActionUi => CloseOutcome.ExitUi,
             WindowConfig.CloseActionTray => CloseOutcome.HideToTray,
             WindowConfig.CloseActionExit => CloseOutcome.Exit,
             WindowConfig.CloseActionAuto => isRunning ? CloseOutcome.HideToTray : CloseOutcome.Exit,

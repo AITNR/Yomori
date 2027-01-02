@@ -29,7 +29,7 @@ code:
 ## 跨通道移动与撤销
 
 - 普通入口从 `TaskWorkspacePage.Queues.cs` 追踪添加、拖放和上下移动，通过 `CalendarEditor` 检查当前编辑的规则和保存修订。日历撤销与 `TaskEditHistory` 分别保留最近 20 步。
-- 原任务页的编辑和预览沿 `HostPageModels.Tasks.cs`、`HostPageModels.Tasks.Preview.cs` 和 `HostSession.Commands.cs` 核对。后台通过 `CalendarEdits.cs` 复核修订和上一次编辑编号。撤销恢复原任务、通道和顺序，保留当前自动运行设置。多画面布局不占任务撤销记录。
+- 独立工作区从 `TaskWorkspacePage.Workspace.cs` 和 `WorkspaceWindow.Calendar.cs` 检查入口。后台通过 `CalendarEdits.cs` 复核修订和上一次编辑编号。撤销恢复原任务、通道和顺序，保留当前自动运行设置。多画面布局不占任务撤销记录。
 - 用两个窗口编辑同一任务，确认较早的草稿不会覆盖新修订。写入已受理但界面刷新失败时，先按原操作编号查询。另见[配置回滚](../application/save.mdx)。
 
 ## 删除通道后，为什么要等保存成功再释放连接？

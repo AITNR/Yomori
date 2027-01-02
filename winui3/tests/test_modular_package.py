@@ -4,15 +4,12 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import io
 import json
-import shutil
 import sys
 import tempfile
 import types
 from pathlib import Path
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ROOT / "winui3" / "tools"
@@ -20,7 +17,6 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import package_release  # noqa: E402
-from stage_remote_web import stage_web_client  # noqa: E402
 
 
 TARGET_WIN_X64 = ".NETCoreApp,Version=v8.0/win-x64"
@@ -309,11 +305,10 @@ def test_workspace_help_describes_default_launch() -> None:
         app = Path(directory)
         package_release._write_help(app, "2.0.0", "测试包", "2027-01-01")
         help_text = (app / "使用说明.txt").read_text(encoding="utf-8-sig")
-        for phrase in ("双击 Yomori.exe 打开原版 WinUI 主窗口", "仅退出界面", "退出全部",
-                       "server/", "client/", "HostWorkspaces"):
-            assert phrase in help_text, phrase
-        for old in ("进入独立工作区", "启动独立后端", "选择工作区", "工作区编号", "--legacy-ui",
-                    "--host-workspace", "Open-Workspace.cmd"):
+        for phrase in ("双击 Yomori.exe 进入独立工作区", "离线时点击「启动独立后端」", "Yomori.exe --legacy-ui",
+                       "原有计划可能自动运行", "不会自动启动后端或执行任务"):
+            assert phrase in help_text
+        for old in ("config.json", "会话通道", "通道管理", "Open-Workspace.cmd"):
             assert old not in help_text
 
 
@@ -333,162 +328,6 @@ def test_workspace_rejects_mixed_product_versions() -> None:
             raise AssertionError(f"mixed version accepted for {name}")
 
 
-def test_web_production_assets() -> None:
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch).resolve()
-        dist = root / 'dist'
-        shutil.copytree(ROOT / 'winui3/tests/fixtures/remote-web-site', dist)
-        index, js, css = 'index.html', 'assets/index-12345678.js', 'assets/index-abcdEF_0.css'
-        (dist / (js + '.map')).write_bytes(b'private')
-        site = root / 'web/wwwroot'
-        assert stage_web_client(dist, site) == 3
-        assert {p.relative_to(site).as_posix() for p in site.rglob('*') if p.is_file()} == {index, js, css}
-        for name in (index, js, css):
-            original = (dist / name).read_bytes()
-            assert (site / name).read_bytes() == original
-            invalid = [None, b'']
-            if name == index:
-                invalid.append(original.replace(b'/assets/', b'/src/'))
-            for bad in invalid:
-                if bad is None:
-                    (dist / name).unlink()
-                else:
-                    (dist / name).write_bytes(bad)
-                try:
-                    stage_web_client(dist, root / 'rejected')
-                except SystemExit:
-                    assert not (root / 'rejected').exists()
-                else:
-                    raise AssertionError(f'invalid web payload accepted for {name}')
-            (dist / name).write_bytes(original)
-
-
-def _media_fixture(root: Path) -> tuple[Path, Path, dict]:
-    app, backend = root / 'app', root / 'backend'
-    native = b'encoder'
-    _touch(app, 'YomoriSkydive.dll', native)
-    _touch(app, 'server/Yomori.Host.exe')
-    (app / 'webbridge').mkdir()
-    flags = {'YomoriWebObservationVerified': 'true', 'YomoriWebInputVerified': 'false'}
-    digest = hashlib.sha256(native).hexdigest()
-    server = {'SkydiveNativeHash': digest}
-    pins = {'desktop': {**flags, 'SkydiveNativeHash': digest}, 'bridge': {**flags, 'YomoriBuildWebMedia': 'true'},
-            'server': server, 'media': {}, 'embedded': {}}
-    for file, key in [('Yomori.WebCapture.Windows.dll', 'WebCaptureWindowsHash'),
-                      *((f'webcapture/{name}.dll', f'WebCaptureDependency.{name}') for name in package_release._PICKER_DEPS)]:
-        _touch(backend, 'server/' + file, file.encode())
-        server[key] = hashlib.sha256(file.encode()).hexdigest()
-    for file, section, key in [('Yomori.WebMedia.Pion.exe', 'media', 'PionHash'),
-                               ('Yomori.WebMedia.NOTICES.txt', 'bridge', 'WebMediaNoticesHash')]:
-        _touch(backend, 'webbridge/' + file, file.encode())
-        pins[section][key] = hashlib.sha256(file.encode()).hexdigest()
-    return app, backend, pins
-
-
-def _stage_media(app: Path, backend: Path, pins: dict, *, reject=False) -> int:
-    with patch.object(package_release, '_workspace_media_manifest', return_value=pins):
-        try:
-            count = package_release._stage_workspace_media(app, backend)
-        except SystemExit:
-            if reject:
-                return 0
-            raise
-        assert not reject, '打包错误接受了混合、缺失或篡改的媒体组件'
-        return count
-
-
-def test_workspace_media_modes() -> None:
-    with tempfile.TemporaryDirectory() as scratch:
-        root = Path(scratch).resolve()
-        app, backend, pins = _media_fixture(root)
-        assert _stage_media(app, backend, pins) == 11
-        assert len(list((app / 'server/webcapture').glob('*.dll'))) == 8
-        assert not (app / 'server/YomoriSkydive.dll').exists()
-        for section in ('desktop', 'bridge'):
-            for key in ('YomoriWebObservationVerified', 'YomoriWebInputVerified'):
-                original = pins[section].pop(key)
-                _stage_media(app, backend, pins, reject=True)
-                pins[section][key] = 'false' if original == 'true' else 'true'
-                _stage_media(app, backend, pins, reject=True)
-                pins[section][key] = original
-        for section in ('desktop', 'bridge'):
-            pins[section]['YomoriWebInputVerified'] = 'true'
-        assert _stage_media(app, backend, pins) == 11
-        pins['bridge']['YomoriBuildWebMedia'] = 'false'
-        _stage_media(app, backend, pins, reject=True)
-        for section in ('desktop', 'bridge'):
-            pins[section]['YomoriWebObservationVerified'] = 'false'
-        pins['server'] = {}
-        _stage_media(app, backend, pins, reject=True)  # input without observation
-        for section in ('desktop', 'bridge'):
-            pins[section]['YomoriWebInputVerified'] = 'false'
-        pins['bridge']['YomoriBuildWebMedia'] = 'true'
-        _stage_media(app, backend, pins, reject=True)  # helper-only test build
-        pins['bridge']['YomoriBuildWebMedia'] = 'false'
-        ordinary = root / 'ordinary'
-        package_release._copy_tree(app, ordinary, skip_junk=False, skip_workspace=True)
-        with patch.dict('os.environ', {'YomoriWebObservationVerified': 'true', 'YomoriWebInputVerified': 'true',
-                                       'YomoriBuildWebMedia': 'true'}):
-            assert _stage_media(ordinary, backend, pins) == 0
-        assert {p.name for p in ordinary.iterdir()} == {'YomoriSkydive.dll'}
-        pins['server']['WebCaptureWindowsHash'] = '0' * 64
-        _stage_media(ordinary, backend, pins, reject=True)
-
-
-def test_workspace_media_rejects_missing_or_changed_files() -> None:
-    with tempfile.TemporaryDirectory() as scratch:
-        app, backend, pins = _media_fixture(Path(scratch).resolve())
-        for path in [app / 'YomoriSkydive.dll', *(p for p in backend.rglob('*') if p.is_file())]:
-            original = path.read_bytes()
-            path.unlink()
-            _stage_media(app, backend, pins, reject=True)
-            path.write_bytes(original + b'changed')
-            _stage_media(app, backend, pins, reject=True)
-            path.write_bytes(original)
-        for group in pins.values():
-            for key in list(group):
-                if key.endswith('Hash') or key.startswith('WebCaptureDependency.'):
-                    original = group.pop(key)
-                    _stage_media(app, backend, pins, reject=True)
-                    group[key] = '0' * 64
-                    _stage_media(app, backend, pins, reject=True)
-                    group[key] = original
-        pins['server']['WebCaptureDependency.Extra'] = '0' * 64
-        _stage_media(app, backend, pins, reject=True)
-
-
-def test_workspace_embedded_picker() -> None:
-    with tempfile.TemporaryDirectory() as scratch:
-        app, backend, pins = _media_fixture(Path(scratch).resolve())
-        image = app / 'server/Yomori.Host.exe'
-        with image.open('ab') as stream:
-            for path in (backend / 'server').rglob('*.dll'):
-                name = path.relative_to(backend / 'server').as_posix()
-                pins['embedded'][name] = {'type': 1, 'offset': stream.tell(), 'size': path.stat().st_size}
-                stream.write(path.read_bytes())
-                path.unlink()
-        assert _stage_media(app, backend, pins) == 11
-        before = image.read_bytes()
-        image.write_bytes(before[:-1] + b'!')
-        _stage_media(app, backend, pins, reject=True)
-        image.write_bytes(before)
-        entry = pins['embedded'].pop('Yomori.WebCapture.Windows.dll')
-        _stage_media(app, backend, pins, reject=True)
-        pins['embedded']['../unexpected.dll'] = entry
-        _stage_media(app, backend, pins, reject=True)
-        assert not (app / 'unexpected.dll').exists()
-
-
-def test_workspace_lock_gate() -> None:
-    installer = (TOOLS / 'installer.iss').read_text(encoding='utf-8-sig')
-    gate = installer.split('function HostCanBeReplaced(', 1)[1].split('end;', 1)[0]
-    for name in package_release._WORKSPACE_IMAGES:
-        assert "WorkspaceFileAvailable(Directory, '" + name.replace('/', '\\') + "')" in gate
-    assert 'if (ErrorCode = 2) or (ErrorCode = 3) then' in installer
-    assert "Result := HostCanBeReplaced(ExpandConstant('{app}'))" in installer
-    assert 'if not HostCanBeReplaced(Target) then' in installer
-
-
 def main() -> int:
     tests = (
         test_accepts_framework_and_win_x64_targets,
@@ -503,11 +342,6 @@ def main() -> int:
         test_workspace_requires_active_runtime_records,
         test_workspace_help_describes_default_launch,
         test_workspace_rejects_mixed_product_versions,
-        test_web_production_assets,
-        test_workspace_media_modes,
-        test_workspace_media_rejects_missing_or_changed_files,
-        test_workspace_embedded_picker,
-        test_workspace_lock_gate,
     )
     for test in tests:
         test()

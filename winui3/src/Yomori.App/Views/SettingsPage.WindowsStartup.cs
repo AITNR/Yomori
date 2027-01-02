@@ -55,12 +55,12 @@ public sealed partial class SettingsPage
         }
     }
 
-    private async void SubmitStartupPreference(StartupPreferenceCommand command, long generation)
+    private void SubmitStartupPreference(StartupPreferenceCommand command, long generation)
     {
         if (!IsCurrentLoad(generation)) return;
         try
         {
-            var result = await VM.SetStartupPreferenceAsync(command);
+            var result = VM.SetStartupPreference(command);
             if (!IsCurrentLoad(generation)) return;
             if (!result.Saved) ShowSaveStatus(false, command.RequestId);
             if (!result.RegistryRestored)

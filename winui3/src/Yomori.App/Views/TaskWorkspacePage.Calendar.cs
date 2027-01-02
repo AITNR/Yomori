@@ -55,11 +55,11 @@ public sealed partial class TaskWorkspacePage
         _calendarQueues = null;
         CalendarFooter.Children.Clear();
         var undo = IconButton("撤销最近一次排期调整 (Ctrl+Z)", "\uE7A7", Undo);
-        undo.IsEnabled = VM.CanEdit && VM.IsCurrentEditor(_calendar) && _calendar.CanUndo;
+        undo.IsEnabled = _calendar.CanUndo;
         Actions.Children.Add(undo);
         Actions.Children.Add(ActionButton("刷新", ReloadCalendarAsync, "\uE72C", subtle: true, iconOnly: true));
         var save = ActionButton("保存安排", async () => { await SaveCalendarAsync(); }, "\uE74E", primary: true);
-        save.IsEnabled = VM.CanEdit && VM.IsCurrentEditor(_calendar) && _calendar.IsDirty;
+        save.IsEnabled = _calendar.IsDirty;
         Actions.Children.Add(save);
 
         if (_page == DateTag)
@@ -144,7 +144,7 @@ public sealed partial class TaskWorkspacePage
             tools.Children.Add(Command("今日安排", () => Jump(DateTag), "\uE787"));
         var mode = Switch("日历模式", _calendar.Document.CalendarMode, SetModeAsync);
         CalendarFooter.Children.Add(Line(null, Stack(Row(Label("日历模式", 13, bold: true), mode),
-            Label(_calendar.Document.CalendarMode ? "按主控时间触发，需保持后台运行" : "仅手动运行", 12, true)), tools));
+            Label(_calendar.Document.CalendarMode ? "按主控时间触发，需保持程序运行" : "当前沿用旧版启动方式", 12, true)), tools));
     }
 
     private void SelectSlot(int index)
@@ -243,7 +243,7 @@ public sealed partial class TaskWorkspacePage
 
     private void Edit(Action<List<CalendarSlot>> change)
     {
-        if (Historical || !VM.CanEdit || !VM.IsCurrentEditor(_calendar)) return;
+        if (Historical) return;
         var inherited = _calendar.IsInherited(Key);
         _calendar.Edit(Key, change);
         if (inherited) Inform("已复制为独立安排", "保存后将覆盖这一天的全部时段。可以撤销或恢复继承。");
@@ -252,7 +252,7 @@ public sealed partial class TaskWorkspacePage
 
     private void Undo()
     {
-        if (!VM.CanEdit || !VM.IsCurrentEditor(_calendar) || !_calendar.CanUndo) return;
+        if (!_calendar.CanUndo) return;
         var key = _calendar.Undo();
         var page = key.Length == 0 ? _page : SetRule(key);
         _slotIndex = 0;
@@ -321,9 +321,7 @@ public sealed partial class TaskWorkspacePage
     {
         if (_calendar.IsDirty && !Yes(await DialogHelper.ShowMessageAsync("放弃所有未保存排期？",
             "重新读取磁盘中的安排，未保存的编辑将丢失。", "取消", "放弃并刷新"))) return;
-        await VM.ReloadCalendarAsync();
-        if (!IsLoaded) return;
-        _calendar = VM.CreateCalendarEditor();
+        _calendar.Reload();
         Notice.IsOpen = false;
         RenderPage();
     }
@@ -335,12 +333,12 @@ public sealed partial class TaskWorkspacePage
             Inform("暂时不能切换", "请等待任务结束并保存全部排期后再切换。");
             return;
         }
-        if (!Yes(await DialogHelper.ShowMessageAsync(active ? "启用日历模式？" : "关闭日历自动运行？",
-            active ? "后台运行时将自动触发已保存且获授权的定时时段。"
+        if (!Yes(await DialogHelper.ShowMessageAsync(active ? "启用日历模式？" : "切回旧版启动方式？",
+            active ? "首页和托盘的开始按钮将打开今日安排。程序启动后不再自动运行旧队列，已保存的定时时段会在主控运行时触发。"
                 : "停止后续定时触发，保留手动启动与日历安排。",
             "取消", "确认切换"))) return;
-        await VM.SetCalendarModeAsync(_calendar, active);
-        if (!IsLoaded) return;
+        _calendar.SetMode(active);
+        VM.RefreshCalendarClock();
         RenderPage();
     }
 
@@ -439,14 +437,9 @@ public sealed partial class TaskWorkspacePage
         if (JsonSerializer.Serialize(saved.Bindings) != JsonSerializer.Serialize(doc.Bindings))
             panel.Children.Add(Label("包含通道环境覆盖修改", 13, true));
         if (!Yes(await Ask("保存全部排期修改", panel, "确认保存"))) return false;
-        await VM.SaveCalendarAsync(_calendar);
-        if (!IsLoaded) return false;
+        _calendar.Save();
+        VM.RefreshCalendarClock();
         RenderPage();
-        if (_calendar.IsDirty)
-        {
-            Inform("仍有未保存的修改", "保存期间的排期调整已保留，请再次核对。", InfoBarSeverity.Warning);
-            return false;
-        }
         Inform("排期已保存", _calendar.Document.CalendarMode ? "下次触发时使用新安排。" : "开启日历模式后才会执行。", InfoBarSeverity.Success);
         return true;
     }
@@ -462,13 +455,13 @@ public sealed partial class TaskWorkspacePage
         var current = VM.ReadCalendar();
         if (current.Revision != revision)
         {
-            _calendar = VM.CreateCalendarEditor();
+            _calendar.Reload();
             RenderPage();
             Inform("安排已变化", "已刷新到最新版本。请核对时段、任务和通道后重新启动。", InfoBarSeverity.Warning);
             return;
         }
         var slot = Slots[_slotIndex];
-        var preview = await VM.CheckCalendarSlotAsync(current, slot, _date, channelId: channel);
+        var preview = VM.PreviewCalendarSlotStart(current, slot, _date, channelId: channel);
         if (preview.ReadyChannels == 0)
         {
             Inform("尚未启动", preview.Message);
@@ -486,7 +479,7 @@ public sealed partial class TaskWorkspacePage
         if (!Yes(await Ask($"启动今天的{slot.Time ?? "手动时段"} · {string.Join("、", runnable)}",
             new TextBlock { Text = preview.Message, TextWrapping = TextWrapping.Wrap }, "确认启动"))) return;
         var message = await VM.StartCalendarSlotAsync(_date, slot.Id, revision, channel);
-        _calendar = VM.CreateCalendarEditor();
+        _calendar.Reload();
         RenderPage();
         Inform("今日安排", message);
     }

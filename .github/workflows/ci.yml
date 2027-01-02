@@ -91,8 +91,6 @@ jobs:
         run: python winui3/tests/test_extension_manifest.py
       - name: 模块化离线回归
         run: python -m unittest discover -s winui3/tests -p "test_modular_*.py"
-      - name: 原版 WinUI 唯一入口、升级与整包证据回归
-        run: python -X utf8 -B -m unittest discover -s winui3/tests -p "test_original_*.py"
       # 打包检查使用独立的 main() 执行函数用例，unittest 不会收集这些函数。
       - name: 核心程序集打包离线回归
         run: python winui3/tests/test_modular_package.py

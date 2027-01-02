@@ -51,8 +51,7 @@ internal sealed class WorkspaceLiveControl : ISkyLiveControl
     private TaskCompletionSource? _publication;
 
     internal WorkspaceLiveControl(WorkspaceLiveMode mode, bool external, Action check,
-        Func<WorkspaceVideoFrame> returned, Func<Guid, ControlLiveRequest, CancellationToken, Task<ControlLiveResult>> submit,
-        InputPolicy? localPolicy = null)
+        Func<WorkspaceVideoFrame> returned, Func<Guid, ControlLiveRequest, CancellationToken, Task<ControlLiveResult>> submit)
     {
         _policy = new(mode switch
         {
@@ -60,12 +59,6 @@ internal sealed class WorkspaceLiveControl : ISkyLiveControl
             WorkspaceLiveMode.Relative => "relative",
             _ => throw new SkyRefusal(SkyDeny.Policy)
         });
-        if (localPolicy != null)
-        {
-            if (external || mode != WorkspaceLiveMode.Relative || !localPolicy.Valid || localPolicy.Strategy != "relative")
-                throw new SkyRefusal(SkyDeny.Policy);
-            _policy = localPolicy;
-        }
         (_external, _check, _returned, _submit) = (external, check, returned, submit);
     }
 
@@ -200,12 +193,7 @@ internal sealed class WorkspaceLiveControl : ISkyLiveControl
         Writes++;
         ControlLiveResult reply;
         try { reply = await _submit(operation, request, ct); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.normal.live-control.cancel.5d4d23d5", handledRoute: true);
-            throw;
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             FailureLog.Write("workspace.live-input", code: ex.HResult, localOnly: true);
@@ -240,12 +228,7 @@ internal sealed class WorkspaceLiveControl : ISkyLiveControl
         var publication = _publication = new(TaskCreationOptions.RunContinuationsAsynchronously);
         turn.Dispose();
         try { await publication.Task.WaitAsync(TimeSpan.FromSeconds(3), ct); }
-        catch (TimeoutException)
-        {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.forwarded.live-control.evidence.39a5a6c2", handledRoute: true);
-            throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
-        }
+        catch (TimeoutException) { throw SkyFramePolicy.Failure(CodexIssue.InputEvidence); }
         ct.ThrowIfCancellationRequested();
         Current();
         if (partial)

@@ -16,12 +16,8 @@ class Dev49Wiring(unittest.TestCase):
     def test_shared_owner_and_effects(self):
         vm = '\n'.join(text(p) for p in (APP / 'ViewModels').glob('MainViewModel*.cs'))
         app = text(APP / 'App.xaml.cs')
-        # The original window now shares one Host session across all page models.
-        self.assertEqual(app.count('new HostSession('), 1)
-        self.assertEqual(app.count('new HostPageModels('), 1)
-        self.assertLess(app.index('Session = new HostSession('), app.index('PageModels = new HostPageModels(Session)'))
-        for old in ('new McpLiveRuns(', 'new MainViewModel.McpStartHost', 'new YomoriMcpServer(', 'new MainViewModel('):
-            self.assertNotIn(old, app)
+        self.assertEqual(app.count('new McpLiveRuns('), 1)
+        self.assertNotIn('new MainViewModel.McpStartHost', app)
         for token in ('Runs = new RunSessionOwner(this);', '_calendar = new(_scheduler, CalendarPlans, Runs, this);',
                       '_agentPreflight = new(this);', '_logFeedback = RunLogFeedback.Create(',
                       '_scheduler.DrainAsync(', 'Runs.AuthorizeRemote(batch, session, command.Id)',
