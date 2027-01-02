@@ -1,8 +1,10 @@
 """Offline checks for the SDK source layout and the CI lanes that share Yomori.Core."""
 from collections import Counter
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -19,10 +21,18 @@ LOG = WINUI / "tests/Yomori.LogChecks/Yomori.LogChecks.csproj"
 SESSION = APP.parent / "Services/RdpChannelSession.cs"
 
 
-def source_tree(directory, pattern):
-    for path in directory.rglob(pattern):
-        if not {"bin", "obj"}.intersection(path.relative_to(directory).parts):
-            yield path
+def source_tree(directory, pattern, *, exclude=None):
+    for root, dirs, files in os.walk(directory):
+        folder = Path(root)
+        dirs[:] = [d for d in dirs if d not in {"bin", "obj"} and folder / d != exclude]
+        for name in files:
+            if (folder / name).match(pattern):
+                yield folder / name
+
+
+def projects(winui):
+    # Isolated test builds keep partial source snapshots here, including .csproj copies.
+    return source_tree(winui, "*.csproj", exclude=winui / "tests/build")
 
 
 def includes(project, *kinds):
@@ -60,17 +70,52 @@ class ModularProjects(unittest.TestCase):
     def test_all_session_consumers_reference_core_without_compiling_a_copy(self):
         core_sources = compiled(CORE)
         consumers = set()
-        for project in source_tree(WINUI, "*.csproj"):
+        for project in projects(WINUI):
             if project == CORE:
                 continue
-            with self.subTest(project=project.name):
+            with self.subTest(project=project.relative_to(WINUI).as_posix()):
                 files = compiled(project)
                 self.assertEqual(files.keys() & core_sources.keys(), set())
+                if project == APP:
+                    self.assertEqual(files[WINUI / "tools/GuiLocatorMath.cs"], 1)
                 if SESSION in files:
                     consumers.add(project)
                     self.assertEqual(files[SESSION], 1)
                     self.assertEqual(Counter(includes(project, "ProjectReference"))[CORE], 1)
         self.assertTrue({APP, RUNNER, LOG} <= consumers, consumers)
+
+    def test_only_test_build_snapshots_are_excluded_and_missing_links_still_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            winui = Path(directory)
+            actual = winui / "src/Yomori.App/Yomori.App.csproj"
+            snapshot = winui / "tests/build/run/src/Yomori.App/Yomori.App.csproj"
+            others = [winui / "src/build/Yomori.App.csproj", winui / "tests/fixture/build/Yomori.App.csproj",
+                      winui / "tests/build-tools/Yomori.App.csproj"]
+            for project in (actual, snapshot, *others):
+                project.parent.mkdir(parents=True)
+                project.write_text('<Project><ItemGroup><Compile Include="../../tools/GuiLocatorMath.cs" '
+                                   'Link="Models/GuiLocatorMath.cs" /></ItemGroup></Project>', encoding="utf-8")
+            self.assertEqual(set(projects(winui)), {actual, *others})
+            for project in (actual, *others):
+                with self.subTest(project=project), self.assertRaisesRegex(AssertionError, "no match for .*GuiLocatorMath"):
+                    compiled(project)
+
+    def test_desktop_build_requires_verified_observation_before_web_input(self):
+        app = ET.parse(APP)
+        for name in ("YomoriWebObservationVerified", "YomoriWebInputVerified"):
+            defaults = [(item.get("Condition"), item.text) for item in app.iter(name)]
+            self.assertEqual(defaults, [(f"'$({name})' == ''", "false")])
+        observation = "'$(YomoriWebObservationVerified)' == 'true'"
+        web_input = "'$(YomoriWebInputVerified)' == 'true'"
+        flags = [(item.get("Condition"), item.text) for item in app.iter("DefineConstants")
+                 if "YOMORI_WEB_" in (item.text or "")]
+        self.assertCountEqual(flags, [
+            (observation, "$(DefineConstants);YOMORI_WEB_OBSERVATION_VERIFIED"),
+            (f"{observation} and {web_input}", "$(DefineConstants);YOMORI_WEB_INPUT_VERIFIED"),
+        ])
+        errors = app.findall(".//Target[@Name='ValidateWebVerificationProperties'][@BeforeTargets='CoreCompile']/Error")
+        self.assertIn(f"{web_input} and '$(YomoriWebObservationVerified)' != 'true'",
+                      [item.get("Condition") for item in errors])
 
     def test_runner_links_each_edit_and_dispatch_source_once(self):
         files = compiled(RUNNER)

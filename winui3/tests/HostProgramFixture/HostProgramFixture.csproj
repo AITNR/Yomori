@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Infrastructure.Windows/Yomori.Infrastructure.Windows.csproj" />
+    <ProjectReference Include="../../src/Yomori.Contracts/Yomori.Contracts.csproj" />
+    <Compile Include="../../src/Yomori.Host/HostState.ProgramApprovals.cs" Link="HostState.ProgramApprovals.cs" />
+    <Compile Include="../../src/Yomori.Host/HostMigrationStorage.cs" Link="HostMigrationStorage.cs" />
+    <!-- The runner publishes HostWorker first. Never accept an executable hash from the caller. -->
+    <EmbeddedResource Include="$(HostWorkerDir)/HostWorker.exe" LogicalName="HostWorker.exe" />
+    <EmbeddedResource Include="$(HostWorkerDir)/HostWorker.dll" LogicalName="HostWorker.dll" />
+    <EmbeddedResource Include="$(HostWorkerDir)/HostWorker.deps.json" LogicalName="HostWorker.deps.json" />
+    <EmbeddedResource Include="$(HostWorkerDir)/HostWorker.runtimeconfig.json" LogicalName="HostWorker.runtimeconfig.json" />
+  </ItemGroup>
+  <Target Name="RequirePublishedWorker" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(HostWorkerDir)' == '' Or !Exists('$(HostWorkerDir)/HostWorker.exe')"
+           Text="Publish HostWorker in the same Actions job and pass HostWorkerDir." />
+  </Target>
+</Project>

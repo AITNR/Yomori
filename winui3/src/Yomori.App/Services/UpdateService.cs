@@ -167,26 +167,120 @@ public static class UpdateService
     /// </param>
     private static HttpClient GetClient(UpdateNetworkSettings network, TimeSpan? timeout = null, bool allowAutoRedirect = true)
     {
+        var host = network.Host;
+        var cache = host?.Cache ?? Clients;
         var mode = UpdateProxyModes.Normalize(network.ProxyMode);
         var proxyUrl = (network.ProxyUrl ?? string.Empty).Trim();
         var budget = timeout ?? DefaultHttpTimeout;
         var key = mode + "|" + proxyUrl + "|" + budget.TotalSeconds.ToString("0") + "|" + allowAutoRedirect + "|"
                   + Volatile.Read(ref _clientGeneration);
 
-        lock (Clients)
+        lock (cache)
         {
-            if (Clients.TryGetValue(key, out var cached))
+            host?.Check();
+            if (cache.TryGetValue(key, out var cached))
             {
                 return cached;
             }
 
-            var created = CreateClient(mode, proxyUrl, budget, allowAutoRedirect);
-            Clients[key] = created;
+            var created = CreateClient(mode, proxyUrl, budget, allowAutoRedirect, host);
+            cache[key] = created;
             return created;
         }
     }
 
-    private static HttpClient CreateClient(string proxyMode, string proxyUrl, TimeSpan timeout, bool allowAutoRedirect = true)
+    // Each Host generation owns its pool. Old snapshots keep the revoked object, never a
+    // lookup key which could acquire the replacement generation. Normal clients stay separate.
+    internal sealed class HostNetwork(Action requireReady)
+    {
+        private readonly CancellationTokenSource _stop = new();
+        internal CancellationToken Revoked => _stop.Token;
+        internal Dictionary<string, HttpClient> Cache { get; } = new(StringComparer.Ordinal);
+
+        internal void Check()
+        {
+            Revoked.ThrowIfCancellationRequested();
+            try { requireReady(); }
+            catch
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.update-service.check.9ac0600a", handledRoute: true);
+                Revoke();
+                throw;
+            }
+            Revoked.ThrowIfCancellationRequested();
+        }
+
+        internal void Revoke()
+        {
+            try { _stop.Cancel(); }
+            finally
+            {
+                lock (Cache)
+                {
+                    foreach (var client in Cache.Values) client.Dispose();
+                    Cache.Clear();
+                }
+            }
+        }
+    }
+
+    private sealed class HostHandler(HostNetwork host, HttpMessageHandler transport) : DelegatingHandler(transport)
+    {
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, host.Revoked);
+            host.Check();
+            var response = await base.SendAsync(request, linked.Token).ConfigureAwait(false);
+            try
+            {
+                // Headers can complete long before the stream. Keep revocation attached until
+                // the consumer closes the response, including redirects and non-download users.
+                response.Content = new HostContent(response.Content, host.Revoked);
+                linked.Token.ThrowIfCancellationRequested();
+                return response;
+            }
+            catch
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.forwarded.update-service.send.f4f48f6f", handledRoute: true);
+                response.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private sealed class HostContent : HttpContent
+    {
+        private readonly HttpContent _body;
+        private readonly CancellationTokenRegistration _registration;
+        internal HostContent(HttpContent body, CancellationToken revoked)
+        {
+            _body = body;
+            foreach (var header in body.Headers) Headers.TryAddWithoutValidation(header.Key, header.Value);
+            _registration = revoked.Register(static state => ((HttpContent)state!).Dispose(), body);
+        }
+        protected override Task<Stream> CreateContentReadStreamAsync() => _body.ReadAsStreamAsync();
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken token) => _body.ReadAsStreamAsync(token);
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => _body.CopyToAsync(stream, context);
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token) =>
+            _body.CopyToAsync(stream, context, token);
+        protected override bool TryComputeLength(out long length)
+        {
+            length = _body.Headers.ContentLength ?? -1;
+            return length >= 0;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) { _registration.Dispose(); _body.Dispose(); }
+            base.Dispose(disposing);
+        }
+    }
+
+    private static HttpClient CreateClient(string proxyMode, string proxyUrl, TimeSpan timeout, bool allowAutoRedirect, HostNetwork? host)
     {
         var handler = new HttpClientHandler { AllowAutoRedirect = allowAutoRedirect };
 
@@ -209,6 +303,7 @@ public static class UpdateService
                 var endpoint = ResolveProxy(proxyUrl);
                 if (endpoint is null)
                 {
+                    if (host != null) throw new InvalidOperationException("自定义代理地址无效，请重新核对。");
                     // 填了但解析不出来 → 退回系统代理，而不是"静默不用代理"。
                     // 检查更新照常能走；用户会从结果里看到是网络问题还是没更新。
                     handler.UseProxy = true;
@@ -234,7 +329,7 @@ public static class UpdateService
                 break;
         }
 
-        var client = new HttpClient(handler) { Timeout = timeout };
+        var client = new HttpClient(host == null ? handler : new HostHandler(host, handler)) { Timeout = timeout };
 
         // GitHub 接口要求带 User-Agent，缺了直接 403；Accept 用官方推荐的那个
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("Yomori", "1.0"));
@@ -1307,6 +1402,9 @@ public static class UpdateService
         TimeSpan? readIdleTimeout = null,
         bool? mirrorDelivery = null)
     {
+        using var lifetime = network.Host == null ? null :
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, network.Revoked);
+        if (lifetime != null) cancellationToken = lifetime.Token;
         var attempt = Guid.NewGuid().ToString("N");
         var id = correlation ?? attempt;
         var partPath = correlation is null ? targetPath + ".part" : $"{targetPath}.{attempt}.part";
@@ -1413,6 +1511,7 @@ public static class UpdateService
             }
 
             phase = "publish-file";
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(partPath, targetPath, overwrite: true);
             cleanupPartial = false;
             if (correlation is not null)
@@ -1473,6 +1572,9 @@ public static class UpdateService
 /// </param>
 public readonly record struct UpdateNetworkSettings(string ProxyMode, string ProxyUrl)
 {
+    internal UpdateService.HostNetwork? Host { get; init; }
+    internal CancellationToken Revoked => Host?.Revoked ?? CancellationToken.None;
+
     /// <summary>从配置里取一份快照。传值而不是传 AppConfig，避免后台线程长时间持有可变对象。</summary>
     public static UpdateNetworkSettings FromConfig(AppConfig config) =>
         new(config.UpdateProxyMode, config.UpdateProxyUrl);

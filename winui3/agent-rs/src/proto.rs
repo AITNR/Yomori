@@ -205,6 +205,10 @@ pub enum Frame {
         phase: String,
         #[serde(rename = "terminalOutcome", default, skip_serializing_if = "String::is_empty")]
         terminal_outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paused: Option<bool>,
+        #[serde(rename = "pauseRevision", default, skip_serializing_if = "Option::is_none")]
+        pause_revision: Option<u64>,
         #[serde(rename = "statusText", default)]
         status_text: String,
         #[serde(rename = "currentTask", default)]
@@ -278,6 +282,8 @@ pub enum Frame {
         id: String,
         #[serde(default)]
         paused: bool,
+        #[serde(rename = "pauseRevision", default, skip_serializing_if = "Option::is_none")]
+        pause_revision: Option<u64>,
     },
     CaptureLogError {
         id: String,
@@ -522,6 +528,21 @@ pub fn read_frame<R: Read>(reader: &mut BufReader<R>) -> Result<Option<Frame>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_wire_preserves_absence_and_explicit_false() {
+        let legacy = r#"{"type":"set_paused","id":"a","paused":true}"#;
+        assert_eq!(parse_line(legacy).unwrap().to_line().unwrap(), legacy);
+        let request = r#"{"type":"set_paused","id":"a","paused":false,"pauseRevision":2}"#;
+        assert_eq!(parse_line(request).unwrap().to_line().unwrap(), request);
+        let legacy_status = parse_line(r#"{"type":"status","id":"a","phase":"running"}"#).unwrap();
+        assert!(matches!(legacy_status, Frame::Status { paused: None, pause_revision: None, .. }));
+        let status = parse_line(r#"{"type":"status","id":"a","paused":false,"pauseRevision":0}"#).unwrap();
+        assert!(matches!(status, Frame::Status { paused: Some(false), pause_revision: Some(0), .. }));
+        let wire: Value = serde_json::from_str(&status.to_line().unwrap()).unwrap();
+        assert_eq!(wire["paused"].as_bool(), Some(false));
+        assert_eq!(wire["pauseRevision"].as_u64(), Some(0));
+    }
 
     #[test]
     fn window_mcp_wire_contract() {

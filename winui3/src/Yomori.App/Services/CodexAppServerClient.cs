@@ -73,7 +73,12 @@ internal sealed class CodexAppServerClient : IDisposable
             if ((attributes & FileAttributes.ReparsePoint) != 0) throw IsolationError();
             return attributes;
         }
-        catch (FileNotFoundException) { return null; }
+        catch (FileNotFoundException)
+        {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.normal.codex-client.entry.05be855e", handledRoute: true);
+            return null;
+        }
     }
 
     private static string LoginDirectory(string parent, string name, bool requireNew = false)
@@ -120,6 +125,8 @@ internal sealed class CodexAppServerClient : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException
             or ArgumentException or NotSupportedException)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.codex-client.login.89244ec0", handledRoute: true);
             throw IsolationError();
         }
     }

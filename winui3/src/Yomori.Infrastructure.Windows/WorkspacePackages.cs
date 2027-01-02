@@ -7,10 +7,10 @@ namespace Yomori.Backend.Windows;
 
 // All project, source, directory and filename choices are made from the installed catalog.
 // Network work is independent of the host command gate and survives a viewer disconnect.
-public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguration config) : IDisposable
+public sealed partial class WorkspacePackages(Workspace workspace, WorkspaceConfiguration config) : IDisposable
 {
     private sealed record Preview(Guid Id, string Version, LaunchProject Project, ScriptSetup.Entry? Installed,
-        ScriptPackageTransfer.Candidate Candidate, long Created);
+        ScriptPackageTransfer.Candidate Candidate, long Created, string? Selected, string? Digest);
     private Preview? _preview;
     private sealed record UpdatePreview(Guid Id, string Config, string Version, string Url, long Created);
     private UpdatePreview? _update;
@@ -73,7 +73,9 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
         var project = command.Method is "update-check" or "update-download" ? null : LaunchPresetStore.Library.Projects.SingleOrDefault(p => p.Id == command.Target)
             ?? throw new InvalidOperationException("请选择目录中的脚本。");
         var preview = _preview;
-        if (install && (preview == null || command.Instance != preview.Id || preview.Project != project ||
+        var selected = command.TaskEdit?.Source;
+        if (command.TaskEdit != null && !TaskEditorWire.ValidEnvelope(command)) throw new InvalidOperationException("脚本来源未确认。");
+        if (install && (preview == null || selected != preview.Selected || command.Instance != preview.Id || preview.Project != project ||
             command.Version != preview.Version || Environment.TickCount64 - preview.Created > 600000))
             throw new InvalidOperationException("安装预览已过期，请重新检查版本。");
         if (install && !canReplace) throw new InvalidOperationException("请在未授权本机执行和代理派发的后台中安装或更新，完成后重新核对并授权程序。");
@@ -108,9 +110,9 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
                         Message = result.Message, Version = result.Latest?.Version, Installed = UpdateService.CurrentVersion };
                     return;
                 }
-                var entries = Installed(workspace, project);
+                var entries = SelectedEntries(workspace, project, selected);
                 var installed = entries.FirstOrDefault();
-                var programs = entries.Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray();
+                var programs = entries.Where(e => e.Managed).Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray();
                 if (command.Method == "package-inspect")
                 {
                     _view = basis with { Phase = "installed-check", Installed = installed?.Version, Programs = programs,
@@ -133,16 +135,18 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
                         if (UpdateService.CompareVersions(release, prior.Value) <= 0)
                         { _view = result with { Message = "已安装版本无需更新。" }; return; }
                     }
-                    _preview = new(command.Operation, command.Version!, project, installed, candidate, Environment.TickCount64);
+                    _preview = new(command.Operation, command.Version!, project, installed, candidate, Environment.TickCount64,
+                        selected, installed == null ? null : EntryDigest(installed.Path));
                     _view = result with { Phase = "preview", Message = installed == null ? "可下载，等待确认。" : "可在原目录更新，等待确认。" };
                     return;
                 }
                 bool Valid()
                 {
                     config.CheckCurrent();
-                    var current = Installed(workspace, project);
+                    var current = SelectedEntries(workspace, project, selected);
                     return !token.IsCancellationRequested && config.Version == preview!.Version &&
-                        (preview.Installed == null ? current.Length == 0 : current.Length == 1 && current[0].Id == preview.Installed.Id);
+                        (preview.Installed == null ? current.Length == 0 : current.Length == 1 && current[0].Id == preview.Installed.Id &&
+                            EntryDigest(current[0].Path) == preview.Digest);
                 }
                 if (!Valid()) throw new InvalidOperationException("安装目标已改变。");
                 var delivery = await ScriptPackageTransfer.DeliveryAsync(preview!.Candidate, project, network, token);
@@ -157,12 +161,13 @@ public sealed class WorkspacePackages(Workspace workspace, WorkspaceConfiguratio
                     package, installed?.Path, hash,
                     async file => (await ScriptPackageTransfer.DownloadAsync(package, file, network, hash, progress, token,
                         command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null)).Ok,
-                    () => Task.FromResult(Valid()), token, command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null);
+                    () => Task.FromResult(Valid()), token, command.Operation.ToString("N"), preview.Candidate.MirrorPlatform != null,
+                    recheckInstalled: path => path == preview.Installed?.Path && Valid());
                 published = resultCode is "installed" or "updated";
                 if (published) workspace.RefreshManaged();
                 var done = published;
                 _view = download with { Phase = done ? resultCode : resultCode == "manual_required" ? "manual" : "failed",
-                    Programs = done ? Installed(workspace, project).Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray() : programs,
+                    Programs = done ? SelectedEntries(workspace, project, selected).Where(e => e.Managed).Select(e => Workspace.Key(project.Id, workspace.Packages, e.Path)).ToArray() : programs,
                     Message = resultCode switch
                     {
                         "installed" => "安装完成。请核对程序并重新启动后台授权执行。",

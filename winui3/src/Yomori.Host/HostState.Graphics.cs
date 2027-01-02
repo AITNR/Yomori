@@ -18,6 +18,7 @@ internal sealed partial class HostState
     };
     private void RetireGpu(GraphicsSession session)
     {
+        RetireWebObservation(session.Instance);
         _pictures.Remove(session.Instance);
         if (session.Target.Mode == "direct_gpu" && _gpu.TryGetValue(session.Target.Channel, out var current)) current.Retire();
     }
@@ -64,7 +65,7 @@ internal sealed partial class HostState
             if (_surfaces.Count >= 16 || _surfaces.Values.Any(s => s.Target.Channel == target.Channel ||
                 (s.Target.Host == target.Host && string.Equals(s.Target.User, target.User, StringComparison.OrdinalIgnoreCase))))
                 throw new InvalidOperationException("目标已有图形宿主或已达数量上限，请接回原画面。");
-            var session = new GraphicsSession(command.Operation, target);
+            var session = new GraphicsSession(command.Operation, target, _config.WorkingSetTrimCancellation);
             _surfaces.Add(session.Instance, session);
             return session.Instance.ToString("N");
         }
@@ -95,7 +96,14 @@ internal sealed partial class HostState
             if (!session.View.Mounted) RetireGpu(session);
             if (!direct && (c.Adapter != 0 || c.Binding != Guid.Empty))
                 throw new InvalidOperationException("当前画面不接受直传绑定。");
-            if (c.Method == "surface-observe")
+            if (c.Method == "surface-mute")
+            {
+                if (peer <= 0 || !_allowGraphics || _maintenance || _blocked || ShuttingDown ||
+                    c.Enabled is not bool muted || c.Operation != Guid.Empty || c.Version != _config.Version ||
+                    c.Name != session.Target.Mode || session.View.State is not ("connected" or "presenting")) return Busy(id);
+                session.SetMuted(muted);
+            }
+            else if (c.Method == "surface-observe")
             {
                 if (c.Enabled == null || c.Operation != Guid.Empty || session.Target.Mode != "embedded" || peer <= 0)
                     throw new InvalidOperationException("请在已连接的 FreeRDP AVC444 通道上设置后台提醒。");
@@ -254,8 +262,10 @@ internal sealed partial class HostState
     }
     public void Dispose()
     {
+        _planAgents?.Dispose();
         _findings.Dispose();
         _packages.Dispose();
+        StopScriptAdaptations();
         foreach (var gpu in _gpu.Values) gpu.Retire();
         foreach (var gpu in _gpu.Values) gpu.Dispose();
         foreach (var session in _surfaces.Values) session.Close();

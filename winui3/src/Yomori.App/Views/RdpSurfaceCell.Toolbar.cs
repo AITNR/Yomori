@@ -2,6 +2,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
 using Yomori.Models;
+using Yomori.ViewModels;
+using FailureLog = global::Yomori.Services.FailureLog;
 
 namespace Yomori.Views;
 
@@ -94,10 +96,54 @@ public sealed partial class RdpSurfaceCell
         menu.Items.Clear();
         var channel = _channelId;
         var version = ++_menuVersion;
+        // An open menu can outlive the connection even when the slot and channel stay unchanged.
+        var display = _key ?? VM.Identity(channel);
         Add(layout.Promote, "设为主画面", PromoteButton, OnPromoteButtonClicked);
         Add(layout.PopOut, "弹出为独立窗口", PopOutButton, OnPopOutClicked);
+        var key = _key;
         var access = VM.CaptureSkydiveAccess();
-        if (access())
+        if (key.HasValue && VM.Surface(channel) is { } view)
+        {
+            var locked = App.RemoteChannel.Channel(channel)?.InputLocked == true;
+            ActionItem(locked ? "解除通道输入锁" : "锁定通道输入", async () =>
+            {
+                if (App.RemoteChannel.Channel(channel)?.InputLocked == locked) await VM.SetInputLockAsync(channel, !locked);
+            });
+            if (view.Mode == "embedded")
+                ActionItem(view.BackgroundPicture ? "关闭后台静止提醒" : "开启后台静止提醒", () => VM.ToggleObservationAsync(key.Value));
+            if (access() && !_multi && view.Mode == "direct_gpu")
+            {
+                var sky = (ISkydivePage)App.PageModels;
+                if (sky.SkyBusy) ActionItem("停止实时观察", () => { sky.StopSky(); return Task.CompletedTask; });
+                else
+                {
+                    ActionItem("实时观察", () => sky.StartSkyAsync(channel));
+                    ActionItem("等待本机确认委派", () => sky.StartSkyAsync(channel, true));
+                    ActionItem("核对目标和预览", () => sky.InspectSkyAsync(channel));
+                }
+            }
+        }
+        void ActionItem(string caption, Func<Task> action)
+        {
+            var item = new MenuFlyoutItem { Text = caption };
+            item.Click += async (_, _) =>
+            {
+                if (!IsLoaded || version != _menuVersion || _channelId != channel || key != VM.Identity(channel)) return;
+                DisplayView.Revoke();
+                try
+                {
+                    await DisplayView.Releasing;
+                    if (IsLoaded && version == _menuVersion && key == VM.Identity(channel)) await action();
+                }
+                catch (Exception ex)
+                {
+                    FailureLog.Write("graphics.menu", ex, localOnly: true);
+                    App.Capture.ReportDisplay("画面操作未确认，请检查后台状态。");
+                }
+            };
+            menu.Items.Add(item);
+        }
+        if (access() && CodexRequested != null)
             Add(SurfaceActionPlacement.More, "在 Skydive 中打开", MoreButton,
                 (_, _) => { if (access()) CodexRequested?.Invoke(this, channel); });
         _fullScreenMenuItem = Add(layout.FullScreen, FullScreenMenuText, FullScreenButton, OnFullScreenClicked);
@@ -115,6 +161,8 @@ public sealed partial class RdpSurfaceCell
             {
                 if (version != _menuVersion || channel.Length == 0 || channel != _channelId ||
                     !IsLoaded || Visibility != Visibility.Visible || !source.IsEnabled) return;
+                if ((source == PopOutButton || source == FullScreenButton) &&
+                    (display == null || display != VM.Identity(channel))) return;
                 click(source, args);
             };
             menu.Items.Add(item);

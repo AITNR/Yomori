@@ -8,7 +8,11 @@ $install = Join-Path $root 'installed'
 $archive = Join-Path $root 'portable.zip'
 $sky = 'yomori-skydive.exe', 'YomoriSkydive.dll', 'Skydive-NOTICES.txt'
 $watchdog = 'Yomori.Watchdog.exe', 'Yomori.Watchdog.dll', 'Yomori.Watchdog.deps.json', 'Yomori.Watchdog.runtimeconfig.json'
-$backend = 'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'Yomori.Shared.Windows.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'
+$backend = 'Yomori.Client.dll', 'Yomori.Contracts.dll', 'Yomori.Transport.dll', 'Yomori.Shared.Windows.dll',
+    'Yomori.Lan.dll', 'QRCoder.dll', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe',
+    'webbridge/Yomori.WebBridge.exe', 'web/Yomori.Web.exe', 'web/wwwroot/index.html',
+    'web/wwwroot/assets/index-abcdEF_0.js', 'web/wwwroot/assets/index-12345678.css'
+$script:checks = 0
 function Assert-Pair([bool] $Valid, [string] $Case) {
     [IO.Compression.ZipFile]::CreateFromDirectory($install, $archive, [IO.Compression.CompressionLevel]::Fastest, $true)
     foreach ($params in @(@{VerifyDir=$install}, @{VerifyZip=$archive})) {
@@ -16,6 +20,7 @@ function Assert-Pair([bool] $Valid, [string] $Case) {
         try { & $verifier -SourceDir $source @params 6>$null }
         catch { if ($Valid) { throw }; $accepted = $false }
         if ($accepted -ne $Valid) { throw "Unexpected result: $Case $($params.Keys)" }
+        $script:checks++
     }
     Remove-Item -LiteralPath $archive
 }
@@ -48,14 +53,20 @@ public class PayloadFixture { }
         [IO.File]::WriteAllText($file, 'changed')
         Assert-Pair $false "changed $name"
         Copy-Item -LiteralPath (Join-Path $source $name) -Destination $file -Force
-        Copy-Item -LiteralPath $file -Destination $nested
+        $extra = if ($name.StartsWith('web/wwwroot/')) { Join-Path $install 'web/wwwroot/extra' } else { $nested }
+        [void][IO.Directory]::CreateDirectory($extra)
+        Copy-Item -LiteralPath $file -Destination $extra
         Assert-Pair $false "duplicate $name"
-        Remove-Item -LiteralPath (Join-Path $nested ([IO.Path]::GetFileName($name)))
+        Remove-Item -LiteralPath (Join-Path $extra ([IO.Path]::GetFileName($name)))
     }
+    $map = Join-Path $install 'web/wwwroot/assets/index-abcdEF_0.js.map'
+    [IO.File]::WriteAllText($map, 'source map')
+    Assert-Pair $false 'source map'
+    Remove-Item -LiteralPath $map
     Assert-Pair $true 'restored'
     [IO.File]::WriteAllText((Join-Path $nested 'WindowInputProbe.exe'), 'probe')
     Assert-Pair $false 'probe'
-    Write-Host 'PASS 94 install/portable payload checks'
+    Write-Host "PASS $script:checks install/portable payload checks"
 } finally {
     if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

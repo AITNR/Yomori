@@ -1,243 +1,75 @@
-using System;
-using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
-using System.Linq;
-using System.Security.Cryptography;
-using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
-using Yomori.Models;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Yomori.Helpers;
 using Yomori.Services;
+using Yomori.ViewModels;
 
 namespace Yomori.Views;
 
 public sealed partial class StatsPage
 {
-    private sealed record TimelineLogLine(DateTime Time, string Original, string Message);
+    private Task ShowTimelineErrorAsync(TimelineEvent item) => item.Run == null ? Task.CompletedTask : ShowRunHistoryAsync(item.Run);
 
-    private sealed record TimelineErrorLog(string Original, IReadOnlyList<TimelineLogLine> Lines, string? ScriptPath = null)
+    private async Task ShowRunHistoryAsync(RuntimeStatsRun run)
     {
-        public static TimelineErrorLog Unavailable(string message) => new(message, Array.Empty<TimelineLogLine>());
-    }
-
-    private sealed record TimelineLogAnalysis(string CachePath, string? Projection, string Model, string Identity,
-        string LabelIdentity);
-
-    private static TimelineLogAnalysis? ReadTimelineLogAnalysis(TimelineErrorLog log, string taskName)
-    {
-        if (log.Lines.Count == 0 || !TaskLogModel.Enabled) return null;
-
-        // The excerpt can grow while late log lines are still arriving.
-        var model = TaskLogModel.Identity;
-        var identity = LogAnalysisIdentity.For(model);
-        var labelIdentity = LogAnalysisIdentity.LabelIdentity(log.ScriptPath);
-        var hash = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            Version = identity.StructureVersion, Identity = identity.Key, LabelIdentity = labelIdentity,
-            taskName, log.ScriptPath, log.Original,
-        }));
-        var path = Path.Combine(AppPaths.StatsDir, "log-analysis", Convert.ToHexString(hash) + ".txt");
-        string? projection = null;
-        try { projection = File.ReadAllText(path); }
-        catch (FileNotFoundException) {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.normal.stats-page-error-log.read-timeline-log-a.8d7af439", handledRoute: true);
-        }
-        catch (DirectoryNotFoundException) {
-            if (FailureLog.HandledRouteTraceEnabled)
-                FailureLog.Write("catch-route.normal.stats-page-error-log.read-timeline-log-a.efa026fa", handledRoute: true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            FailureLog.Write("stats-page.read-projection", error);
-        }
-        return new TimelineLogAnalysis(path, projection, model, identity.Key, labelIdentity);
-    }
-
-    private static void SaveTimelineLogAnalysis(string path, string projection)
-    {
-        const int maxCachedExcerpts = 64;
-        var directory = Path.GetDirectoryName(path)!;
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        if (_showingErrorScreenshot || XamlRoot is not { } root || !_active || _statsLifetime == null ||
+            VM is not HostPageModels source || !Guid.TryParseExact(run.Record.SessionId, "N", out var batch)) return;
+        _showingErrorScreenshot = true;
+        CloseErrorPreview();
+        using var view = CancellationTokenSource.CreateLinkedTokenSource(_statsLifetime.Token, source.HistoryConnection);
+        using var reading = CancellationTokenSource.CreateLinkedTokenSource(view.Token);
         try
         {
-            Directory.CreateDirectory(directory);
-            File.WriteAllText(temporary, projection);
-            File.Move(temporary, path, overwrite: true);
-            foreach (var old in new DirectoryInfo(directory).EnumerateFiles("*.txt")
-                         .OrderByDescending(file => file.LastWriteTimeUtc).Skip(maxCachedExcerpts))
-                old.Delete();
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            FailureLog.Write("stats-page.write-projection", error);
-        }
-        finally
-        {
-            try { File.Delete(temporary); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            var text = new TextBlock { Text = "正在读取该通道的批次异常…", TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
+            var dialog = new ContentDialog
             {
-                FailureLog.Write("stats-page.delete-projection-temp", error);
+                XamlRoot = root, Title = run.Source + " · 批次异常与警告", CloseButtonText = "关闭",
+                Content = new ScrollViewer { Content = text, MaxHeight = 460, MinWidth = Math.Min(320, Math.Max(0, root.Size.Width - 112)) },
+                PrimaryButtonText = "查看批次日志", SecondaryButtonText = source.HistoryHasShots && run.Channel.Length > 0 ? "通道截图" : ""
+            };
+            Task? replay = null;
+            dialog.Opened += (_, _) =>
+            {
+                if (view.IsCancellationRequested) dialog.Hide();
+                else replay = ReplayAsync();
+            };
+            using var close = view.Token.Register(() => DispatcherQueue.TryEnqueue(() => { if (dialog.IsLoaded) dialog.Hide(); }));
+            ContentDialogResult result;
+            try { result = await DialogHelper.ShowAsync(dialog); }
+            finally
+            {
+                reading.Cancel();
+                if (replay != null) await replay;
             }
-        }
-    }
+            if (view.IsCancellationRequested || !_active) return;
+            if (result == ContentDialogResult.Primary) await source.LocateRunAsync(batch, view.Token);
+            if (result == ContentDialogResult.Secondary) await source.ShowGraphicsShotsAsync(run.Record.SessionId, root, run.Channel);
 
-    private Task<TimelineErrorLog> LoadTimelineErrorLogAsync(TimelineEvent item)
-    {
-        var source = VM.CaptureStatsTimelineLogSource(item.Source, item.Task, item.Error.Channel, item.Error.ScreenshotPath);
-        var channel = source.Channel;
-        if (channel is null)
-            return Task.FromResult(TimelineErrorLog.Unavailable("无法确定这次异常对应的日志通道。"));
-        return Task.Run(() => ReadTimelineErrorLog(item, channel) with { ScriptPath = source.ScriptPath });
-    }
-
-    private static TimelineErrorLog ReadTimelineErrorLog(TimelineEvent item, string channel)
-    {
-        var from = item.Error.Time.AddMinutes(-2);
-        var to = item.Error.Time.AddSeconds(30);
-        if (item.Run is { } run)
-        {
-            if (run.StartedAt.AddSeconds(-1) > from) from = run.StartedAt.AddSeconds(-1);
-            if (run.CompletedAt.AddSeconds(1) < to) to = run.CompletedAt.AddSeconds(1);
-        }
-        var roots = ExternalLogStore.ViewRoots().Select(root => root.Path).ToArray();
-        var matches = new List<TimelineLogLine>();
-        var readFailed = false;
-        var readId = Guid.NewGuid().ToString("N");
-
-        for (var day = from.Date; day <= to.Date; day = day.AddDays(1))
-        {
-            var relativePath = Path.GetRelativePath(
-                ExternalLogStore.RootDir, ExternalLogStore.TodayFilePath(channel, day));
-            var candidates = roots.Select(root => Path.Combine(root, relativePath)).ToArray();
-            if (day == item.Error.Time.Date && item.Error.ArchivePath.Length > 0)
-                candidates = candidates.Prepend(item.Error.ArchivePath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            foreach (var path in candidates)
+            async Task ReplayAsync()
             {
-                var previousCount = matches.Count;
                 try
                 {
-                    using var stream = new FileStream(path,
-                        FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    using var reader = new StreamReader(stream);
-                    while (reader.ReadLine() is { } line)
+                    var result = await source.HistoryFindingsAsync(run, reading.Token);
+                    if (!reading.IsCancellationRequested) text.Text = result;
+                }
+                catch (Exception error)
+                {
+                    if (!reading.IsCancellationRequested)
                     {
-                        if (line.Length < 14 || !line.StartsWith('[') || line[9] != ']'
-                            || line[10] != ' ' || line[11] != '['
-                            || !TimeSpan.TryParseExact(line.AsSpan(1, 8), @"hh\:mm\:ss",
-                                CultureInfo.InvariantCulture, out var time))
-                            continue;
-
-                        var timestamp = day + time;
-                        if (timestamp < from || timestamp > to)
-                            continue;
-
-                        var endOfTask = line.IndexOf("] ", 12, StringComparison.Ordinal);
-                        if (endOfTask < 0)
-                            continue;
-
-                        var task = line[12..endOfTask];
-                        if (string.Equals(task, item.Task, StringComparison.OrdinalIgnoreCase))
-                            matches.Add(new TimelineLogLine(timestamp, line, line[(endOfTask + 2)..]));
+                        FailureLog.Write("stats.replay-history", code: error.HResult, localOnly: true, coalesce: true);
+                        text.Text = "暂时无法读取异常。仍可查看本批次的日志与任务事件。";
                     }
-                    if (matches.Count > previousCount) break;
-                }
-                catch (Exception error) when (error is (FileNotFoundException or DirectoryNotFoundException) &&
-                    !string.Equals(path, item.Error.ArchivePath, StringComparison.OrdinalIgnoreCase)) {
-                    if (FailureLog.HandledRouteTraceEnabled)
-                        FailureLog.Write("catch-route.normal.stats-page-error-log.read-timeline-error.401c4eac", handledRoute: true);
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                {
-                    readFailed = true;
-                    FailureLog.Write("stats-page.read-error-log", error, readId, observations: matches.Count - previousCount);
                 }
             }
         }
-
-        if (matches.Count == 0)
-            return TimelineErrorLog.Unavailable(readFailed
-                ? "无法读取这次异常对应的日志。" : "异常发生前后没有找到该脚本的日志。");
-
-        var lines = matches.Distinct()
-            .OrderBy(entry => (entry.Time - item.Error.Time).Duration())
-            .Take(120)
-            .OrderBy(entry => entry.Time)
-            .ToArray();
-        return new TimelineErrorLog(string.Join(Environment.NewLine, lines.Select(entry => entry.Original)), lines);
-    }
-
-    private static async Task<string?> FormatTimelineErrorLogAsync(TimelineErrorLog log, string taskName,
-        TimelineLogAnalysis analysis, CancellationToken cancellation)
-    {
-        cancellation.ThrowIfCancellationRequested();
-        using var usage = TaskLogModel.Acquire();
-        if (usage.ActiveSession is not { } session || analysis.Model != session.Identity) return null;
-        if (analysis.Identity != LogAnalysisIdentity.For(session.Identity).Key) return null;
-
-        var pipeline = new ExternalLogPipeline(ExternalLogViews.Panel, null, null);
-        bool? ready = null;
-        var completed = true;
-        var panel = new TaskLogPanel(async input =>
+        catch (Exception error)
         {
-            ready ??= await session.CheckReadyAsync(cancellation).ConfigureAwait(false);
-            if (ready != true) return null;
-            var label = await session.ClassifyLabelAsync(input, cancellation).ConfigureAwait(false);
-            if (label is null) completed = false;
-            return label;
-        });
-        var labels = LogLabelStore.Get(log.ScriptPath);
-        pipeline.SetLabels(labels);
-        var output = new List<string>(log.Lines.Count);
-        var projected = new List<ExternalLogLine>();
-        var evidenceTimes = new Dictionary<string, DateTime>(StringComparer.Ordinal);
-        foreach (var entry in log.Lines)
-        {
-            cancellation.ThrowIfCancellationRequested();
-            if (!ReferenceEquals(usage.ActiveSession, session)) return null;
-            var parsed = TaskLogFindings.ParseMessage(entry.Message, out var message);
-            // An archive excerpt often starts in the middle of a task. Read the
-            // author's focus and named steps without depending on a start callback.
-            if (TaskLogPanel.DescribeMaafwScreenshotLine(message, labels) is { } evidence)
+            if (!view.IsCancellationRequested)
             {
-                if (!evidenceTimes.TryGetValue(evidence, out var previous) || entry.Time - previous >= TimeSpan.FromSeconds(5))
-                {
-                    evidenceTimes[evidence] = entry.Time;
-                    output.Add($"[{entry.Time.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}] {evidence}");
-                }
-                continue;
-            }
-            if (parsed.Text.Length == 0) continue;
-
-            projected.Clear();
-            pipeline.Append(parsed, message, null, projected);
-            await AppendAsync(projected, entry.Time).ConfigureAwait(false);
-            if (ready is false) return null;
-        }
-        await AppendAsync(pipeline.Tick(), log.Lines[^1].Time).ConfigureAwait(false);
-        cancellation.ThrowIfCancellationRequested();
-        if (ready is false || !ReferenceEquals(usage.ActiveSession, session)) return null;
-
-        var projection = string.Join(Environment.NewLine, output);
-        if (completed && analysis.Identity == LogAnalysisIdentity.For(session.Identity).Key &&
-            analysis.LabelIdentity == LogAnalysisIdentity.LabelIdentity(log.ScriptPath))
-            SaveTimelineLogAnalysis(analysis.CachePath, projection);
-
-        // The dialog already switches to the original excerpt when formatting is unavailable.
-        return projection.Length == 0 ? null : projection;
-
-        async Task AppendAsync(IEnumerable<ExternalLogLine> lines, DateTime timestamp)
-        {
-            foreach (var line in lines)
-            {
-                cancellation.ThrowIfCancellationRequested();
-                var shaped = await panel.Prepare(line, taskName).ConfigureAwait(false);
-                if (shaped.Text.Length == 0) continue;
-                var time = shaped.SourceTime.Length > 0 ? shaped.SourceTime
-                    : timestamp.ToString("HH:mm:ss", CultureInfo.InvariantCulture);
-                output.Add($"[{time}] {shaped.Text}");
+                FailureLog.Write("stats.show-run-history", code: error.HResult, localOnly: true, coalesce: true);
+                VM.AppendLog("暂时无法打开批次详情。");
             }
         }
+        finally { _showingErrorScreenshot = false; }
     }
 }

@@ -36,8 +36,12 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
     internal event Action? Updated;
     internal string Draft { get; private set; } = "";
     internal bool Composing { get; private set; }
-    internal bool CanEdit => _local && !_closed;
+    internal bool CanEdit => _local && !_closed && _isCurrent();
     internal bool CanStop => !_closed;
+    // The person at the viewer may interrupt either kind of share. An external
+    // binding still has no local text or microphone permission.
+    internal bool CanPause => (_local || _external) && !_closed && _isCurrent() &&
+        _control is { Connected: true, Paused: false, MediaReady: true, WaitingForFrame: false, WaitingAfterRelease: false };
     internal bool Preparing => !_connected && !_closed;
     private bool Live => CanEdit && _control.Connected && !_control.Paused;
     private bool Ready => Live && !_control.WaitingForFrame && !_control.ClosingRound;
@@ -46,11 +50,11 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
 
     // A staged microphone may already be preparing on a non-interactive control.
     // Permit cancelling it, but only a local console can initiate capture here.
-    internal MicAction Microphone => _closed || _external || !_control.Connected || _control.Paused ? MicAction.None :
+    internal MicAction Microphone => _closed || _external || !_isCurrent() || !_control.Connected || _control.Paused ? MicAction.None :
         _control.PreparingMic ? MicAction.Cancel : _control.Voice.Enabled ? MicAction.Close :
         Ready && _control.VoiceAllowed && !_control.VoiceFailure ? MicAction.Open : MicAction.None;
 
-    internal string Status => _stopping ? "正在停止…" : _closed ? "连接已结束" :
+    internal string Status => _stopping ? "正在停止…" : _control.Paused ? "正在撤回共享和输入权限…" : _closed ? "连接已结束" :
         _external ? "外部委派 · 文字和麦克风已禁用" : Preparing ? "正在准备连接…" :
         _control.PreparingMic ? "正在准备麦克风" : _control.Voice.Enabled ? _control.Voice.Status :
         !_local ? "当前会话不接受本地指令" :
@@ -141,6 +145,16 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
         return true;
     }
 
+    internal bool Pause()
+    {
+        if (!Check() || !CanPause) return false;
+        // Disconnect clears the draft, pending audio and command queue. Never
+        // rebind this session when continuing, even on the same viewer.
+        _control.Pause();
+        Dispose();
+        return true;
+    }
+
     internal bool Stop()
     {
         if (!Check()) return false;
@@ -170,5 +184,31 @@ internal sealed class WorkspaceSkyConsoleSession : IDisposable
         Draft = "";
         Composing = false;
         _pending = null;
+    }
+}
+
+// One local gesture can release one wait. A static picture or a stalled UI is
+// insufficient. The new media peer must still publish its own first frame.
+internal sealed class WorkspaceSkyResume(SkyRunControl control, Func<bool> current, Func<long> frames)
+{
+    private long _frames = frames();
+    private long? _sample, _fresh;
+
+    internal bool CanResume(long now)
+    {
+        if (!control.CanResume || !current()) return false;
+        var next = frames();
+        if (_sample is not long previous || now - previous is < 0 or >= 1500 || next < _frames) _fresh = null;
+        else if (next > _frames) _fresh = now;
+        _frames = next;
+        _sample = now;
+        return _fresh is long fresh && now - fresh is >= 0 and < 1500;
+    }
+
+    internal bool Resume(long now)
+    {
+        if (!CanResume(now)) return false;
+        control.Resume();
+        return true;
     }
 }

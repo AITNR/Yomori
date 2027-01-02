@@ -79,7 +79,7 @@ public sealed partial class RdpMultiViewPage
             Canvas.SetZIndex(drag.Source, 1);
             drag.Source.Opacity = 0.6;
             drag.Source.SetSwapPlaceholder(true);
-            if (VM.IsMstscaxMode)
+            if (CanFreeze)
             {
                 drag.Frozen = true;
                 FreezeWithCache();
@@ -145,12 +145,12 @@ public sealed partial class RdpMultiViewPage
 
     private SurfacePageOrder CurrentPageOrder() => VM.CaptureRdpSurfaceOrder(CurrentLayoutMode);
 
-    private void SwapSlots(int from, int to)
+    private async void SwapSlots(int from, int to)
     {
         if (!_pageAlive || _swap != null || (uint)from >= (uint)_slotCells.Count || (uint)to >= (uint)_slotCells.Count
             || !CanSwap(_slotCells[from]) || !CanSwap(_slotCells[to])) return;
         var visible = _slotCells.Select(cell => cell.ChannelId).ToArray();
-        if (!VM.TrySwapRdpSurfaceSlots(CurrentLayoutMode, GridPageSize, _gridPage, visible, from, to)) return;
+        if (!await SaveLayoutChangeAsync(() => VM.SwapAsync(CurrentLayoutMode, GridPageSize, _gridPage, visible, from, to))) return;
         _lastLayoutSignature = string.Empty;
         RelayoutWithFlip(announce: $"已与画面 {to + 1} 交换");
     }

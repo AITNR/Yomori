@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
@@ -26,6 +27,19 @@ internal static class RdpBundledWrapper
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Yomori RDP Wrapper");
     private static string NativeDll => Path.Combine(Environment.SystemDirectory, "termsrv.dll");
 
+    // 只有整包的单文件 server/Yomori.Host.exe 使用上一级组件。路径选择不依赖文件是否存在。
+    internal static string ResolvePackageDirectory(string baseDirectory, string? processPath, Assembly? entryAssembly)
+    {
+        var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(baseDirectory));
+        if (entryAssembly?.GetName().Name == "Yomori.Host" &&
+            entryAssembly.GetCustomAttributes<AssemblyMetadataAttribute>().Any(attribute =>
+                attribute.Key == "YomoriRdpWrapperSingleFile" && attribute.Value == "true") &&
+            Path.GetFileName(directory).Equals("server", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(processPath, Path.Combine(directory, "Yomori.Host.exe"), StringComparison.OrdinalIgnoreCase))
+            directory = Path.GetDirectoryName(directory)!;
+        return Path.Combine(directory, "rdp-wrapper");
+    }
+
     internal static RdpWrapperPackage ReadPackage()
     {
         if (RuntimeInformation.OSArchitecture != Architecture.X64 || RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -33,7 +47,7 @@ internal static class RdpBundledWrapper
             throw new InvalidOperationException("随包 RDP Wrapper 仅支持 Windows x64。");
         }
 
-        var directory = Path.Combine(AppContext.BaseDirectory, "rdp-wrapper");
+        var directory = ResolvePackageDirectory(AppContext.BaseDirectory, Environment.ProcessPath, Assembly.GetEntryAssembly());
         using var stream = typeof(RdpBundledWrapper).Assembly.GetManifestResourceStream("Yomori.RdpWrapper.manifest.json")
             ?? throw new InvalidOperationException("此 Yomori 构建没有随包 RDP Wrapper 清单。");
         using var document = JsonDocument.Parse(stream);

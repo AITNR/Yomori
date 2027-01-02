@@ -114,53 +114,15 @@ public sealed partial class MainWindow
         return await GuardScriptSettingsLeaveAsync(tasksPage!);
     }
 
-    private async Task RequestExitAfterScriptSettingsAsync(Views.ITaskDraftPage tasksPage, string? diagnosticCorrelation)
-    {
-        if (!await GuardScriptSettingsLeaveAsync(tasksPage) || _exiting)
-        {
-            return;
-        }
-
-        try
-        {
-            BeginRequestExit(diagnosticCorrelation);
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("window.exit-after-script-settings", error, diagnosticCorrelation);
-        }
-    }
-
-    private async Task StartAfterSavingScriptSettingsAsync(Views.ITaskDraftPage tasksPage, bool updateTrayState = false)
-    {
-        if (!await GuardScriptSettingsSaveAsync(tasksPage))
-        {
-            return;
-        }
-
-        try
-        {
-            VM.Start();
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write(updateTrayState
-                ? "window.tray-start-after-script-settings-save"
-                : "window.start-after-script-settings-save", error);
-        }
-        finally
-        {
-            if (updateTrayState)
-            {
-                UpdateTrayState();
-            }
-        }
-    }
-
     private void BeginCurrentChannelFlyoutAction(string scopeId, ChannelRunAction expected)
     {
         var state = VM.GetChannelRunControls(scopeId);
-        if (state.Action == ChannelRunAction.Start) return;
+        if (state.Action == ChannelRunAction.Start && expected == state.Action && state.CanAct)
+        {
+            CurrentChannelFlyout.Hide();
+            _ = StartTodayFromHeaderAsync(scopeId);
+            return;
+        }
         if (state.Action == expected && state.CanAct &&
             state.Action is ChannelRunAction.Pause or ChannelRunAction.Resume)
             VM.ToggleScopePause(scopeId);

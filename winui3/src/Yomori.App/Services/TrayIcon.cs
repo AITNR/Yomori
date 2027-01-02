@@ -33,6 +33,7 @@ public sealed class TrayIcon : IDisposable
     private const int CommandCloseBehavior = 3;
     private const int CommandExit = 4;
     private const int CommandStopSkydive = 5, SkyHotkey = 0x534b;
+    private const int CommandWorkspaceStatus = 6, CommandStopBatch = 7, CommandReviewToday = 8;
     private bool _skydive, _skyKey;
     internal event EventHandler? StopSkydiveRequested;
     internal bool SetSkydive(bool active)
@@ -79,6 +80,8 @@ public sealed class TrayIcon : IDisposable
     private bool _menuOpen;
 
     internal bool WorkspaceMenu { get; init; }
+    internal Func<(string Status, Action? Stop)>? WorkspaceControls { get; init; }
+    internal Func<Action?>? WorkspaceStartReview { get; init; }
     internal event Action<bool>? BalloonClosed;
     // Balloon callbacks only identify the tray icon. Retire it before reusing this
     // window for another batch after a lost callback. A late click keeps the old ID.
@@ -488,10 +491,22 @@ public sealed class TrayIcon : IDisposable
 
         try
         {
-            AppendMenuItem(menu, CommandShow, WorkspaceMenu ? "打开工作区" : "显示主界面", enabled: true);
+            AppendMenuItem(menu, CommandShow, "显示主界面", enabled: true);
             AppendSeparator(menu);
             if (_skydive) AppendMenuItem(menu, CommandStopSkydive, _skyKey ? "停止 Skydive  F8" : "停止 Skydive（后台 F8 不可用）", enabled: true);
-            if (!WorkspaceMenu)
+            var iconId = _trayIconId;
+            Action? stopBatch = null, reviewToday = null;
+            if (WorkspaceMenu)
+            {
+                var controls = WorkspaceControls?.Invoke();
+                stopBatch = controls?.Stop;
+                if (stopBatch == null) reviewToday = WorkspaceStartReview?.Invoke();
+                AppendMenuItem(menu, CommandWorkspaceStatus, controls?.Status ?? "无法读取批次状态", enabled: false);
+                AppendMenuItem(menu, CommandReviewToday, "开始执行…（在主窗口确认）", enabled: reviewToday != null);
+                AppendMenuItem(menu, CommandStopBatch, "紧急停止当前批次（全部通道）", enabled: stopBatch != null);
+                AppendSeparator(menu);
+            }
+            else
             {
                 AppendMenuItem(menu, CommandStartStop, _startStopLabel, enabled: true);
                 AppendMenuItem(menu, CommandCloseBehavior, "关闭行为设置…", enabled: true);
@@ -533,10 +548,16 @@ public sealed class TrayIcon : IDisposable
                 case CommandStopSkydive when _skydive:
                     StopSkydiveRequested?.Invoke(this, EventArgs.Empty);
                     break;
-                case CommandStartStop:
+                case CommandReviewToday when WorkspaceMenu && _installed && !_disposed && _trayIconId == iconId:
+                    reviewToday?.Invoke();
+                    break;
+                case CommandStopBatch when WorkspaceMenu && _installed && !_disposed && _trayIconId == iconId:
+                    stopBatch?.Invoke();
+                    break;
+                case CommandStartStop when !WorkspaceMenu:
                     StartStopRequested?.Invoke(this, EventArgs.Empty);
                     break;
-                case CommandCloseBehavior:
+                case CommandCloseBehavior when !WorkspaceMenu:
                     CloseBehaviorRequested?.Invoke(this, EventArgs.Empty);
                     break;
                 case CommandExit:

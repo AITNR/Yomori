@@ -149,17 +149,20 @@ public sealed partial class TaskWorkspacePage
 
     private void Move(int fromQueue, int from, int toQueue, int to)
     {
-        if (to < 0 || fromQueue == toQueue && from == to) return;
+        if (!VM.CanEdit || !VM.IsCurrentEditor(_calendar) || to < 0 || fromQueue == toQueue && from == to) return;
         Edit(list =>
         {
             var queues = list[_slotIndex].Queues;
             var source = queues[fromQueue].Entries;
             var dest = queues[toQueue].Entries;
             var entry = source[from];
-            if (fromQueue != toQueue && entry.TaskId != "" && dest.Any(t => t.TaskId == entry.TaskId))
+            if (fromQueue != toQueue && entry.TaskId != "" && dest.Any(t => string.Equals(t.TaskId, entry.TaskId, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidOperationException("该通道在此时段已包含此任务。");
             source.RemoveAt(from);
             dest.Insert(Math.Min(to, dest.Count), entry);
+            if (CalendarEntryRules.InvalidBeforeConnectWaitCount(source) != 0 ||
+                CalendarEntryRules.InvalidBeforeConnectWaitCount(dest) != 0)
+                throw new InvalidOperationException("连接前等待只能放在第一条启用的步骤。");
         });
         if (fromQueue != toQueue) Inform("已移至目标通道", "执行时将使用目标通道的环境配置，请在预览中确认。");
     }
@@ -176,7 +179,7 @@ public sealed partial class TaskWorkspacePage
         var queue = Slots[_slotIndex].Queues[c];
         var candidates = _calendar.Document.Library.Where(x => !x.Archived &&
             !TaskCompatibilityGuard.IsLegacyMasTask(x.Task) &&
-            !queue.Entries.Any(e => e.TaskId == x.Id)).ToList();
+            !queue.Entries.Any(e => string.Equals(e.TaskId, x.Id, StringComparison.OrdinalIgnoreCase))).ToList();
         var query = new TextBox { PlaceholderText = "搜索任务名称或脚本" };
         var selected = new List<string>();
         var panel = Stack(query);
@@ -259,7 +262,7 @@ public sealed partial class TaskWorkspacePage
             item.Enabled = enabled.IsOn;
             if (target == c) return;
             var items = list[_slotIndex].Queues[target].Entries;
-            if (item.TaskId != "" && items.Any(x => x.TaskId == item.TaskId))
+            if (item.TaskId != "" && items.Any(x => string.Equals(x.TaskId, item.TaskId, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidOperationException("目标通道已包含此任务。");
             src.RemoveAt(n);
             items.Add(item);

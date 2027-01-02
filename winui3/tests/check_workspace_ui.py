@@ -24,109 +24,345 @@ def hosted_scratch():
     return scratch
 
 
-# The existing online probe waits for an enabled home button. Offline, wait for
-# the initial connection attempt to finish and invoke only the owned exit button.
-OFFLINE_PROBE = r"""
-using namespace System.Windows.Automation
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$process = Get-Process -Id ([int]$env:YOMORI_UI_PID)
-if ($process.Path -ne $env:YOMORI_UI_EXE) { throw 'Unexpected frontend' }
-$owned = [PropertyCondition]::new([AutomationElement]::ProcessIdProperty, $process.Id)
-$deadline = [DateTime]::UtcNow.AddSeconds(30)
-do {
-    if ($process.HasExited) { throw 'Frontend exited before workspace opened' }
-    foreach ($window in [AutomationElement]::RootElement.FindAll([TreeScope]::Children, $owned)) {
-        if ($window.Current.Name -ne 'Yomori · 独立工作区') { continue }
-        $controls = $window.FindAll([TreeScope]::Descendants, [Condition]::TrueCondition)
-        $names = @($controls | ForEach-Object { $_.Current.Name })
-        if (!($names -match $env:YOMORI_UI_WORKSPACE) -or '选择工作区' -notin $names) { continue }
-        $buttons = $controls | Where-Object {
-            $_.Current.ControlType -eq [ControlType]::Button -and $_.Current.IsEnabled -and $_.Current.ProcessId -eq $process.Id
-        }
-        $launch = @($buttons | Where-Object { $_.Current.Name -eq '启动独立后端' })
-        if ($launch.Count -ne 1) { continue }
-        $close = @($buttons | Where-Object { $_.Current.Name -eq '仅退出界面' })
-        if ($close.Count -ne 1) { throw 'Missing or ambiguous owned exit button' }
-        $close[0].GetCurrentPattern([InvokePattern]::Pattern).Invoke()
-        exit 0
-    }
-    Start-Sleep -Milliseconds 200
-} while ([DateTime]::UtcNow -lt $deadline)
-throw 'Expected offline workspace with default ID and manual launch'
-"""
+PAGES = ('multiview', 'tasks', 'board', 'channels', 'stats', 'logs', 'settings', 'home')
+
+
+def frame(pid, handle):
+    # Capture just the owned HWND, never the desktop or an arbitrary foreground window.
+    import ctypes as ct
+    from ctypes import wintypes as wt
+    import struct
+    user, gdi = ct.windll.user32, ct.windll.gdi32
+    user.GetDC.restype = gdi.CreateCompatibleDC.restype = gdi.CreateCompatibleBitmap.restype = gdi.SelectObject.restype = wt.HANDLE
+    hwnd = wt.HWND(handle)
+    owner, rect = wt.DWORD(), wt.RECT()
+    assert user.GetWindowThreadProcessId(hwnd, ct.byref(owner)) and owner.value == pid
+    assert user.IsWindowVisible(hwnd) and user.GetWindowRect(hwnd, ct.byref(rect))
+    w, h = rect.right - rect.left, rect.bottom - rect.top
+    assert 320 <= w <= 8192 and 240 <= h <= 8192
+    with ExitStack() as cleanup:
+        src = wt.HDC(user.GetDC(hwnd))
+        assert src
+        cleanup.callback(user.ReleaseDC, hwnd, src)
+        dc = wt.HDC(gdi.CreateCompatibleDC(src))
+        assert dc
+        cleanup.callback(gdi.DeleteDC, dc)
+        bitmap = wt.HANDLE(gdi.CreateCompatibleBitmap(src, w, h))
+        assert bitmap
+        cleanup.callback(gdi.DeleteObject, bitmap)
+        old = wt.HANDLE(gdi.SelectObject(dc, bitmap))
+        assert old
+        try:
+            assert user.PrintWindow(hwnd, dc, 2), 'Owned window capture failed'
+        finally:
+            gdi.SelectObject(dc, old)
+        assert user.GetWindowThreadProcessId(hwnd, ct.byref(owner)) and owner.value == pid
+        header = ct.create_string_buffer(struct.pack('<IiiHH', 40, w, -h, 1, 32), 40)
+        pixels = ct.create_string_buffer(4 * w * h)
+        assert gdi.GetDIBits(dc, bitmap, 0, h, pixels, header, 0) == h
+        return w, h, pixels.raw
+
+
+def encode_page(w, h, bgra):
+    import struct
+    import zlib
+    def chunk(tag, payload):
+        return struct.pack('>I', len(payload)) + tag + payload + struct.pack('>I', zlib.crc32(tag + payload))
+    assert len(bgra) == 4 * w * h
+    rgb = bytearray(3 * w * h)
+    for i in range(3):
+        rgb[i::3] = bgra[2-i::4]
+    assert len(set(rgb[::37])) >= 16, 'Blank or flat page capture'
+    rows = b''.join(b'\0' + rgb[i:i + w * 3] for i in range(0, len(rgb), w * 3))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(rows, 3)) + chunk(b'IEND', b''))
+
+
+def capture_pages(driver, pid, directory):
+    def send(message):
+        driver.stdin.write(message + '\n')
+        driver.stdin.flush()
+    manifest = {}
+    directory.mkdir()
+    for page in PAGES:
+        marker, label, hwnd = driver.stdout.readline().split()
+        assert (marker, label) == ('BEGIN', page)
+        w, h, pixels = frame(pid, int(hwnd))
+        # Exclude title bar, rail and status strip. A changing clock must not witness a transition.
+        def sample():
+            step = w * 4
+            region = b''.join(pixels[y*step+w:y*step+3*w:8] for y in range(h//4, h*3//4, 3))
+            return hashlib.sha256(region).digest()
+        frames = {sample()}
+        send('go')
+        until = time.monotonic() + 1.2
+        while time.monotonic() < until:
+            width, height, pixels = frame(pid, int(hwnd))
+            assert (width, height) == (w, h)
+            frames.add(sample())
+            time.sleep(.015)
+        assert driver.stdout.readline().split() == ['END', page]
+        assert len(frames) >= 3, 'No intermediate page frame observed'
+        final_w, final_h, pixels = frame(pid, int(hwnd))
+        assert (final_w, final_h) == (w, h)
+        image = encode_page(w, h, pixels)
+        (directory / (page + '.png')).write_bytes(image)
+        manifest[page] = dict(width=w, height=h, frames=len(frames), sha256=hashlib.sha256(image).hexdigest())
+        send('saved')
+    assert len({entry['sha256'] for entry in manifest.values()}) == len(PAGES)
+    return manifest
+
+
+def probe(ui, workspace, mode, batch='', *, running=False):
+    import threading
+    scratch = hosted_scratch()
+    app = Path(ui.args[0])
+    assert app.resolve(strict=True) == app and ui.poll() is None
+    assert app.parent.parent == scratch / 'candidate' or app.parent == scratch / '工作区 installed'
+    args = ['pwsh.exe', '-NoProfile', '-NonInteractive', '-File', str(Path(__file__).with_suffix('.ps1')),
+            str(ui.pid), workspace, mode, batch]
+    env = dict(os.environ, YOMORI_UI_EXE=str(app))
+    if mode != 'normal':
+        result = subprocess.run(args, env=env, timeout=210 if mode in ('review', 'revert') else 85, capture_output=True)
+        assert result.returncode == 0, 'Owned UI probe failed: ' + mode
+        return
+    folder = scratch / ('ui-running' if running else 'ui-evidence')
+    with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          encoding='utf8') as driver:
+        timer = threading.Timer(150, driver.kill)
+        timer.start()
+        try:
+            manifest = capture_pages(driver, ui.pid, folder)
+            assert driver.wait(timeout=20) == 0
+            (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='ascii')
+        finally:
+            timer.cancel()
+            if driver.poll() is None:
+                driver.kill()
+
+
+def binding_path(data, root):
+    key = hashlib.sha256(str(root).upper().encode('utf8')).hexdigest().upper()
+    return data / 'WorkspaceLaunch' / key / 'default.id'
+
+
+def stop_ui(ui):
+    if ui.poll() is None:
+        ui.kill()
+        ui.wait(timeout=15)
 
 
 def check_default_launch(root):
+    from check_workspace_rollback import check_review, check_reverted, migration_fixture
     scratch = hosted_scratch()
     installed = root == scratch / '工作区 installed'
     assert installed or root.parent == scratch / 'candidate'
     app = root / 'Yomori.exe'
     assert app.resolve(strict=True) == app and app.is_file()
     data = Path(os.environ['LOCALAPPDATA']) / 'Yomori'
-    key = hashlib.sha256(str(root).upper().encode('utf8')).hexdigest().upper()
-    binding = data / 'WorkspaceLaunch' / key / 'default.id'
-    assert not binding.exists() and binding.resolve() == binding
-
+    binding = binding_path(data, root)
+    state = data / 'HostMigration'
+    workspace = uuid.uuid4().hex
+    def unbound():
+        assert binding.resolve() == binding and not binding.exists()
+        assert not (state / 'pending.bin').exists() and not (state / 'owner.bin').exists()
+        assert not (data / 'HostWorkspaces' / workspace).exists()
+    unbound()
     with ExitStack() as cleanup:
-        # The installer test already owns a config sentinel. Create only missing
-        # fixtures and remove only those files before the old package is restored.
-        legacy = {}
-        for name in ('config.json', 'init-wizard.json', 'daily_orchestration.json', 'daily_orchestration.v2.json'):
-            path = root / name
-            if installed and name == 'config.json':
-                assert path.read_bytes() == b'{"sentinel":"latest"}'
-            else:
-                with path.open('xb') as stream:
-                    cleanup.callback(path.unlink)
-                    stream.write(b'{"sentinel":"legacy"}')
-            legacy[path] = path.read_bytes(), path.stat().st_mtime_ns
-
+        legacy = migration_fixture(root, installed, cleanup)
         if not installed:
-            workspace = uuid.uuid4().hex
-            for args in (['--unknown'], ['--legacy-ui', 'extra'], ['--host-workspace'],
+            for args in (['--unknown'], ['--legacy-ui', 'extra'], ['--host-workspace'], ['--show-run', workspace],
                          ['--host-workspace', '0' * 32], ['--host-workspace', 'not-a-guid'],
                          ['--host-workspace', workspace, '--show-run'],
                          ['--host-workspace', workspace, '--show-run', str(uuid.uuid4())],
                          ['--host-workspace', workspace, '--show-run', '0' * 32],
                          ['--host-workspace', workspace, 'extra']):
                 rejected = subprocess.run([str(app), *args], cwd=root, timeout=15)
-                assert rejected.returncode == 2 and not binding.exists(), 'Invalid launch did not fail closed'
-
-        for cwd in (root, scratch):
-            ui = subprocess.Popen([str(app)], cwd=cwd)
+                assert rejected.returncode == 2, 'Invalid launch did not fail closed'
+                unbound()
+            stale = subprocess.Popen([str(app), '--host-workspace', workspace, '--show-run', uuid.uuid4().hex], cwd=root)
             try:
-                deadline = time.monotonic() + 20
-                while not binding.is_file():
-                    assert ui.poll() is None and time.monotonic() < deadline, 'No default binding'
-                    time.sleep(.1)
-                if cwd == root:
-                    workspace = binding.read_bytes().decode('ascii')
-                    assert uuid.UUID(workspace).int and uuid.UUID(workspace).hex == workspace
-                    stamp = binding.stat().st_mtime_ns
-                # Do not forward UIA diagnostics, process paths or the inline script on failure.
-                try:
-                    probe = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', OFFLINE_PROBE],
-                                           env=dict(os.environ, YOMORI_UI_PID=str(ui.pid), YOMORI_UI_EXE=str(app),
-                                                    YOMORI_UI_WORKSPACE=workspace), capture_output=True, timeout=45)
-                except (OSError, subprocess.TimeoutExpired):
-                    raise AssertionError('Offline UI probe unavailable or timed out') from None
-                assert probe.returncode == 0, 'Offline workspace or owned controls unavailable'
-                assert ui.wait(timeout=15) == 0
+                probe(stale, workspace, 'expired')
+                assert stale.wait(timeout=15) == 0
+                unbound()
             finally:
-                if ui.poll() is None:
-                    ui.kill()
-                    ui.wait(timeout=15)
-            assert binding.read_bytes() == workspace.encode('ascii') and binding.stat().st_mtime_ns == stamp
-            assert not (data / 'HostWorkspaces' / workspace).exists(), 'Unexpected Host startup'
-            assert not list((root / 'logs').rglob('last_run.state')), 'Unexpected legacy startup'
-            for path, before in legacy.items():
-                assert (path.read_bytes(), path.stat().st_mtime_ns) == before, 'Legacy data modified'
-    print('PASS default workspace and restart, offline, no legacy writes', 'installed' if installed else 'portable', flush=True)
-    return binding
+                stop_ui(stale)
+        ui = subprocess.Popen([str(app)], cwd=root)
+        try:
+            probe(ui, workspace, 'preview')
+            unbound()
+            probe(ui, workspace, 'review')
+            review = check_review(data, binding)
+            target = binding.read_text('ascii')
+            refused = subprocess.run([str(root / 'server/Yomori.Host.exe'), '--workspace', target],
+                                     cwd=root / 'server', capture_output=True, timeout=15)
+            assert refused.returncode in (4, 5) and check_review(data, binding) == review
+        finally:
+            # Simulate loss of the window after publishing but before user acceptance.
+            stop_ui(ui)
+        assert check_review(data, binding) == review
+        reopened = subprocess.Popen([str(app)], cwd=scratch)
+        try:
+            probe(reopened, target, 'revert')
+            assert reopened.wait(timeout=15) == 0
+        finally:
+            stop_ui(reopened)
+        unbound()
+        check_reverted(data, review)
+        assert not list((root / 'logs').rglob('last_run.state')), 'Unexpected legacy startup'
+        for path, before in legacy.items():
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == before, 'Legacy data modified'
+    print('PASS default MainWindow, migration preview, restart and withdrawal', 'installed' if installed else 'portable', flush=True)
+
+
+def undo_with_fault(root, ui, workspace, directory, call, saved):
+    from concurrent.futures import ThreadPoolExecutor
+    # Hold the new lookup index open without FILE_SHARE_DELETE. The acknowledged undo
+    # cannot replace/clear it. A crash must leave the original operation queryable.
+    index = directory.parent.parent / 'FrontendSessions' / workspace / 'pending'
+    original = set((directory / 'operations').glob('*.json'))
+    probe(ui, workspace, 'undo')
+    assert not index.exists()
+    with ThreadPoolExecutor(1) as pool:
+        action = pool.submit(probe, ui, workspace, 'undo-fault')
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                lock = index.open('rb')
+                break
+            except (FileNotFoundError, PermissionError):
+                if action.done():
+                    action.result()
+                assert time.monotonic() < deadline, 'Missed pending-index fault boundary'
+        with lock:
+            action.result()
+            probe(ui, workspace, 'refresh-failed')
+            record, = set((directory / 'operations').glob('*.json')) - original
+            operation = uuid.UUID(record.stem)
+            epoch = uuid.UUID(saved['Position']['Epoch'])
+            assert lock.read() == bytes([0]) + (operation.hex + epoch.hex).encode('ascii')
+            assert call('operation', Operation=str(operation))['Revision'] == saved['Revision'] + 1
+            stop_ui(ui)
+    retry = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
+    try:
+        probe(retry, workspace, 'query-undo')
+        assert retry.wait(timeout=25) == 0 and not index.exists()
+    finally:
+        stop_ui(retry)
+    result = call('snapshot')['Snapshot']
+    assert result['Revision'] == saved['Revision'] + 1 and result['Position']['Epoch'] == saved['Position']['Epoch']
+    assert set((directory / 'operations').glob('*.json')) == original | {record}
+    return result
+
+
+class RestartedHost:
+    """Track the exact process the matching frontend started for this isolated test."""
+    def __init__(self, pid, expected):
+        import _winapi
+        import ctypes as ct
+        self.pid = pid
+        self.handle = _winapi.OpenProcess(0x00101001, False, pid)
+        try:
+            name = ct.create_unicode_buffer(32768)
+            size = ct.c_uint(len(name))
+            assert ct.windll.kernel32.QueryFullProcessImageNameW(ct.c_void_p(self.handle), 0, name, ct.byref(size))
+            assert Path(name.value) == expected.resolve(strict=True) == expected
+            assert self.poll() is None
+        except BaseException:
+            _winapi.CloseHandle(self.handle)
+            raise
+
+    def poll(self):
+        import _winapi
+        if self.handle is None:
+            return self.code
+        if _winapi.WaitForSingleObject(self.handle, 0) == 258:
+            return None
+        self.code = _winapi.GetExitCodeProcess(self.handle)
+        _winapi.CloseHandle(self.handle)
+        self.handle = None
+        return self.code
+
+    def kill(self):
+        import _winapi
+        assert self.handle is not None
+        _winapi.TerminateProcess(self.handle, 1)
+
+    def wait(self, timeout):
+        import _winapi
+        if self.handle is not None and _winapi.WaitForSingleObject(self.handle, timeout * 1000) != 0:
+            raise TimeoutError('Owned Host did not exit')
+        return self.poll()
+
+
+def assert_local_only(view, previous):
+    policy = view['Profile']['Policy']
+    assert view['Position']['Epoch'] != previous['Position']['Epoch']
+    assert view['CanRunLocal'] and not view['AllowGraphics'] and not view['AllowInput'] and policy['Mcp'] == 'off'
+    assert not any(policy[key] for key in ('AgentEnabled', 'DesktopEnabled', 'Replay', 'AgentReplay',
+                                           'AgentRepair', 'Shots', 'SessionFinish', 'AutoConnect'))
+    assert not view['Automatic'] and not view['Active'] and not view['Unresolved'] and not policy['WizardPending']
+    assert view['Tasks'] == previous['Tasks'] and view['Revision'] == previous['Revision']
+    assert '没有已核准' not in (view['Warning'] or '')
+
+
+def authorize_worker(root, worker, directory, server, call):
+    from check_workspace_rollback import digest
+    scratch = hosted_scratch()
+    assert worker == scratch.parent / 'ui-worker' and worker.resolve(strict=True) == worker
+    assert directory.parent == Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces'
+    image = directory / 'scripts' / 'HostWorker.exe'
+    assert image.resolve(strict=True) == image and list(image.parent.glob('*.exe')) == [image]
+    assert digest(image) == digest(worker / image.name)
+    before = call('snapshot')['Snapshot']
+    assert before['Profile']['Policy']['HostPid'] == server.pid and not before['CanRunLocal']
+    assert not (directory / 'next-launch.programs.protected').exists()
+    ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', directory.name], cwd=root)
+    owned = None
+    try:
+        probe(ui, directory.name, 'authorize')
+        assert server.wait(timeout=15) == 0
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                after = call('snapshot')['Snapshot']
+                break
+            except (ConnectionError, subprocess.CalledProcessError) as error:
+                if getattr(error, 'returncode', 5) != 5 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.25)
+        owned = RestartedHost(after['Profile']['Policy']['HostPid'], root / 'server/Yomori.Host.exe')
+        assert_local_only(after, before)
+        assert not (directory / 'next-launch.programs.protected').exists()
+        probe(ui, directory.name, 'reopen')
+        assert ui.wait(timeout=25) == 0 and owned.poll() is None
+        assert call('snapshot')['Snapshot']['Position']['Epoch'] == after['Position']['Epoch']
+        print('PASS isolated original UI selection and local-only grant', flush=True)
+        return owned, after
+    except BaseException:
+        if owned is not None and owned.poll() is None:
+            owned.kill()
+            owned.wait(timeout=15)
+        raise
+    finally:
+        stop_ui(ui)
+
+
+def local_projection(run, *, paused=False):
+    # ProjectActiveRun adds live controls to Active only. Keep the journal intact.
+    if run is None:
+        return None
+    lane, = run['Channels']
+    assert lane['Channel'] == '' and lane['State'] == 'running' and lane['Finished'] is None
+    assert lane['CanPause'] is False and lane['CanResume'] is False
+    return dict(run, Channels=[dict(lane, State='paused' if paused else 'running',
+                                    CanPause=not paused, CanResume=paused)])
 
 
 def exercise(root, worker=None):
+    scratch = hosted_scratch()
+    assert root.parent == scratch / 'candidate' and root.resolve(strict=True) == root
+    assert worker is None or worker == scratch.parent / 'ui-worker'
     workspace = uuid.uuid4().hex
     directory = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces' / workspace
     assert not directory.exists()
@@ -139,7 +375,7 @@ def exercise(root, worker=None):
         shutil.copytree(worker, scripts)
         (scripts / 'fixture.flag').touch()
         (scripts / 'ui-lifecycle.flag').touch()
-        command.append('--allow-local')
+    stamp = None
     server = subprocess.Popen(command, cwd=root / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
 
     def call(method, **fields):
@@ -160,7 +396,7 @@ def exercise(root, worker=None):
                     raise
                 time.sleep(.25)
         assert not state['Automatic'] and state['Profile']['Policy']['WizardPending']
-        assert state['CanRunLocal'] == (worker is not None)
+        assert not state['CanRunLocal']
         call('complete-wizard', Revision=state['Revision'], Operation=str(uuid.uuid4()), Enabled=True,
              Name='manual', Version=state['Profile']['Version'])
         if worker is None:
@@ -168,10 +404,17 @@ def exercise(root, worker=None):
         saved = call('save-task', Revision=state['Revision'], Operation=str(uuid.uuid4()), Name='界面重接测试',
                      Executable='never-run.exe' if worker is None else 'HostWorker.exe')
         task = saved['ObjectId']
-        def probe(process, mode, *args):
-            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                            '-File', str(Path(__file__).with_suffix('.ps1')), str(process.pid), workspace, mode, *args],
-                           check=True, timeout=65)
+        # Provision only the existing, freshly verified fixture. Compatibility links
+        # cannot create bindings and opening a second desktop must wake the first.
+        binding = binding_path(directory.parent.parent, root)
+        assert not binding.exists() and binding.resolve() == binding
+        binding.parent.mkdir(exist_ok=True, parents=True)
+        with binding.open('xb') as output:
+            output.write(workspace.encode('ascii'))
+        stamp = binding.stat().st_mtime_ns
+        app = str(root / 'Yomori.exe')
+        def launch(*extra):
+            return subprocess.Popen([app, '--host-workspace', workspace, *extra], cwd=root)
 
         running = None
         if worker is not None:
@@ -184,32 +427,30 @@ def exercise(root, worker=None):
             change = call('append-wait', Revision=slot['Revision'], Operation=str(uuid.UUID(wait_op)),
                           Target=slot['ObjectId'], Seconds=20, Enabled=True, Destination=0)
             intent = dict(Revision=change['Revision'], Operation=str(uuid.uuid4()), Target=slot['ObjectId'])
-            waiting_views = []
+            server, state = authorize_worker(root, worker, directory, server, call)
+            normal = launch()
             try:
-                for _ in range(2):
-                    view = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
-                    waiting_views.append(view)
-                    probe(view, 'ready')
+                probe(normal, workspace, 'ready')
                 running = call('start', **intent)['Run']
                 deadline = time.monotonic() + 10
                 while not (rows := call('activity', Target=running['Batch'])['Activity']):
                     assert time.monotonic() < deadline
                     time.sleep(.1)
                 assert len(rows) == 1 and rows[0]['State'] == 'started' and rows[0]['Name'] == '连接前等待 20 秒'
-                normal, crashed = waiting_views
-                probe(normal, 'reopen')
-                assert normal.wait(timeout=12) == 0 and crashed.poll() is None
-                crashed.kill()
-                crashed.wait(timeout=5)
-                pending = call('snapshot')['Snapshot']
-                assert pending['Active'] == running and pending['Position']['Epoch'] == state['Position']['Epoch']
-                assert pending['Profile']['Policy']['HostPid'] == server.pid and not starts.exists()
-                assert call('activity', Target=running['Batch'])['Activity'] == rows
+                probe(normal, workspace, 'reopen')
+                assert normal.wait(timeout=12) == 0
             finally:
-                for view in waiting_views:
-                    if view.poll() is None:
-                        view.kill()
-                        view.wait(timeout=15)
+                stop_ui(normal)
+            crashed = launch()
+            try:
+                probe(crashed, workspace, 'crash')
+                assert crashed.poll() is None
+            finally:
+                stop_ui(crashed)
+            pending = call('snapshot')['Snapshot']
+            assert pending['Active'] == local_projection(running) and pending['Position']['Epoch'] == state['Position']['Epoch']
+            assert pending['Profile']['Policy']['HostPid'] == server.pid and not starts.exists()
+            assert call('activity', Target=running['Batch'])['Activity'] == rows
             deadline = time.monotonic() + 35
             while not starts.exists() or not starts.stat().st_size:
                 assert time.monotonic() < deadline, 'worker did not start'
@@ -220,75 +461,50 @@ def exercise(root, worker=None):
             print('PASS pre-connect UI exit and crash before dispatch', server.pid, running['Batch'], receipt, flush=True)
         before = call('snapshot')['Snapshot']
         assert not before['Profile']['Policy']['WizardPending'] and before['Tasks'][0]['Id'] == task
-        pair = []
+        first = launch()
         try:
-            for _ in range(2):
-                pair.append(subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root))
-            first, second = pair
-            probe(first, 'ready')
-            probe(second, 'ready')
-            assert first.pid != second.pid and all(p.poll() is None for p in pair)
+            probe(first, workspace, 'ready')
+            for args in ([], ['--host-workspace', workspace], ['--legacy-ui']):
+                duplicate = subprocess.run([app, *args], cwd=root, timeout=18)
+                assert duplicate.returncode == 0 and first.poll() is None
+            probe(first, workspace, 'legacy')
             if running is None:
-                probe(first, 'draft')
-                probe(second, 'winner')
-                deadline = time.monotonic() + 15
-                while call('snapshot')['Snapshot']['Revision'] == before['Revision']:
-                    assert time.monotonic() < deadline, 'second frontend did not save'
-                    time.sleep(.2)
-                probe(first, 'conflict')
+                probe(first, workspace, 'save')
+                edited = call('snapshot')['Snapshot']
+                assert edited['Revision'] == before['Revision'] + 1 and edited['LastEdit']
+                assert [(t['Id'], t['Name']) for t in edited['Tasks']] == [(task, '界面已保存')]
+                assert edited['Position']['Epoch'] == before['Position']['Epoch']
+                restored = call('undo', Revision=edited['Revision'], Operation=str(uuid.uuid4()),
+                                Target=uuid.UUID(edited['LastEdit']).hex)
+                before = call('snapshot')['Snapshot']
+                assert before['Revision'] == restored['Revision'] == edited['Revision'] + 1
+                assert before['Tasks'][0]['Name'] == '界面重接测试'
+                probe(first, workspace, 'draft')
+                winner = call('save-task', Operation=str(uuid.uuid4()), Revision=before['Revision'],
+                              Target=task, Name='已保存的任务')
+                assert winner['ObjectId'] == task
+                probe(first, workspace, 'conflict')
                 saved_view = call('snapshot')['Snapshot']
                 assert saved_view['Revision'] == before['Revision'] + 1
                 assert saved_view['Tasks'][0]['Name'] == '已保存的任务' and saved_view['Tasks'][0]['Id'] == task
                 assert saved_view['Position']['Epoch'] == before['Position']['Epoch']
-                before = saved_view
-            second.kill()
-            second.wait(timeout=15)
-            if running is None:
-                # This fixture has no authorized script handles. Undo writes the calendar
-                # without reading programs. Only the subsequent scripts page will fail.
-                parked = directory / 'parked-scripts'
-                original_ops = set((directory / 'operations').glob('*.json'))
-                scripts.rename(parked)
-                try:
-                    probe(first, 'undo-fault')
-                    deadline = time.monotonic() + 15
-                    while True:
-                        changed = set((directory / 'operations').glob('*.json')) - original_ops
-                        if changed and call('snapshot')['Snapshot']['Revision'] == before['Revision'] + 1:
-                            break
-                        assert time.monotonic() < deadline, 'no acknowledged undo'
-                        time.sleep(.2)
-                    record, = changed
-                    operation = str(uuid.UUID(record.stem))
-                    assert call('operation', Operation=operation)['Revision'] == before['Revision'] + 1
-                    probe(first, 'refresh-failed', operation)
-                finally:
-                    parked.rename(scripts)
-                probe(first, 'query-undo', operation)
-                before = call('snapshot')['Snapshot']
+                before = undo_with_fault(root, first, workspace, directory, call, saved_view)
                 assert before['Tasks'][0]['Id'] == task and before['Tasks'][0]['Name'] == '界面重接测试'
-                assert before['Revision'] == saved_view['Revision'] + 1
-                assert set((directory / 'operations').glob('*.json')) == original_ops | {record}
-                print('PASS durable undo, refresh fault and original operation recovery', operation, flush=True)
-            probe(first, 'reopen')
-            assert first.wait(timeout=25) == 0
-            shared = call('snapshot')['Snapshot']
-            assert shared['Profile']['Policy']['HostPid'] == server.pid and shared['Active'] == running
-            assert shared['Position']['Epoch'] == before['Position']['Epoch']
-            if running is not None:
+                print('PASS independent Control conflict, durable undo and original operation recovery', flush=True)
+            else:
+                probe(first, workspace, 'reopen')
+                assert first.wait(timeout=25) == 0
                 assert starts.read_text().splitlines() == receipt and call('history')['History'] == [running]
-            print('PASS concurrent frontends', first.pid, second.pid, 'draft conflict' if running is None else 'single dispatch', flush=True)
+            shared = call('snapshot')['Snapshot']
+            assert shared['Profile']['Policy']['HostPid'] == server.pid and shared['Active'] == local_projection(running)
+            assert shared['Position']['Epoch'] == before['Position']['Epoch']
+            print('PASS single MainWindow, duplicate launch and legacy activation', flush=True)
         finally:
-            for process in pair:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=15)
+            stop_ui(first)
         for mode in ('normal', 'crash', 'reopen'):
             ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
             try:
-                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                                '-File', str(Path(__file__).with_suffix('.ps1')), str(ui.pid), workspace, mode],
-                               check=True, timeout=150)
+                probe(ui, workspace, mode, running=running is not None)
                 if mode == 'crash':
                     assert ui.poll() is None
                     ui.kill()
@@ -301,7 +517,7 @@ def exercise(root, worker=None):
                     ui.wait(timeout=15)
             after = call('snapshot')['Snapshot']
             assert server.poll() is None and after['Profile']['Policy']['HostPid'] == server.pid
-            assert after['Position']['Epoch'] == before['Position']['Epoch'] and after['Active'] == running
+            assert after['Position']['Epoch'] == before['Position']['Epoch'] and after['Active'] == local_projection(running)
             assert after['Revision'] == before['Revision'] and after['Tasks'] == before['Tasks']
             assert call('history')['History'] == ([] if running is None else [running])
             assert not call('notices')['Notices']
@@ -327,13 +543,12 @@ def exercise(root, worker=None):
             notice_ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace,
                                           '--show-run', result['Batch']], cwd=root)
             try:
-                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                                '-File', str(Path(__file__).with_suffix('.ps1')), str(notice_ui.pid), workspace,
-                                'notice', result['Batch']], check=True, timeout=115)
+                probe(notice_ui, workspace, 'notice', result['Batch'])
                 assert notice_ui.wait(timeout=25) == 0
                 after_read = call('notices')['Notices']
                 assert [n['Id'] for n in after_read] == [n['Id'] for n in notices]
-                assert [n['Read'] for n in after_read] == [True, False, False]
+                assert not any(n['Read'] for n in notices)
+                assert [n['Read'] for n in after_read] == [n['Title'] == '批次已完成' for n in notices]
                 assert starts.read_text().splitlines() == receipt and call('history')['History'] == [result]
                 print('PASS notification launch and selected read, original batch, no duplicate execution', flush=True)
             finally:
@@ -349,26 +564,15 @@ def exercise(root, worker=None):
                  Version=profile['Version'], Enabled=True)
             ui = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
             try:
-                subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                                '-File', str(Path(__file__).with_suffix('.ps1')), str(ui.pid), workspace, 'ready'],
-                               check=True, timeout=60)
-                editor = subprocess.Popen([str(root / 'Yomori.exe'), '--host-workspace', workspace], cwd=root)
-                try:
-                    probe(editor, 'draft')
-                    protected = call('start', **dict(intent, Operation=str(uuid.uuid4())))['Run']
-                    probe(editor, 'veto')
-                    protected_view = call('snapshot')['Snapshot']
-                    assert protected_view['Latest']['Batch'] == protected['Batch']
-                    assert protected_view['Latest']['State'] == 'completed' and protected_view['AutoExitBatch'] is None
-                    assert protected_view['Profile']['Policy']['HostPid'] == server.pid and ui.poll() is None
-                    assert protected_view['Tasks'] == before['Tasks'] and len(starts.read_text().splitlines()) == 2
-                    probe(editor, 'reopen')
-                    assert editor.wait(timeout=25) == 0
-                    print('PASS second frontend draft vetoed auto-exit', protected['Batch'], flush=True)
-                finally:
-                    if editor.poll() is None:
-                        editor.kill()
-                        editor.wait(timeout=15)
+                probe(ui, workspace, 'draft')
+                protected = call('start', **dict(intent, Operation=str(uuid.uuid4())))['Run']
+                probe(ui, workspace, 'veto')
+                protected_view = call('snapshot')['Snapshot']
+                assert protected_view['Latest']['Batch'] == protected['Batch']
+                assert protected_view['Latest']['State'] == 'completed' and protected_view['AutoExitBatch'] is None
+                assert protected_view['Profile']['Policy']['HostPid'] == server.pid and ui.poll() is None
+                assert protected_view['Tasks'] == before['Tasks'] and len(starts.read_text().splitlines()) == 2
+                print('PASS original task draft vetoed auto-exit', flush=True)
                 final = call('start', **dict(intent, Operation=str(uuid.uuid4())))['Run']
                 assert final['Batch'] != result['Batch']
                 deadline = time.monotonic() + 20
@@ -395,11 +599,15 @@ def exercise(root, worker=None):
         if server.poll() is None:
             server.kill()
             server.wait(timeout=15)
+        if stamp is not None:
+            assert binding.read_bytes() == workspace.encode('ascii') and binding.stat().st_mtime_ns == stamp
+            binding.unlink()
 
 
 def reject_mixed_package(candidate, scratch):
     # Compare complete, self-contained clients in disposable copies, never installed files.
-    from check_workspace_rollback import retire_portable
+    from check_workspace_rollback import retire_portable, rollback_available
+    assert scratch == hosted_scratch() and rollback_available(scratch)
     previous = scratch / '工作区 portable'
     for name, host, other in [('old-client', candidate, previous), ('new-client', previous, candidate)]:
         root = scratch / ('mixed-' + name)
@@ -450,8 +658,9 @@ def reject_mixed_package(candidate, scratch):
 
 def interrupted_rollback(candidate, scratch, worker):
     """Only kill the candidate we own. Leave the worker running through both old hosts."""
+    from check_workspace_rollback import rollback_available
+    assert scratch == hosted_scratch() and rollback_available(scratch)
     import _winapi
-    import hashlib
 
     workspace = uuid.uuid4().hex
     data = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces' / workspace
@@ -480,12 +689,15 @@ def interrupted_rollback(candidate, scratch, worker):
         return reply
 
     server = None
+    binding = binding_path(data.parent.parent, candidate)
+    assert not binding.exists() and binding.resolve() == binding
+    stamp_time = None
     try:
         for stage, folder in [('current', candidate), ('portable', scratch / '工作区 portable'),
                               ('installed', scratch / '工作区 installed'), ('restored', candidate)]:
             assert folder.resolve().is_relative_to(scratch) and not os.getenv('GH_TOKEN')
             launcher = folder / 'client/Yomori.Control.exe'
-            server = subprocess.Popen([str(folder / 'server/Yomori.Host.exe'), '--workspace', workspace, '--allow-local'],
+            server = subprocess.Popen([str(folder / 'server/Yomori.Host.exe'), '--workspace', workspace],
                                       cwd=folder / 'server', creationflags=subprocess.CREATE_NO_WINDOW)
             for attempt in range(4):
                 try:
@@ -498,7 +710,7 @@ def interrupted_rollback(candidate, scratch, worker):
             epoch = view['Position']['Epoch']
             assert epoch not in epochs and view['Profile']['Policy']['HostPid'] == server.pid
             epochs.add(epoch)
-            assert view['CanRunLocal'] and view['Active'] is None and not view['Automatic']
+            assert not view['CanRunLocal'] and view['Active'] is None and not view['Automatic']
             if stage == 'current':
                 request('complete-wizard', Revision=view['Revision'], Operation=str(uuid.uuid4()), Enabled=True,
                         Name='manual', Version=view['Profile']['Version'])
@@ -506,6 +718,13 @@ def interrupted_rollback(candidate, scratch, worker):
                                Name='中断回退', Executable='HostWorker.exe')
                 slot = request('save-slot', Revision=task['Revision'], Name=task['ObjectId'], Operation=str(uuid.uuid4()))
                 intent = dict(Revision=slot['Revision'], Operation=str(uuid.uuid4()), Target=slot['ObjectId'])
+                binding.parent.mkdir(parents=True, exist_ok=True)
+                with binding.open('xb') as output:
+                    output.write(workspace.encode('ascii'))
+                stamp_time = binding.stat().st_mtime_ns
+                server, approved = authorize_worker(candidate, worker, data, server, request)
+                assert approved['Position']['Epoch'] not in epochs
+                epochs.add(approved['Position']['Epoch'])
                 running = request('start', **intent)['Run']
                 limit = time.monotonic() + 15
                 while not starts.exists() or not starts.stat().st_size:
@@ -561,16 +780,28 @@ def interrupted_rollback(candidate, scratch, worker):
         if server is not None and server.poll() is None:
             server.kill()
             server.wait(timeout=15)
+        if stamp_time is not None:
+            assert binding.read_bytes() == workspace.encode('ascii') and binding.stat().st_mtime_ns == stamp_time
+            binding.unlink()
 
 
 if __name__ == '__main__':
     scratch = hosted_scratch()
     app, = (scratch / 'candidate').glob('*/Yomori.exe')
     assert app.resolve().is_relative_to(scratch / 'candidate')
-    binding = check_default_launch(app.parent)
-    before = binding.read_bytes(), binding.stat().st_mtime_ns
+    from check_workspace_rollback import rollback_available
+    compatible = rollback_available(scratch)
+    check_default_launch(app.parent)
     exercise(app.parent)
     exercise(app.parent, scratch.parent / 'ui-worker')
-    assert (binding.read_bytes(), binding.stat().st_mtime_ns) == before, 'Explicit launch changed the default'
+    from OriginalPlanUiChecks.driver import exercise_plans
+    exercise_plans(app.parent)
+    from OriginalPhaseUiChecks.driver import exercise_phases
+    exercise_phases(app.parent)
+    from OriginalUndoJourneyChecks.driver import exercise_undo
+    exercise_undo(app.parent)
+    if not compatible:
+        print('BLOCKED no compatible predecessor for mixed-package and interrupted cold rollback', flush=True)
+        raise SystemExit(0)
     reject_mixed_package(app.parent, scratch)
     interrupted_rollback(app.parent, scratch, scratch.parent / 'ui-worker')

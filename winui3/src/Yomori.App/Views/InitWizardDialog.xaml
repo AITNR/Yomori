@@ -3,7 +3,7 @@
 
      程序内弹窗（ContentDialog），首次启动弹出，不可跳过。
      5 个步骤页按 Visibility 切换：欢迎 → 杀软提醒 → 检测/解锁 → 补充 INI → 完成。
-     首次启动关闭弹窗 = 退出程序（不写 completed），下次启动仍弹；重看模式关弹窗回设置页。
+     首次关闭保留未完成状态，可重试接入。重看模式关弹窗回设置页。
 
      ⚠️ 所有 UI 更新必须走控制器事件（内部经 DispatcherQueue.TryEnqueue 回 UI 线程），
         不要在 Task.Run 续体里直接写控件 —— 跨线程改绑定 = COMException 0x8001010E → 原生 AV。 -->
@@ -122,7 +122,7 @@
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                 <TextBlock Text="使用数据统计与脚本日志上报" Style="{StaticResource YomoriBodyStyle}" />
-                                <TextBlock Text="开启后将会上报使用统计和脚本原始日志，这将会帮助我们更好的改进软件"
+                                <TextBlock Text="本工作区仅保存上报许可，当前后台不上传使用统计或原始脚本日志。关闭不会更改其他副本的许可，也不会清理其待上传队列。"
                                            FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
                                 <TextBlock x:Name="TelemetrySaveErrorText" Visibility="Collapsed" FontSize="12"
                                            TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
@@ -197,6 +197,8 @@
                                Style="{StaticResource SubtitleTextBlockStyle}" />
                     <TextBlock Text="远程桌面本机检查已通过。请连接目标账户验证能否登录。"
                                TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                    <TextBlock x:Name="HostRightsText" TextWrapping="Wrap" />
+                    <TextBlock x:Name="ScheduleText" TextWrapping="Wrap" />
                     <TextBlock Text="你可以到「通道管理」添加通道，到「任务执行」编排任务。"
                                TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextTertiaryBrush}" />
                 </StackPanel>
@@ -245,11 +247,11 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock x:Name="CloseHintText"
-                           Text="退出后，下次启动会重新初始化。"
+                           Text="关闭后可重新打开引导。已执行的更改可能保留。"
                            TextWrapping="Wrap" FontSize="11" Foreground="{ThemeResource YomoriTextTertiaryBrush}"
                            VerticalAlignment="Center" Margin="0,0,12,0" />
                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                    <Button x:Name="ExitButton" Content="退出 Yomori" MinWidth="100"
+                    <Button x:Name="ExitButton" Content="关闭引导" MinWidth="100"
                             Click="OnExitClick" />
                     <!-- 仅「重新观看引导」模式显示：每一步都能跳过，进了下一步；最后一步跳过关窗 -->
                     <Button x:Name="SkipButton" Content="跳过" MinWidth="90"

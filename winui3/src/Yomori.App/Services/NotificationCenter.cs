@@ -70,9 +70,33 @@ public sealed class NotificationCenter
     {
     }
 
+    // The desktop only projects the Host inbox. Never register a second process-exit
+    // writer or even resolve the legacy application directory for this instance.
+    internal static NotificationCenter CreateProjection() => new(null, TimeSpan.Zero, projection: true);
+
+    internal void ReplaceProjection(IReadOnlyList<AppNotification> rows)
+    {
+        if (_path.Length != 0) throw new InvalidOperationException("仅展示视图可替换通知。");
+        for (int index = 0; index < rows.Count; index++)
+        {
+            if (index < Items.Count && ReferenceEquals(Items[index], rows[index])) continue;
+            var existing = Items.IndexOf(rows[index]);
+            if (existing >= 0) Items.Move(existing, index);
+            else Items.Insert(index, rows[index]);
+        }
+        while (Items.Count > rows.Count) Items.RemoveAt(Items.Count - 1);
+        NotifyChanged(NewCorrelation());
+    }
+
     /// <summary>测试可缩短/延长合并窗口；生产只走上面的默认构造。</summary>
     internal NotificationCenter(string? path, TimeSpan writeDelay)
+        : this(path, writeDelay, projection: false)
     {
+    }
+
+    private NotificationCenter(string? path, TimeSpan writeDelay, bool projection)
+    {
+        if (projection) { _path = string.Empty; return; }
         _path = string.IsNullOrWhiteSpace(path)
             ? Path.Combine(AppPaths.BaseDir, "notifications.json")
             : path;
@@ -101,6 +125,7 @@ public sealed class NotificationCenter
     /// <summary>从磁盘读回来。文件不存在 / 内容坏了都当成"没有通知"，不抛。</summary>
     public void Load()
     {
+        if (_path.Length == 0) throw new InvalidOperationException("展示视图不读取本地通知。");
         var correlation = NewCorrelation();
         InvalidatePendingPersistence();
         ApplyChange(Items.Clear, () => Items.Count == 0, "notification-center.clear-for-load", correlation);
@@ -162,6 +187,7 @@ public sealed class NotificationCenter
     /// </summary>
     public void ResetOnStartup()
     {
+        if (_path.Length == 0) throw new InvalidOperationException("展示视图不重置本地通知。");
         var correlation = NewCorrelation();
         InvalidatePendingPersistence();
         ApplyChange(Items.Clear, () => Items.Count == 0, "notification-center.clear-for-reset", correlation);
@@ -354,7 +380,9 @@ public sealed class NotificationCenter
     /// <para>正常退出由 <see cref="AppDomain.ProcessExit"/> 自动调用；测试或其他显式收尾点也可直接调用。
     /// 它只读后台写者持有的快照，不访问 <see cref="Items"/>，因此退出回调线程也可以安全调用。</para>
     /// </summary>
-    public void Flush()
+    public void Flush() => TryFlush();
+
+    internal bool TryFlush()
     {
         Snapshot? snapshot;
         long generation;
@@ -368,10 +396,10 @@ public sealed class NotificationCenter
 
         if (snapshot is null)
         {
-            return;
+            return true;
         }
 
-        TryPersistSnapshot(generation, revision, snapshot);
+        return TryPersistSnapshot(generation, revision, snapshot);
     }
 
     private void Trim()
@@ -416,6 +444,7 @@ public sealed class NotificationCenter
     /// </summary>
     private void QueueSave(string correlation)
     {
+        if (_path.Length == 0) return;
         Snapshot snapshot;
         try { snapshot = new Snapshot(correlation, SnapshotItems()); }
         catch (Exception error)

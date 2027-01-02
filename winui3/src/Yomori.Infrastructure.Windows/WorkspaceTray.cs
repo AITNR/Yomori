@@ -27,20 +27,75 @@ public sealed class WorkspaceTray : IDisposable
         _pending.Set();
     }
 
-    public WorkspaceTray(Guid id, Func<bool> exitWhenIdle)
+    public WorkspaceTray(Guid id, Func<(string Status, Func<bool>? Stop)> readMenu, Func<bool> exitWhenIdle,
+        Func<Func<Guid?>?>? readStartReview = null)
     {
-        _thread = new Thread(() => Run(id, exitWhenIdle)) { Name = "Workspace tray", IsBackground = true };
+        _thread = new Thread(() => Run(id, readMenu, exitWhenIdle, readStartReview)) { Name = "Workspace tray", IsBackground = true };
         _thread.SetApartmentState(ApartmentState.STA);
         _thread.Start();
     }
-    private void Run(Guid id, Func<bool> exitWhenIdle)
+    private void Run(Guid id, Func<(string Status, Func<bool>? Stop)> readMenu, Func<bool> exitWhenIdle,
+        Func<Func<Guid?>?>? readStartReview)
     {
         try
         {
             var app = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
-            var title = $"Yomori · 工作区 {id:N}";
-            using var tray = new TrayIcon(Path.Combine(app, "assets", "icon.ico")) { WorkspaceMenu = true, Tip = title };
-            void Open(string? batch)
+            const string title = "Yomori · 后台运行中";
+            (string Status, Action? Stop) ReadControls()
+            {
+                try
+                {
+                    var (status, stop) = readMenu();
+                    if (stop == null) return (status, null);
+                    return (status, () =>
+                    {
+                        if (_stop.WaitOne(0)) return;
+                        try
+                        {
+                            if (stop()) return;
+                        }
+                        catch (Exception e) { FailureLog.Write("workspace.tray-stop", e, localOnly: true); }
+                        MessageBoxW(0, "未能确认停止请求。请重新打开菜单或在主界面核对当前批次。", title, 0x30);
+                    });
+                }
+                catch (Exception e)
+                {
+                    FailureLog.Write("workspace.tray-status", e, localOnly: true);
+                    return ("无法读取批次状态", null);
+                }
+            }
+            using var tray = new TrayIcon(Path.Combine(app, "assets", "icon.ico"))
+            {
+                WorkspaceMenu = true, WorkspaceControls = ReadControls, WorkspaceStartReview = ReadStartReview, Tip = title
+            };
+            Action? ReadStartReview()
+            {
+                try
+                {
+                    var review = readStartReview?.Invoke();
+                    if (review == null) return null;
+                    return () =>
+                    {
+                        if (_stop.WaitOne(0)) return;
+                        try
+                        {
+                            if (review() is Guid epoch && epoch != Guid.Empty)
+                            {
+                                Open(null, epoch);
+                                return;
+                            }
+                        }
+                        catch (Exception e) { FailureLog.Write("workspace.tray-review", e, localOnly: true); }
+                        MessageBoxW(0, "后台状态已变化，请重新打开菜单或在主界面核对今日安排。", title, 0x30);
+                    };
+                }
+                catch (Exception e)
+                {
+                    FailureLog.Write("workspace.tray-review-status", e, localOnly: true);
+                    return null;
+                }
+            }
+            void Open(string? batch, Guid? reviewEpoch = null)
             {
                 try
                 {
@@ -52,6 +107,11 @@ public sealed class WorkspaceTray : IDisposable
                     {
                         info.ArgumentList.Add("--show-run");
                         info.ArgumentList.Add(batch);
+                    }
+                    else if (reviewEpoch is Guid epoch)
+                    {
+                        info.ArgumentList.Add("--review-today");
+                        info.ArgumentList.Add(epoch.ToString("N"));
                     }
                     using var window = Process.Start(info);
                 }
@@ -73,7 +133,7 @@ public sealed class WorkspaceTray : IDisposable
             };
             tray.ExitRequested += (_, _) =>
             {
-                if (!exitWhenIdle()) MessageBoxW(0, "后台仍忙，请打开工作区，等待或停止当前批次后重试。", title, 0x30);
+                if (!exitWhenIdle()) MessageBoxW(0, "后台仍忙，请打开主界面，等待或停止当前批次后重试。", title, 0x30);
             };
             tray.RegistrationLost += (_, _) =>
             {
@@ -111,7 +171,7 @@ public sealed class WorkspaceTray : IDisposable
                 {
                     while (_available && displayed == null && _notices.TryDequeue(out var notice))
                     {
-                        if (tray.NotifyWorkspace("Yomori · " + notice.Title, "点击查看此工作区的运行记录。"))
+                        if (tray.NotifyWorkspace("Yomori · " + notice.Title, "点击查看本次运行记录。"))
                         {
                             displayed = notice.Batch;
                             deadline = Environment.TickCount64 + 60000;

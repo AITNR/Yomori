@@ -48,12 +48,15 @@ internal sealed partial class HostState : IDisposable
     private void DrainTasks()
     {
         foreach (var (batch, row) in _activity.TakeTaskResults())
-            if (_config.TaskNotices) _inbox.TaskCompleted(batch, row);
+            if (row.Channel.Length == 0 ? _config.LocalTaskNotices : _config.TaskNotices)
+                _inbox.TaskCompleted(batch, row);
     }
     private readonly WorkspaceFindings _findings;
     private readonly ExecutionLog _activity;
     private long _observed;
     private readonly TimeProvider _clock;
+    private static readonly Func<int, long?> ReadFrontend = InspectFrontend;
+    private static readonly Func<Task<int?>> RequestPowerOff = RequestWindowsPowerOffAsync;
     private readonly Dictionary<Guid, Entry> _entries = new();
     private readonly Queue<Change> _tail = new();
     private readonly bool _allowLocal;
@@ -85,21 +88,31 @@ internal sealed partial class HostState : IDisposable
     {
         if (_autoExit is not { } pending) return;
         _autoExit = null;
-        Changed("auto-exit-cancelled", _entries[pending.Operation].Run?.Batch);
+        Changed("auto-exit-cancelled", _entries.GetValueOrDefault(pending.Operation)?.Run?.Batch);
     }
     private void CheckAutoExit()
     {
         if (_autoExit is not { } pending) return;
         if (!_config.AutoExit || _maintenance || _blocked || ShuttingDown || _inputOperation.HasValue ||
             _owner.ActiveBatch != null || _active.HasValue || _packages.Busy || _surfaces.Count != 0 || _window != null ||
-            !_entries.TryGetValue(pending.Operation, out var entry) || entry.Run?.State != "completed")
+            ExitProtectionActive || !_entries.TryGetValue(pending.Operation, out var entry) || entry.Run?.State != "completed")
         {
             CancelAutoExit();
             return;
         }
-        // Allow two frontend poll intervals for a draft veto. A missed or late
-        // closing message must never discard a draft in a disconnected client.
-        if (_clock.GetElapsedTime(pending.Started) < TimeSpan.FromSeconds(5)) return;
+        // Keep the Host available for cancellation until the power plan is resolved.
+        if (ShutdownPending) return;
+        if (_clock.GetElapsedTime(pending.Started) < TimeSpan.FromSeconds(5))
+        {
+            Changed("auto-exit-countdown", entry.Run.Batch);
+            return;
+        }
+        if (!FrontendsReady(entry.Run.Batch, requireFrontend: false))
+        {
+            CancelAutoExit();
+            Warn("无法确认所有界面均无草稿和未决操作，已取消自动退出。");
+            return;
+        }
         _config.CheckCurrent();
         _autoExit = null;
         _maintenance = ShuttingDown = true;
@@ -112,6 +125,7 @@ internal sealed partial class HostState : IDisposable
     private bool McpExpired => _mcpLimit is { } deadline &&
         (_clock.GetElapsedTime(deadline.Start) >= deadline.Lifetime || _clock.GetUtcNow() >= deadline.Until);
     internal string McpMode { get => McpExpired ? "off" : _mcpMode; set => _mcpMode = value; }
+    internal int? ListeningMcpPort { get; set; }
     internal Action? StopMcp { private get; set; }
     internal bool DesktopAllowed { get; private set; }
     internal bool? TrayInstalled { get; set; }
@@ -120,7 +134,7 @@ internal sealed partial class HostState : IDisposable
         if (!_gate.Wait(0)) return false;
         try
         {
-            if (_repairOperation.HasValue || _inputOperation.HasValue || _packages.Busy || _owner.ActiveBatch != null || _active.HasValue || ShuttingDown || _surfaces.Count > 0) return false;
+            if (!CanRequestExit() || _maintenance || _surfaces.Count > 0 || _window != null || _autoExit.HasValue) return false;
             _maintenance = ShuttingDown = true;
             return true;
         }
@@ -140,9 +154,12 @@ internal sealed partial class HostState : IDisposable
         .Select(e => Unresolved(e) ? Interrupted(e.Run!) : e.Run!)
         .OrderByDescending(r => r.Started);
 
-    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgents? agent, bool allowDesktop, bool allowGraphics)
+    internal HostState(Workspace workspace, bool allowLocal, TimeProvider clock, WorkspaceAgents? agent, bool allowDesktop, bool allowGraphics,
+        string? launchApproval = null, bool restorePlans = false)
     {
         _workspace = workspace;
+        _webInputHold = new(workspace.Root);
+        if (WebInputFrozen) Warn(WebInputHold.Warning);
         _desktop = new WorkspaceDesktop(workspace);
         DesktopAllowed = allowDesktop;
         _target = allowDesktop ? _desktop.ReadTarget() : null;
@@ -150,13 +167,17 @@ internal sealed partial class HostState : IDisposable
         _allowLocal = allowLocal;
         _allowGraphics = allowGraphics;
         _agent = agent;
-        if (allowLocal || agent != null) workspace.AuthorizeInstalledPrograms();
+
         _config = new(workspace, agent);
         _packages = new(workspace, _config);
         _calendar = new(workspace, allowLocal, agent, _config, PictureAvailable, StallSession);
+        if (allowLocal || agent != null)
+        {
+            RestoreProgramApprovals(allowLocal, agent != null, launchApproval);
+            if (_approvedProgramCount == 0) _warning = "没有已核准的启动程序，自动计划暂停。请从设置重新核对程序及授权。";
+        }
         _activity = new(workspace, clock);
         _findings = new(workspace);
-        _owner = new(_calendar, new LocalExecutor(workspace, agent, _activity, ResumeAsync, AdmitAgentAsync), clock);
         _inbox = new(workspace);
         _settingsPath = Path.Combine(workspace.Root, "host-settings.json");
         _holdPath = Path.Combine(workspace.Root, "recovery-hold.json");
@@ -191,7 +212,11 @@ internal sealed partial class HostState : IDisposable
                 else RetireDesktop(window);
             }
         }
-        _ = _calendar.Read();
+        RestorePlans(restorePlans && launchApproval == null, _calendar.Read());
+        if (_activePlans is { } plans)
+            _calendar = new(workspace, plans.Targets.ContainsKey(""), _planAgents, _config, PictureAvailable, StallSession)
+                { ValidatePlanClaim = ValidatePlanClaim, CheckPlanVersion = CheckPlanVersion };
+        _owner = new(_calendar, new LocalExecutor(workspace, agent ?? _planAgents, _activity, ResumeAsync, AdmitAgentAsync), clock);
     }
     private void RetireDesktop(DesktopInstance window)
     {
@@ -203,6 +228,7 @@ internal sealed partial class HostState : IDisposable
     private void Block()
     {
         _blocked = true;
+        CancelPostRunActions();
         Warn("存在未确认的操作，已暂停启动和编辑。请按操作 ID 核对工作区中的执行记录。");
     }
     private void Warn(string message) { _warning = message; Changed("warning", null); }
@@ -224,7 +250,7 @@ internal sealed partial class HostState : IDisposable
     private Reply Describe(Guid id, Entry entry)
     {
         bool uncertain = Unresolved(entry);
-        var error = !uncertain ? entry.Error : entry.Intent.Method is "manual-input" or "sky-navigation" or "control.live"
+        var error = !uncertain ? entry.Error : entry.Intent.Method is "manual-input" or "sky-navigation" or "sky-probe" or "control.live"
             ? new Fault("uncertain", "input-recovery", "键鼠投递或释放结果待核实。", "请先断开原工作区画面，核对远端按键和鼠标按钮状态，勿重复输入。", true)
             : new Fault("uncertain", "recovery", "操作已记录，执行结果待核实。", "请核实原进程，不要重复启动。", true);
         var run = uncertain && entry.Run is { } previous ? Interrupted(previous) : entry.Run;
@@ -248,7 +274,7 @@ internal sealed partial class HostState : IDisposable
         Reply Stale() => Failure(id, "stale", "agent", "通道不可用或配置已改变。", "请重新核对目标通道。");
         if (!Current()) return Stale();
         // DispatchAsync owns the gate. Always restore that ownership before unwinding.
-        (string Payload, string Logon) result;
+        WorkspaceAgent.InstallationCheck result;
         var ambiguous = _config.AmbiguousLogonTask(agent!);
         var propose = peer > 0 && CanRepair(agent!, c);
         WorkspaceAgent.RepairProposal? proposal = null;
@@ -267,7 +293,7 @@ internal sealed partial class HostState : IDisposable
             _repairPrompt = new(token.Value, peer, c.Version!, c.Revision, agent!, proposal, Environment.TickCount64);
         }
         return new(id, Position, Inspection: new(agent!.Channel, result.Payload, result.Logon, _config.AgentReadiness(agent),
-            token, token.HasValue ? agent.FinishTarget : null));
+            token, token.HasValue ? agent.FinishTarget : null, result.DeploymentVerified, agent.DiagnosticId));
     }
     private Reply Preflight(Guid id, Command c)
     {
@@ -275,16 +301,43 @@ internal sealed partial class HostState : IDisposable
             return Failure(id, "invalid", "preflight", "缺少时段或工作区已改变。", "请刷新安排后重试。");
         if (_config.WizardPending) return Failure(id, "setup-required", "preflight", "未完成工作区引导。", "请先完成引导。");
         if (_blocked || _maintenance || _active.HasValue || _inputOperation.HasValue || _packages.Busy) return Busy(id);
-        try { return new(id, Position, Checks: _calendar.Preflight(c.Target, c.Revision, _clock.GetLocalNow(), c.Channel, c.Scope)); }
+        try { return new(id, Position, Checks: _calendar.Preflight(c.Target, c.Revision, _clock.GetLocalNow(), c.Channel, c.Scope, c.Name)); }
         catch (InvalidOperationException error)
         { return Failure(id, "stale", "preflight", error.Message, "请重新核对所选时段。"); }
     }
-    internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait)
+    private static bool IsWebReadCommand(Command? command)
     {
-        // This check must precede every shortcut, including manual input and credential prompts.
+        // Compare the complete record so new fields are denied until explicitly allowed here.
+        return command?.Method switch
+        {
+            "health" => command == new Command("health"),
+            "snapshot" => command.Offset >= 0 && command == new Command("snapshot", Offset: command.Offset),
+            "changes" => command.After is { Epoch: var epoch, Sequence: >= 0 } && epoch != Guid.Empty &&
+                command == new Command("changes", After: command.After),
+            "history" => command.Offset >= 0 && command == new Command("history", Offset: command.Offset),
+            "activity" => command.Offset >= 0 && !string.IsNullOrWhiteSpace(command.Target) && command.Target.Length <= 160 &&
+                command == new Command("activity", Target: command.Target, Offset: command.Offset),
+            _ => false
+        };
+    }
+
+    internal async Task<Reply> DispatchAsync(Request request, int peer, CancellationToken wait, bool webReadOnly = false)
+    {
+        // Enforce the Web role before every shortcut, including field-triggered credential requests.
+        if (webReadOnly && !IsWebReadCommand(request.Command))
+            return Failure(request.Id, "denied", "web", "网页端只允许读取工作区状态和记录。", "请在主控电脑执行此操作。");
+        if ((request.Command?.Method is "task-editor" or "task-edit" || request.Command?.TaskEdit != null) &&
+            (webReadOnly || !IsTaskEditorPeer(peer)))
+            return Failure(request.Id, "denied", "task-editor", "仅限配套桌面界面编辑任务。", "请从原窗口重新打开。");
+        if (request.Command is { } editorRequest && !TaskEditorWire.ValidEnvelope(editorRequest))
+            return Failure(request.Id, "invalid", "request", "任务编辑字段与请求不匹配。", "请重新读取任务。");
         if (request.Command is { } incoming && !ValidLiveEnvelope(incoming))
             return Failure(request.Id, "invalid", "request", "实时控制字段与请求不匹配。", "请重新核对输入请求。");
+        if (request.Command?.Method is "wizard-status" or "wizard-cancel")
+            return await WizardControlAsync(request, peer, wait);
+        if (IsChannelRequest(request.Command)) return await ChannelRequestAsync(request, peer, wait);
         if (IsMirrorRequest(request.Command)) return await MirrorCredentialAsync(request, peer, wait);
+        if (IsSettingsRequest(request.Command)) return await SettingsRequestAsync(request, peer, wait);
         if (request.Command?.Method == "manual-input") return await ManualAsync(request, peer, wait);
         await _gate.WaitAsync(wait);
         try
@@ -293,19 +346,27 @@ internal sealed partial class HostState : IDisposable
             var c = request.Command;
             if (request.Epoch != Epoch) return Failure(id, "resync", "identity", "后端已重启。", "请重新读取快照。");
             if (ShuttingDown) return Failure(id, _autoClosing.HasValue ? "auto-exit" : "closing", "admission", "后端正在退出。", "请稍后重连。");
-            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-inspect" or "sky-review" or "sky-progress" or "sky-live-prepare" or "sky-live-open" or "sky-live-instruction" or "control.live")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
+            if (id == Guid.Empty || c == null || c.Gesture != null || (c.ViewerWindow != null && c.Method is not ("sky-local" or "sky-inspect" or "sky-review" or "sky-progress" or "sky-live-prepare" or "sky-live-open" or "sky-live-instruction" or "control.live")) || (c.LogOptions != null && c.Method != "task-log") || string.IsNullOrEmpty(c.Method) || c.Offset < 0 ||
                 (c.Endpoint != null) != (c.Method == "channel-target") || c.Endpoint?.Account?.Length > 128 || c.Endpoint?.Host?.Length > 160 ||
                 c.Channel?.Length > 64 || c.FromChannel?.Length > 64 || c.Scope?.Length > 10 || c.Version?.Length > 64 || c.Child?.Length > 64 ||
-                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : c is { Method: "profile", Target: "sky-device" } ? 512 : 120) || (c.CleanupGeneration != null && (c.Method is not ("task-game" or "task-stall") || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
+                c.Index < 0 || c.Destination < 0 || c.Target?.Length > 160 || c.Name?.Length > (c.Method is "arguments" or "grant-arguments" ? 2048 : c is { Method: "profile", Target: "sky-device" } ? 512 : c is { Method: "profile", Target: "sky-profile" or "window-layout" } ? 12000 : 120) || (c.CleanupGeneration != null && (c.Method is not ("task-game" or "task-stall") || c.CleanupGeneration.Length > 180)) || (c.FinishGeneration != null && c.Method != "queue-finish") || c.FinishGeneration?.Length > 180 || c.Executable?.Length > 180 || c.Time?.Length > 5)
                 return Failure(id, "invalid", "request", "无效请求。", "请核对参数。");
-            if (_repairOperation.HasValue && c.Method is not ("health" or "snapshot" or "operation" or "changes" or "repair-agent" or "history" or "revoke-mcp"))
+            if (_repairOperation.HasValue && c.Method is not ("health" or "snapshot" or "operation" or "changes" or "repair-agent" or "history" or "revoke-mcp" or "cancel-auto-exit" or "cancel-shutdown"))
                 return Busy(id);
             switch (c.Method)
             {
-                case "health": case "snapshot": return Project(id, c.Offset);
+                case "sky-profiles": return ReadSkyProfiles(id, c, peer);
+                case "sky-local": return await LocalSkyAsync(id, c, peer, wait);
+                case "health": case "snapshot":
+                    if (!webReadOnly && c.Method == "snapshot" && c.Offset == 0) ObserveFrontend(peer, id);
+                    return Project(id, c.Offset, !webReadOnly && c.Method == "snapshot" &&
+                        _frontends.TryGetValue(peer, out var desktop) && desktop.Created is > 0);
+                case "adaptation-check": case "adaptation-part": return ScriptAdaptationRequest(id, c, peer);
+                case "task-editor": return ReadTaskEditor(id, c);
+                case "task-edit": return Write(id, c, false, peer);
                 case "sky-live-instruction": return LocalInstruction(id, c, peer);
                 case "sky-live-open": return await OpenLocalLiveAsync(id, c, peer, wait);
-                case "control.live": return await ControlLiveAsync(id, c, peer, wait);
+                case "control.live": return WebInputFrozen ? Busy(id) : await ControlLiveAsync(id, c, peer, wait);
                 case "sky-live-prepare":
                 case "sky-inspect": return await InspectSkyAsync(id, c, peer, wait);
                 case "sky-progress":
@@ -412,6 +473,7 @@ internal sealed partial class HostState : IDisposable
                     }
                     else if (McpMode == "write")
                     {
+                        if (_skyReview?.Tool == "workspace_video") EndSkyReview("revoked");
                         McpMode = "read";
                         Changed("mcp-read-only", null);
                     }
@@ -420,9 +482,14 @@ internal sealed partial class HostState : IDisposable
                     if (_manualGrant is { } manual && manual.Matches(c.Target, peer, manual.Window, c.Instance,
                             c.Lease, c.Binding, Environment.TickCount64)) _manualGrant = null;
                     return new(id, Position);
+                case "confirm-idle": return ConfirmIdle(id, c, peer);
+                case "cancel-shutdown": return CancelShutdown(id, c, peer);
                 case "cancel-auto-exit":
+                    if (c.Target == null || c != new Command("cancel-auto-exit", Target: c.Target))
+                        return Failure(id, "invalid", "exit", "自动退出请求无效。", "请核对批次。");
                     if (_autoExit is not { } pendingExit || _entries[pendingExit.Operation].Run?.Batch != c.Target)
                         return Failure(id, "stale", "exit", "此次自动退出已失效。", "请刷新工作区。");
+                    InvalidateIdleObservation(peer, c.Target);
                     CancelAutoExit();
                     return new(id, Position);
                 case "changes":
@@ -438,7 +505,7 @@ internal sealed partial class HostState : IDisposable
                     if (!_entries.TryGetValue(c.Operation, out var prior) || c.Enabled != true ||
                         c.Target != prior.Run?.Batch || _active.HasValue || _owner.ActiveBatch != null)
                         return Failure(id, "invalid", "recovery", "记录或批次不匹配。", "请先核实原操作和进程。");
-                    if (prior.Intent.Method is "manual-input" or "sky-navigation" or "control.live" && _surfaces.ContainsKey(prior.Intent.Instance) ||
+                    if (prior.Intent.Method is "manual-input" or "sky-navigation" or "sky-probe" or "control.live" && _surfaces.ContainsKey(prior.Intent.Instance) ||
                         prior.Intent.Method == "control.live" && (_videoPipe != null || _videoOpening != null || !VideoAvailable() ||
                             prior.Intent.Channel is { } liveChannel && _gpu.ContainsKey(liveChannel)))
                         return Failure(id, "busy", "input", "原输入的释放结果未知。", "请先断开该工作区画面并核实远端按键状态。");
@@ -519,7 +586,11 @@ internal sealed partial class HostState : IDisposable
                         new OperationInfo(e.Intent.Operation, e.Intent.Method, Unresolved(e) ? "uncertain" : e.State,
                             e.Run?.Batch, e.Error?.Code)).ToArray(), More: operations.Length > Protocol.PageSize);
                 case "notices":
-                    return new(id, Position, Notices: _inbox.Center.Items.Select(n => new Notice(n.Id, n.Title, n.Body, n.IsRead, Inbox.RunOf(n))).ToArray());
+                    return HistoryNotices(id);
+                case "history-folder":
+                    return HistoryFolder(id, c);
+                case "legacy-stats":
+                    return LegacyHistoryPage(id, c);
                 case "preview-removal":
                     try
                     {
@@ -546,11 +617,12 @@ internal sealed partial class HostState : IDisposable
                     _packages.Cancel(c.Instance);
                     return new(id, Position, Package: _packages.View);
                 case "update-download": case "update-check": case "package-inspect": case "package-check": case "package-install":
-                    return Write(id, c, false);
+                    return Write(id, c, false, peer);
                 case "read-task-paths":
                     try { return new(id, Position, Paths: _calendar.Paths(c)); }
                     catch (InvalidOperationException ex) { return Failure(id, "stale", "paths", ex.Message, "请刷新并重新选择通道。"); }
                 case "preview-replay": case "grant-replay":
+                    if (WebInputFrozen) return Busy(id);
                     if ((string.IsNullOrEmpty(c.Channel) ? !_workspace.AllowReplay || !_allowLocal : !_workspace.AllowAgentReplay || _agent == null) || peer <= 0 || _config.WizardPending || c.Operation != Guid.Empty)
                         return Failure(id, "denied", "replay", "未授权对应的本机或通道回放。", "请核对工作区后台启动选项。");
                     if (_maintenance || _blocked || _active.HasValue || _packages.Busy || _inputOperation.HasValue) return Busy(id);
@@ -594,7 +666,11 @@ internal sealed partial class HostState : IDisposable
                     var files = _workspace.Programs().Order(StringComparer.OrdinalIgnoreCase).Skip(c.Offset).Take(Protocol.PageSize + 1).ToArray();
                     return new(id, Position, Scripts: files.Take(Protocol.PageSize).ToArray(), More: files.Length > Protocol.PageSize);
                 case "prepare-shutdown": case "resume": case "shutdown":
+                    if (c.Method != "resume" && ShutdownPending) return Busy(id);
+                    if (c.Method == "prepare-shutdown" && _webInput?.Occupied == true &&
+                        (!await _webInput.TakeOverLockedAsync() || wait.IsCancellationRequested || ShuttingDown)) return Busy(id);
                     if (_inputOperation.HasValue || _packages.Busy || (_owner.ActiveBatch != null && c.Method != "resume") || (_blocked && c.Method == "resume")) return Busy(id);
+                    if (c.Method != "resume" && !CanRequestExit(peer)) return Busy(id);
                     if (c.Method == "shutdown" && !_maintenance)
                         return Failure(id, "prepare-first", "shutdown", "请先进入维护状态。", "先发送 prepare-shutdown。");
                     if (c.Method == "resume") File.Delete(_holdPath);
@@ -603,6 +679,8 @@ internal sealed partial class HostState : IDisposable
                     ShuttingDown = c.Method == "shutdown";
                     Changed(c.Method, null);
                     return new(id, Position);
+                case "pause-run": case "resume-run":
+                    return await PauseRunAsync(id, c, wait);
                 case "stop-script":
                     if (c.Target == null || string.IsNullOrEmpty(c.Channel) || string.IsNullOrEmpty(c.Name) || c.Enabled != true ||
                         _agent?.All.FirstOrDefault(a => a.Channel == c.Channel) is not { } endpoint ||
@@ -615,7 +693,13 @@ internal sealed partial class HostState : IDisposable
                         return Failure(id, "stale", "stop", "该批次或通道未运行。", "请刷新后核对批次。");
                     Changed("stop-requested", c.Target);
                     return new(id, Position, ObjectId: c.Target);
-                case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released": case "surface-observe":
+                case "surface-mount": case "surface-renew": case "surface-unmount": case "surface-close": case "surface-released": case "surface-observe": case "surface-mute":
+                    if (c.Method is "surface-close" or "surface-unmount" && _webInput?.Holds(c.Instance) == true &&
+                        (c.Channel == null || !_surfaces.TryGetValue(c.Instance, out var held) || held.Target.Channel != c.Channel ||
+                         (c.Method == "surface-close" ? c.Enabled != true || c.Target != null && !InviteMatches(c, peer, true) :
+                             _viewers.GetValueOrDefault(c.Instance) != peer || !held.Owns(c.Lease)) ||
+                         !await _webInput.TakeOverLockedAsync() || wait.IsCancellationRequested || ShuttingDown ||
+                         _surfaces.GetValueOrDefault(c.Instance) != held)) return Busy(id);
                     var surfaceReply = SurfaceControl(id, c, peer);
                     if (_skyReview is { LocalLive: true } live && live.Viewer?.Instance == c.Instance) ExpireSkyReview();
                     return surfaceReply;
@@ -637,7 +721,7 @@ internal sealed partial class HostState : IDisposable
         slot.Queues.Select(q => new QueueInfo(q.ChannelId, q.Enabled, q.Entries.Select(e => e.TaskId).ToArray(),
             q.Entries.Select(e => e.TaskId.Length == 0 ? e.WaitSeconds : 0).ToArray(), q.Entries.Select(e => e.Enabled).ToArray(),
             q.Entries.Select(e => e.TaskId.Length == 0 && e.WaitTiming == "before_connect").ToArray(), q.Finish)).ToArray());
-    private Reply Project(Guid id, int offset)
+    private Reply Project(Guid id, int offset, bool desktopAdaptations = false)
     {
         var doc = _calendar.Read();
         var now = _clock.GetLocalNow();
@@ -646,6 +730,7 @@ internal sealed partial class HostState : IDisposable
         var first = agents.FirstOrDefault();
         var tasks = doc.Library.Where(t => !t.Archived).ToList();
         var archived = doc.Library.Where(t => t.Archived).ToList();
+        var activeRun = ProjectActiveRun();
         var view = new Snapshot(Position, doc.Revision, doc.CalendarMode, _settings,
             tasks.Skip(offset).Take(Protocol.PageSize).Select(t => new TaskInfo(t.Id, t.Task.Name, t.Task.Enabled,
                 t.Version, _workspace.ProgramKey(t.Task.ScriptPath), t.Task.Subtasks.Select(child =>
@@ -661,8 +746,8 @@ internal sealed partial class HostState : IDisposable
                 t.Task.PreviewStallSeconds, t.Task.EnableWatchdog, t.Task.WindowKeywords.Count, t.Task.ProcessKeywords.Count,
                 t.Task.WindowProcessKeyword != null)).ToArray(),
             slots.Skip(offset).Take(Protocol.PageSize).Select(ProjectSlot).ToArray(),
-            _active is Guid active ? _entries[active].Run : null, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
-            _maintenance, RecoveryWarning ?? _warning ?? (_allowLocal ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
+            activeRun, Runs.FirstOrDefault(), _inbox.Center.UnreadCount,
+            _maintenance, RecoveryWarning ?? PlanWarningText() ?? (_allowLocal || HasActivePlanApproval ? null : "未授权运行本机程序。"), FirstUnresolved, _allowLocal,
             TrayInstalled, _calendar.LastEdit(doc.Revision), first?.Channel, first?.Online == true, Desktop,
             agents, now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
             new(_config.Version, _config.Theme, _config.Local, _config.ChannelNotices, _config.Migrated,
@@ -670,18 +755,39 @@ internal sealed partial class HostState : IDisposable
                 new(_config.Startup.Status(), _config.WizardPending, _config.UploadChoice, false, McpMode, Environment.ProcessId,
                     _started, _entries.Values.Count(Unresolved), _surfaces.Values.Sum(s => s.View.Viewers), _agent != null, DesktopAllowed, McpMode == "off" ? null : _mcpLimit?.Until,
                     _workspace.AllowReplay, _agent?.AllowRepair == true, _agent?.AllowAutoConnect == true,
-                    _agent?.AllowFinish == true, _agent?.AllowShots == true, _workspace.AllowAgentReplay), _config.AnalyzeHistory, _config.AutoExit, _config.SkyPreferences),
+                    _agent?.AllowFinish == true, _agent?.AllowShots == true, _workspace.AllowAgentReplay), _config.AnalyzeHistory, _config.AutoExit, _config.SkyPreferences, Window: _config.Window,
+                    Preferences: _config.Preferences with { ListeningMcpPort = McpMode == "off" ? null : ListeningMcpPort }),
             _surfaces.Values.Select(PictureView).ToArray(), _allowGraphics, _packages.View, AllowInput,
             _autoExit is { } pending ? _entries[pending.Operation].Run?.Batch : null, doc.EffectiveScope(DateOnly.FromDateTime(now.DateTime)),
-            archived.Skip(offset).Take(Protocol.PageSize).Select(t => new ArchivedTask(t.Id, t.Task.Name)).ToArray());
+            archived.Skip(offset).Take(Protocol.PageSize).Select(t => new ArchivedTask(t.Id, t.Task.Name)).ToArray(),
+            ShutdownBatch: _shutdown?.Batch, ShutdownSeconds: _shutdownSeconds,
+            Adaptations: desktopAdaptations ? _adaptations : null);
         return new(id, Position, Snapshot: view, More: Math.Max(archived.Count, Math.Max(tasks.Count, slots.Count)) - offset > Protocol.PageSize);
     }
     private Reply Busy(Guid id) => Failure(id, "busy", "admission", "当前有任务或处于维护状态。", "请先核对当前批次及维护状态。");
-    private Reply Write(Guid id, Command c, bool automatic, int peer = 0)
+    private Reply Write(Guid id, Command c, bool automatic, int peer = 0, WebAdmission? web = null,
+        Func<bool>? editCurrent = null)
     {
+        bool videoEdit = c is { Method: "profile", Target: "mcp_window_video_enabled" or "video-fps" };
+        if (videoEdit && (automatic || web != null || !ValidMcpVideoEdit(c, peer)))
+            return Failure(id, "denied", "settings", "无法确认窗口视频偏好请求。", "请在配套设置页重新核对。");
+        if (c is { Method: "profile", Target: "settings-import" } &&
+            (automatic || web != null || !IsTaskEditorPeer(peer) || c.Name is not { Length: 64 } ||
+             !c.Name.All(char.IsAsciiHexDigitUpper) || c != new Command("profile", c.Operation, c.Revision,
+                 "settings-import", c.Name, Version: c.Version)))
+            return Failure(id, "denied", "settings", "偏好导入未获确认。", "请从设置页重新核对备份。");
+        if (c is { Method: "profile", Target: "sky-profile" } &&
+            (web != null || automatic || !ValidSkyProfileEdit(c, peer)))
+            return Failure(id, "denied", "sky", "无法确认窗口配置请求。", "请在原窗口重新核对。");
         if (c.Operation == Guid.Empty) return Failure(id, "missing-operation", "admission", "缺少操作 ID。", "请为本次意图生成唯一 ID。");
-        var intent = c.Method == "arguments" || c is { Method: "profile", Target: "sky-device" } ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+        var intent = c.Method == "arguments" || c is { Method: "profile", Target: "sky-device" or "sky-profile" or "window-layout" or "update-proxy-url" } ? c with { Name = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(c.Name ?? ""))) } : c;
+        if (c.Method == "task-edit" || c.TaskEdit != null)
+        {
+            if (automatic || web != null || !TaskEditorWire.ValidEnvelope(c) || !IsTaskEditorPeer(peer))
+                return Failure(id, "denied", "task-editor", "不允许提交此编辑。", "请从原窗口重新打开。");
+            intent = TaskEditorWire.Journal(c);
+        }
         if (c.Method == "wait-mode" && c.Name is "window_title" or "cmdline_keyword" && c.Executable != null)
             intent = c with { Executable = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 System.Text.Encoding.UTF8.GetBytes(c.Executable))) };
@@ -693,16 +799,27 @@ internal sealed partial class HostState : IDisposable
             intent = c with { Endpoint = null, Target = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(c.Endpoint))) };
         }
+        if (c.Method == "complete-wizard" && (automatic || web != null ||
+            (c.Instance == Guid.Empty ? !PairedControl(peer) : !IsTaskEditorPeer(peer))))
+            return Failure(id, "denied", "wizard", "无法核实发起引导确认的程序。", "请从配套程序重新确认。");
         if (_entries.TryGetValue(c.Operation, out var prior))
             return prior.Intent == intent ? Describe(id, prior) : Failure(id, "conflict", "admission", "操作 ID 与原参数冲突。", "请先查询原操作。");
+        if (c is { Method: "profile", Target: "mcp-port" } && McpMode != "off")
+            return Failure(id, "busy", "settings", "当前 MCP 仍在监听。", "请先关闭本次接入再修改端口。");
+        if (c.Method == "complete-wizard" && !CanCompleteWizard(c, peer))
+            return Failure(id, "stale", "wizard", "后台或初始化检查结果已变化。", "请在原窗口重新检测。");
+        if (c.Method == "start" && WebInputFrozen) return Busy(id);
+        if (_powerRequest != null) return Busy(id);
         if (_repairOperation.HasValue || _inputOperation.HasValue || _maintenance || _blocked || (_active != null && c.Method != "read-notice")) return Busy(id);
+        if (_packages.Busy && c.Method == "task-edit") return Busy(id);
         if (_packages.Busy && c.Method is "profile" or "configure-channel" or "channel-target" or "remove-channel" or "package-inspect" or "package-check" or "package-install" or "update-check" or "update-download") return Busy(id);
         if (c.Method is "package-inspect" or "package-check" or "package-install" or "update-check" or "update-download" && (c.Version != _config.Version || c.Enabled != true))
             return Failure(id, "denied", "package", "配置已改变或操作尚未确认。", "请刷新并核对项目。");
         if (c.Method == "open-desktop" && (_target == null || _window != null || c.Enabled != true))
             return Failure(id, "denied", "desktop", "目标未授权或已有窗口。", "请核对目标和客户端状态。");
-        if (c.Method == "start" && !_allowLocal && _agent == null)
-            return Failure(id, "denied", "preflight", "此实例禁止启动程序。", "请核对工作区和脚本后显式授权本机执行。");
+        if (c.Method == "start" && !_allowLocal && _agent == null && !AllowsScheduledStart(c, automatic))
+            return Failure(id, "denied", "preflight", automatic ? _planWarning ?? _warning ?? PlanDisabled : "此实例禁止手动启动程序。",
+                "请核对设置中的程序和计划授权。");
         if (c.Method == "open-desktop" || (c.Method == "surface-connect" && _allowGraphics && c.Enabled == true))
         {
             if (_connectionRequest?.Prompt == c.Operation) CheckInvitation();
@@ -740,12 +857,12 @@ internal sealed partial class HostState : IDisposable
         }
         try
         {
-            CancelAutoExit();
+            CancelPostRunActions();
             string? key = c.Target;
             switch (c.Method)
             {
                 case "update-download": case "update-check": case "package-inspect": case "package-check": case "package-install":
-                    _packages.Start(c, !_allowLocal && _agent == null);
+                    _packages.Start(c, !_allowLocal && _agent == null && !_planResources);
                     entry = entry with { State = "transferring", ObjectId = c.Operation.ToString("N"), Package = _packages.View };
                     Save(entry);
                     Changed("package", entry.ObjectId);
@@ -761,6 +878,9 @@ internal sealed partial class HostState : IDisposable
                     Save(entry);
                     Changed("desktop-open", entry.ObjectId);
                     return Describe(id, entry);
+                case "task-edit":
+                    key = _calendar.ApplyTaskEdit(c, Today);
+                    break;
                 case "create-entry": case "save-task": case "save-slot": case "automatic": case "undo":
                 case "copy-slot": case "copy-task": case "edit-wait":
                 case "append-wait": case "toggle-entry": case "save-child": case "save-replay": case "delete-child": case "move-child": case "timeout": case "replace-monitor-keep": case "replace-monitor": case "wait-mode": case "wait-keep-game": case "task-stall": case "task-game": case "remove-watchdog": case "task-picture": case "task-paths": case "task-log": case "arguments":
@@ -777,7 +897,7 @@ internal sealed partial class HostState : IDisposable
                     if (c.Method == "create-entry" && c.Channel == null)
                         throw new InvalidOperationException("请明确选择目标通道。");
                     key = _calendar.Edit(c.Operation, revision, c.Method, c.Target, c.Name, c.Executable, c.Time, c.Enabled,
-                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration, c.CleanupGeneration, c.Binding);
+                        c.Channel ?? "", c.Scope, c.FromChannel, c.Index, c.Destination, c.Seconds, c.Child, c.LogOptions, c.Version, c.FinishGeneration, c.CleanupGeneration, c.Binding, editCurrent);
                     break;
                 case "complete-wizard":
                     if (c.Enabled != true || c.Name != (_calendar.Read().CalendarMode ? "automatic" : "manual"))
@@ -785,6 +905,8 @@ internal sealed partial class HostState : IDisposable
                     _config.CompleteWizard(_clock.GetUtcNow());
                     break;
                 case "profile":
+                    // A failed save must not revive a previous approval or an in-flight open.
+                    if (videoEdit && _skyReview?.Tool == "workspace_video") EndSkyReview("revoked");
                     _config.Edit(c.Operation, c.Target, c.Name, c.Enabled);
                     if (c.Target?.StartsWith("sky-", StringComparison.Ordinal) == true)
                     {
@@ -812,17 +934,24 @@ internal sealed partial class HostState : IDisposable
                     _settings = settings;
                     break;
                 case "read-notice":
-                    var notice = _inbox.Center.Items.SingleOrDefault(n => n.Id == c.Target) ?? throw new InvalidOperationException("通知不存在。");
-                    _inbox.Center.MarkRead(notice);
-                    _inbox.Center.Flush();
+                    ApplyHistoryNotice(c);
                     break;
                 case "start":
                     _desktopPrompt = null;
                     _manualGrant = null;
                     EndSkyReview("revoked");
                     var batch = Guid.NewGuid().ToString("N");
+                    void Guard(IReadOnlyList<Work> plans, bool bound)
+                    {
+                        if (web == null || CheckWebLaunch(web, c.Operation, batch, plans, bound)) return;
+                        // The owner has not scheduled any executor. The exact claims were released.
+                        entry = new Entry(intent, "pending");
+                        throw new InvalidOperationException("任务授权或运行计划已改变。");
+                    }
+                    var powerGrant = ShutdownAuthorization(c.Operation, automatic, web != null, peer);
                     _owner.Start(batch, c.Target ?? "", revision, automatic, plans =>
                     {
+                        Guard(plans, bound: false);
                         var work = plans[0];
                         var channels = plans.Select(w => new ChannelRun(w.Channel, w.Claim, w.Command, w.Generation, "running")).ToArray();
                         entry = entry with { Run = new(c.Operation, batch, work.Slot, "running", _clock.GetUtcNow(), Claim: plans.Count == 1 ? work.Claim : null,
@@ -830,8 +959,10 @@ internal sealed partial class HostState : IDisposable
                             Generation: plans.Count == 1 ? work.Generation : null, Channels: channels),
                             State = "running", ObjectId = batch, Revision = revision };
                         Save(entry);
-                    }, (b, result) => _ = FinishAsync(b, result), c.Channel, c.Scope, c.Name);
+                    }, (b, result) => _ = FinishAsync(b, result), c.Channel, c.Scope, c.Name,
+                        web == null ? null : plans => Guard(plans, bound: true));
                     _active = c.Operation;
+                    _shutdownAuthorization = powerGrant;
                     Changed("started", batch);
                     return Describe(id, entry);
             }
@@ -890,8 +1021,9 @@ internal sealed partial class HostState : IDisposable
             Changed("settled", work.Batch);
             if (_config.ChannelNotices) _inbox.ChannelCompleted(work.Batch, work.Channel, result);
             if (_settings.Notifications) _inbox.Completed(work.Batch, new(run.State, run.ExitCode, run.Reason));
-            if (_config.AutoExit && run.State == "completed" && _surfaces.Count == 0 && _window == null)
+            if (!_planResources && _config.AutoExit && run.State == "completed" && _surfaces.Count == 0 && _window == null)
                 _autoExit = (operation, _clock.GetTimestamp());
+            BeginShutdownCountdown(run);
         }
         catch (Exception) { Block(); }
         finally { _gate.Release(); }
@@ -911,6 +1043,7 @@ internal sealed partial class HostState : IDisposable
             }
             TickRecovery();
             TickPackages();
+            TickScriptAdaptations();
             _findings.Sweep(_maintenance || _blocked);
             if (_tray?.Available is bool available && TrayInstalled != available)
             {
@@ -923,10 +1056,12 @@ internal sealed partial class HostState : IDisposable
                 _desktopPrompt = null;
             ExpireManualGrant();
             ExpireSkyReview();
+            ExpireLocalSky();
             if (_window is { } window && !_desktop.IsAlive(window)) RetireDesktop(window);
             var observed = _activity.Sequence;
             DrainTasks();
             if (_observed != observed) { _observed = observed; Changed("activity", _owner.ActiveBatch); }
+            ProjectActiveRun();
             var today = DayKey;
             if (_today != today) { if (_today != null) Changed("day", today); _today = today; }
             if (_agent != null)
@@ -940,13 +1075,17 @@ internal sealed partial class HostState : IDisposable
                     _online[agent.Channel] = online;
                     Changed("agent", agent.Channel);
                 }
-            if (!_config.WizardPending && !_inputOperation.HasValue && !_repairOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown && (_allowLocal || _agent != null))
+            ReleasePlanResources();
+            if (!_config.WizardPending && !_inputOperation.HasValue && !WebInputFrozen && !_repairOperation.HasValue && !_maintenance && !_blocked && !ShuttingDown &&
+                (_approvedProgramCount > 0 && (_allowLocal || _agent != null) || HasActivePlanApproval))
                 await _calendar.AdvanceAsync(_clock.GetLocalNow(), (slot, revision) =>
                 {
                     var reply = Write(Guid.NewGuid(), new Command("start", Guid.NewGuid(), revision, slot), true);
                     if (reply.Error != null) Warn(reply.Error.Message);
                 }, Warn);
+            CheckShutdown();
             CheckAutoExit();
+            if (!ct.IsCancellationRequested) TickStartupUpdates();
         }
         catch (Exception) { Block(); }
         finally { _gate.Release(); }

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Yomori.Services;
 
 namespace Yomori;
 
@@ -8,9 +9,9 @@ internal static class WorkspaceLaunchStore
     private static Binding Current => new(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), AppContext.BaseDirectory);
 
-    internal static Guid GetOrCreate() => Current.GetOrCreate();
-    internal static IReadOnlyList<Guid> List() => Current.List();
-    internal static void SetDefault(Guid id) => Current.SetDefault(id);
+    // Notification activation never provisions or switches a database. Only the restricted
+    // Host mode may publish default.id during desktop startup.
+    internal static bool Matches(Guid requested) => requested != Guid.Empty && Current.Matches(requested);
 
     // Tests supply two isolated roots. The desktop entry points never accept a path from the caller.
     internal sealed class Binding
@@ -44,9 +45,27 @@ internal static class WorkspaceLaunchStore
 
         internal Guid GetOrCreate() => Resolve(null);
 
+        internal bool Matches(Guid requested)
+        {
+            if (requested == Guid.Empty || !HasWorkspaceRoot() || !Exists(_launch, true) || !Exists(_directory, true))
+                return false;
+            var migration = Path.Combine(_data, "HostMigration");
+            if (Exists(migration, true) && (Exists(Path.Combine(migration, "pending.bin"), false) ||
+                Exists(Path.Combine(migration, "offline.bin"), false))) return false;
+            if (Read(Path.Combine(_directory, "default.id")) != requested) return false;
+            var root = Path.Combine(_workspaces, requested.ToString("N"));
+            if (!Exists(root, true) || !Exists(Path.Combine(root, "config.json"), false)) return false;
+            using var input = File.OpenRead(Path.Combine(root, "config.json"));
+            using var doc = System.Text.Json.JsonDocument.Parse(input, new()
+            {
+                AllowTrailingCommas = true, CommentHandling = System.Text.Json.JsonCommentHandling.Skip
+            });
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object;
+        }
+
         internal void SetDefault(Guid id)
         {
-            if (id == Guid.Empty) throw new ArgumentException("工作区编号不能为空。", nameof(id));
+            if (id == Guid.Empty) throw new ArgumentException("未指定要绑定的数据来源。", nameof(id));
             Resolve(id);
         }
 
@@ -88,8 +107,18 @@ internal static class WorkspaceLaunchStore
         {
             FileAttributes attributes;
             try { attributes = File.GetAttributes(path); }
-            catch (FileNotFoundException) { return false; }
-            catch (DirectoryNotFoundException) { return false; }
+            catch (FileNotFoundException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.launch-store.file-missing.a946c6b6", handledRoute: true);
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                if (FailureLog.HandledRouteTraceEnabled)
+                    FailureLog.Write("catch-route.normal.launch-store.dir-missing.2154017b", handledRoute: true);
+                return false;
+            }
             if (attributes.HasFlag(FileAttributes.ReparsePoint) || attributes.HasFlag(FileAttributes.Directory) != directory)
                 throw new UnauthorizedAccessException("工作区路径含重解析点或条目类型错误。");
             return true;
@@ -111,6 +140,8 @@ internal static class WorkspaceLaunchStore
                 try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
                 catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33) // sharing / lock violation
                 {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.launch-store.lock.a4496f83", handledRoute: true);
                     if (Environment.TickCount64 >= deadline) throw new TimeoutException("等待默认工作区锁超时，请重试。", error);
                     Thread.Sleep(25);
                 }
@@ -151,6 +182,7 @@ internal static class WorkspaceLaunchStore
             }
             catch
             {
+                FailureLog.Write("frontend.launch-publish", localOnly: true);
                 File.Delete(temp);
                 throw;
             }

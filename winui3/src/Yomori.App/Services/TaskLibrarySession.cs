@@ -12,10 +12,65 @@ public sealed class TaskLibrarySession
     private const int MaxSaveAttempts = 8;
     private static readonly JsonSerializerOptions FingerprintOptions = new();
 
-    private readonly CalendarStore _store;
+    private readonly CalendarStore? _store;
+    private readonly long? _expectedRevision;
+    internal TaskLibrarySession(CalendarStore store, long expectedRevision) : this(store)
+    {
+        _expectedRevision = expectedRevision;
+        if (Document.Revision != expectedRevision) throw new InvalidOperationException("任务库已变化。");
+    }
+    private readonly Func<CalendarDocument>? _snapshot;
     private TaskConfig? _baseline;
     private long _baselineVersion;
     private string? _selectedId;
+
+    internal static TaskLibrarySession FromSnapshot(Func<CalendarDocument> snapshot) => new(snapshot);
+
+    private TaskLibrarySession(Func<CalendarDocument> snapshot)
+    {
+        _snapshot = snapshot;
+        Document = snapshot();
+    }
+
+    // Only the writer can apply the submitted fields. Never retry a Host edit against a newer revision.
+    internal void SetSubmittedDraft(string? id, TaskConfig submitted)
+    {
+        if (id is null)
+        {
+            // Create/Duplicate already assigned fresh child IDs in the desktop draft.
+            // Keep them stable for the open child form and its per-step undo history.
+            var draft = NormalizeForLibrary(submitted, resetIdentity: false);
+            draft.McpTaskId = null;
+            draft.DailyPlanId = null;
+            SetNewDraft(draft);
+        }
+        else
+        {
+            Select(id);
+            Draft = NormalizeForLibrary(submitted, resetIdentity: false);
+        }
+    }
+
+    internal void AcceptSaved(TaskConfig editing, TaskConfig submitted, string id, long revision)
+    {
+        var saved = ReadDocument();
+        if (!ReferenceEquals(Draft, editing) || saved.Revision != revision || revision != Document.Revision + 1 ||
+            (IsNew ? FindDefinition(Document, id) != null : !SameId(_selectedId, id)))
+            throw new InvalidOperationException("保存后数据已变化，草稿已保留。");
+        var definition = RequireDefinition(saved, id);
+        var baseline = NormalizeForLibrary(definition.Task, resetIdentity: false);
+        if (definition.Version != _baselineVersion + 1 || !SameLibraryConfig(submitted, baseline))
+            throw new InvalidOperationException("后台保存内容与提交内容不一致，请核对草稿并重新读取。");
+
+        // The form and child editor still reference these objects. Advance only the
+        // confirmed baseline. Any input after submission stays in the live draft.
+        if (SameActualConfig(editing, submitted)) ApplyLibraryFields(editing, baseline);
+        Document = saved;
+        _baseline = baseline;
+        _baselineVersion = definition.Version;
+        _selectedId = definition.Id;
+        IsNew = false;
+    }
 
     public TaskLibrarySession(CalendarStore store)
     {
@@ -311,7 +366,7 @@ public sealed class TaskLibrarySession
     {
         try
         {
-            return _store.Read()
+            return (_snapshot is null ? _store!.Read() : _snapshot())
                 ?? throw new InvalidDataException("任务库返回了空数据。");
         }
         catch (Exception error) when (IsStorageFailure(error))
@@ -325,7 +380,10 @@ public sealed class TaskLibrarySession
     {
         try
         {
-            return _store.Save(document, expectedRevision);
+            if (_store is null) throw new InvalidOperationException("请由后台确认任务保存。");
+            bool saved = _store.Save(document, expectedRevision);
+            if (!saved && _expectedRevision.HasValue) throw new InvalidOperationException("保存冲突，任务库已改变。");
+            return saved;
         }
         catch (Exception error) when (IsStorageFailure(error))
         {

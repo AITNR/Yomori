@@ -9,6 +9,8 @@ internal sealed record ScriptAdaptationIconPackage(int Revision, string PayloadH
     internal const string SignatureContext = "Yomori script adaptation icons v1\n";
     internal const int MaxIconBytes = 32 * 1024;
 
+    internal ReadOnlyMemory<byte> Envelope { get; private init; }
+
     internal static ScriptAdaptationIconPackage Read(byte[] bytes, byte[] publicKey)
     {
         if (bytes.Length is < 1 or > ScriptAdaptationPackage.MaxBytes)
@@ -27,7 +29,7 @@ internal sealed record ScriptAdaptationIconPackage(int Revision, string PayloadH
             var png = property.Value.GetBytesFromBase64();
             if (!IsValidPng(png) || !icons.TryAdd(id, png)) throw new InvalidDataException($"脚本图标无效：{id}。");
         }
-        return new ScriptAdaptationIconPackage(revision, ScriptAdaptationPackage.HashPayload(payload), icons);
+        return new ScriptAdaptationIconPackage(revision, ScriptAdaptationPackage.HashPayload(payload), icons) { Envelope = bytes };
     }
 
     internal static bool IsProjectId(string? id) => id is { Length: > 0 and <= 64 }

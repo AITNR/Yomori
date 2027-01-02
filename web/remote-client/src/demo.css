@@ -1,0 +1,25 @@
+.manual-card h2, .demo-card h2 { margin: 0; font-size: 17px; letter-spacing: -.025em; }
+.manual-card p, .demo-card p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+.manual-card, .demo-card { padding: 20px; }
+.game-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: 0 0 auto; border-radius: 12px; color: #fff; font-weight: 800; font-size: 15px; }
+.game-icon.small { width: 29px; height: 29px; border-radius: 9px; font-size: 12px; }
+.game-icon.large { width: 48px; height: 48px; font-size: 19px; }
+.game-ark { background: linear-gradient(145deg, #55a5b7, #317a92); }
+.game-genshin { background: linear-gradient(145deg, #e6a168, #b96871); }
+.game-hsr { background: linear-gradient(145deg, #8170cf, #534691); }
+.game-zzz { background: linear-gradient(145deg, #e9aa55, #bc6d40); }
+.manual-card { align-self: start; display: grid; gap: 19px; }
+.manual-title, .manual-target { display: flex; align-items: center; gap: 11px; }
+.manual-title > div:nth-child(2), .manual-target > div { display: grid; gap: 4px; flex: 1; }
+.manual-title p, .manual-target small { margin: 0; color: var(--muted); font-size: 11px; }
+.manual-badge { padding: 4px 7px; border-radius: 6px; color: var(--purple-dark); background: #eeeaff; font-size: 10px; font-weight: 800; }
+.demo-card { display: grid; align-content: start; gap: 18px; }
+.demo-switches { display: grid; }
+.demo-switch { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 63px; padding: 0; border: 0; border-bottom: 1px solid #f0eef4; background: transparent; text-align: left; }
+.demo-switch span:first-child { display: grid; gap: 4px; }
+.demo-switch small { color: var(--muted); font-size: 11px; }
+.switch { width: 39px; height: 23px; padding: 3px; border-radius: 99px; background: #d9d7e2; transition: background .2s ease; }
+.switch i { display: block; width: 17px; height: 17px; border-radius: 50%; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,.15); transition: transform .2s ease; }
+.switch.on { background: var(--purple); }
+.switch.on i { transform: translateX(16px); }
+@media (max-width: 480px) { .manual-card, .demo-card { padding: 16px; } }

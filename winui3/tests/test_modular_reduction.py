@@ -42,7 +42,26 @@ class ReductionWiring(unittest.TestCase):
                       'port.Locked(_channelId)', 'port.Server(_channelId)', '!ReferenceEquals(server, _activeServer)'):
             self.assertIn(token, mouse)
         startup = app('App.xaml.cs')
-        self.assertLess(startup.index('RelativeMouseController.Instance.Attach('), startup.index('MainWindow = new MainWindow('))
+        self.assertNotIn('RelativeMouseController.Instance.Attach(', startup)
+        self.assertIn('PageModels = new HostPageModels(Session);', startup)
+        capture = app('Views/MstscaxCaptureView.xaml.cs')
+        self.assertIn('VM.CanClaim(this, tile)', capture)
+        self.assertIn('GetForegroundWindow().ToInt64() == Hwnd', capture)
+        self.assertIn('await tile.ClaimAsync(Hwnd, relative)', capture)
+        self.assertIn('await tile.ReleaseControlAsync(token)', capture)
+        tile = app('Views/WorkspaceTile.cs')
+        self.assertIn('relative ? "claim-relative" : "claim"', tile)
+        self.assertIn('_client.SendAsync(request, Epoch, ct)', tile)
+
+    def test_calendar_commit_and_start_wait_for_host_results(self):
+        page = app('Views/TaskWorkspacePage.Calendar.cs')
+        self.assertIn('await VM.SaveCalendarAsync(_calendar);', page)
+        self.assertLess(page.index('await VM.CheckCalendarSlotAsync('), page.index('await VM.StartCalendarSlotAsync('))
+        model = app('ViewModels/HostPageModels.Tasks.cs')
+        self.assertIn('Task ICalendarPage.SaveCalendarAsync(CalendarEditor editor)', model)
+        self.assertIn('TaskEditAsync(basis, new("rules", TaskEditorWire.Pack(rules))', model)
+        self.assertIn('TaskAdopt(editor, basis, r)', model)
+        self.assertNotIn('CalendarStore.', model + page)
 
     def test_production_decisions_are_exercised_without_the_window(self):
         runner = TESTS / 'RunnerMemoryChecks'
@@ -59,8 +78,15 @@ class ReductionWiring(unittest.TestCase):
             for marker in markers:
                 self.assertIn(marker, checks)
         self.assertNotIn('record CodexWindow(', (runner / 'SkyAgentLoopbackChecks.cs').read_text(encoding='utf-8-sig'))
-        for page in ('RdpChannelPage', 'RdpMultiViewPage'):
+        for page, mount in (('RdpChannelPage', 'Cell0.ShowSurface(window)'),
+                            ('RdpMultiViewPage', 'cell.ShowSurface(window, multi: true)')):
             code = app('Views/' + page + '.xaml.cs')
-            self.assertEqual(code.count('FreezeFrameEncoder.Encode('), 1)
+            self.assertIn(mount, code)
+            self.assertNotIn('FreezeFrameEncoder.Encode(', code)
             self.assertNotIn('BoxBlur(', code)
+        cell = app('Views/SurfacePopOut.cs')
+        self.assertEqual(cell.count('FreezeFrameEncoder.Encode('), 1)
+        self.assertIn('pid == key.Pid', cell)
+        self.assertIn('VM.Identity(key.Channel) == key', cell)
+        self.assertIn('FreezeFrame.Source = image.Blurred;', cell)
         self.assertIn('FreezeBlur.Apply(buffer, width, height, data.Stride)', app('Services/FreezeFrameEncoder.cs'))

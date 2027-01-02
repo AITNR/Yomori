@@ -36,6 +36,7 @@ internal sealed class WorkspaceMcp : IAsyncDisposable
         (_port, _access, _write, _state) = (port, access, write, state);
         _listener.Prefixes.Add($"http://127.0.0.1:{port}/mcp/");
         _listener.Start();
+        state.ListeningMcpPort = port;
         _workers = Enumerable.Range(0, 4).Select(_ => ServeAsync()).ToArray();
     }
     internal void Stop()

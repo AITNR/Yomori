@@ -1,5 +1,5 @@
 ---
-description: 开发流程与计划书入口、llmdoc 知识迁移和复核、本地检查、云端编译与 PR 安装包验收。
+description: 开发流程与计划书、旧文档迁移到知识库、llmdoc 复核、远程 Web 证书、只读接口、任务授权与编排、同页任务联调与丢回执、输入和媒体隔离、PWA 验证、云端编译与 PR 安装包验收。
 kind: guide
 code:
   paths:
@@ -16,45 +16,185 @@ code:
     - .github/workflows/ci.yml
     - .github/workflows/verify-host-split.yml
     - .github/workflows/verify-host-package.yml
+    - winui3/tools/lang/ChineseSimplified.isl
+    - winui3/tests/check_installer_workspace_web.py
     - winui3/src/Yomori.Host/HostState.cs
+    - winui3/src/Yomori.Host/HostState.Graphics.cs
     - winui3/tests/HostSplitChecks/CalendarBoundaryProbe.cs
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Profile.cs
+    - winui3/src/Yomori.App/Views/MainWindow.Host.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Settings.cs
+    - winui3/src/Yomori.App/Views/SettingsPage.Lan.Desktop.cs
+    - winui3/src/Yomori.App/Views/SettingsPage.Lan.Input.cs
+    - winui3/src/Yomori.App/Views/SettingsPage.Lan.Observation.cs
+    - winui3/src/Yomori.Lan/LanCertificates.cs
+    - winui3/src/Yomori.Lan/LanControl.cs
+    - winui3/src/Yomori.Lan/LanDesktop.cs
+    - winui3/src/Yomori.Lan/LanEndpoint.cs
+    - winui3/src/Yomori.Lan/LanInputApproval.cs
+    - winui3/src/Yomori.Lan/LanNetworks.cs
+    - winui3/src/Yomori.Lan/PairingAudit.cs
+    - winui3/src/Yomori.Lan/PairingSessionStore.cs
+    - winui3/src/Yomori.Lan/PairingTaskAccess.cs
+    - winui3/src/Yomori.Lan/WebObservationLease.cs
+    - winui3/src/Yomori.Lan/WebObservationSession*.cs
+    - winui3/src/Yomori.Lan/WebInputLease.cs
+    - winui3/src/Yomori.Lan/WebInputSession.cs
+    - winui3/src/Yomori.Lan/WebInput{Composition,EndToEnd}Checks.cs
+    - winui3/src/Yomori.Lan/WebPairedBrowserChecks.cs
+    - winui3/src/Yomori.Lan/Yomori.Lan.csproj
+    - winui3/src/Yomori.Client/HostClient.cs
+    - winui3/src/Yomori.Client/Yomori.Client.csproj
+    - winui3/src/Yomori.Contracts/Protocol.cs
+    - winui3/src/Yomori.Contracts/WebTaskAccess.cs
+    - winui3/src/Yomori.Host/HostState.Web*.cs
+    - winui3/src/Yomori.Host/WebObservationHostPipe.cs
+    - winui3/src/Yomori.Host/SelectionProcess.cs
+    - winui3/src/Yomori.Host/SelectedApplicationWindow.cs
+    - winui3/src/Yomori.Host/WebWindowSelections.cs
+    - winui3/src/Yomori.Host/WebWindowSelector.cs
+    - winui3/src/Yomori.Host/ControllerFramePermit.cs
+    - winui3/src/Yomori.Host/ControllerInputEndpoint.cs
+    - winui3/src/Yomori.Host/SelectedInputPort.cs
+    - winui3/src/Yomori.Host/TargetInput{Executor,Pipe}.cs
+    - winui3/src/Yomori.Host/WebInputEndToEndChecks.cs
+    - winui3/src/Yomori.Host/TargetWindowPicker.cs
+    - winui3/src/Yomori.Host/WebTaskPipe.cs
+    - winui3/src/Yomori.Host/Program.cs
+    - winui3/src/Yomori.Host/Yomori.Host.csproj
+    - winui3/src/Yomori.Transport/LocalPipe{,.Web}.cs
+    - winui3/src/Yomori.Transport/ObservationWire.cs
+    - winui3/src/Yomori.Transport/TargetFrameWire.cs
+    - winui3/src/Yomori.Transport/TargetInputWire.cs
+    - winui3/src/Yomori.Transport/WebInputHostWire.cs
+    - winui3/src/Yomori.Transport/WebInput{Composition,EndToEnd}Checks.cs
+    - winui3/src/Yomori.Transport/WebObservationHostWire.cs
+    - winui3/src/Yomori.Transport/WebTaskWire.cs
+    - winui3/src/Yomori.Transport/Yomori.Transport.csproj
+    - winui3/src/Yomori.WebBridge/*.{cs,csproj}
+    - winui3/src/Yomori.Web/*.{cs,csproj}
+    - winui3/src/Yomori.WebCapture/*.{cs,csproj}
+    - winui3/src/Yomori.WebCapture.Windows/*.{cs,csproj}
+    - winui3/src/Yomori.WebMedia/*.{cs,csproj}
+    - winui3/src/Yomori.WebMedia/pion/{go.mod,go.sum,*.go}
+    - winui3/src/Yomori.WebMedia/pion/notices/main.go
+    - winui3/src/Yomori.Web/icon-192.png
+    - assets/logo.png
+    - web/remote-client/{README.md,index.html,package.json,package-lock.json,tsconfig.json,vite.config.ts}
+    - web/remote-client/src/**/*.{ts,vue,css}
+    - web/remote-client/src/observation/check_browser.py
+    - .github/actions/remote-web-checks/action.yml
+    - winui3/tests/LanChecks/*.{cs,csproj}
+    - winui3/tests/WebTaskAccessChecks/*.{cs,csproj}
+    - winui3/tests/WebTaskOperationChecks/*.{cs,csproj}
+    - winui3/tests/WebArrangementChecks/*.{cs,csproj}
+    - winui3/tests/WebObservationChecks/*.{cs,csproj}
+    - winui3/tests/WebObservationSessionChecks/*.{cs,csproj}
+    - winui3/tests/WebSignalingChecks/*.{cs,csproj}
+    - winui3/tests/WebObservationPipeChecks/*.{cs,csproj}
+    - winui3/tests/WebObservationHostChecks/*.{cs,csproj}
+    - winui3/tests/WebObservationHostChecks/SelectionChecks.cs
+    - winui3/tests/WebObservationCompositionChecks/*.{cs,csproj}
+    - winui3/tests/WebTargetFrameChecks/*.{cs,csproj}
+    - winui3/tests/WebCaptureChecks/*.{cs,csproj}
+    - winui3/tests/WebCaptureEncoderChecks/*.{cs,csproj}
+    - winui3/tests/WebMediaChecks/*.{cs,csproj,go}
+    - winui3/tests/WebMediaChecks/check_browser.py
+    - winui3/tests/WebMediaChecks/test_check_browser_diagnostics.py
+    - winui3/tests/WebMediaChecks/fixtures/*.gz
+    - winui3/tests/WebMediaMaskedChecks/*.{cs,csproj,go}
+    - winui3/tests/Invoke-WebBrowserCheck.ps1
+    - winui3/tests/WebPairedBrowserChecks/*.{cs,csproj,py,js,ps1,md}
+    - winui3/tests/WebWindowBrowserChecks/*.{cs,csproj,py,js,ps1,md}
+    - winui3/tests/WebInputChecks/*.{cs,csproj}
+    - winui3/tests/WebInputSessionChecks/*.{cs,csproj}
+    - winui3/tests/WebInputCompositionChecks/*.{cs,csproj}
+    - winui3/tests/WebInputHostChecks/*.{cs,csproj}
+    - winui3/tests/WebTargetInputChecks/*.{cs,csproj}
+    - winui3/tests/WebInputEndToEndChecks/*.{cs,csproj}
+    - winui3/tests/WebInputWindowChecks/*.{cs,csproj,ps1,md}
+    - winui3/tests/WebInputBrowserChecks/*.{cs,csproj,mjs,ps1,py,md}
+    - winui3/tests/WebDualBrowserChecks/*.{cs,csproj,ps1,py}
+    - winui3/tests/WebBridgeChecks/*.{cs,csproj}
+    - winui3/tests/WebIdentityChecks/*.{cs,csproj}
+    - winui3/tests/WebApiChecks/*.{cs,csproj}
+    - winui3/tests/WebApiChecks/Properties/launchSettings.json
+    - winui3/tests/test_remote_web_startup.py
+    - winui3/tests/_csharp_checks.py
+    - winui3/tests/test_modular_package.py
+    - winui3/tests/check_host_local.ps1
+    - winui3/tests/prepare_host_soak.py
+    - winui3/tests/test_original_host_soak.py
+    - winui3/tests/summarize_host_soak.py
+    - winui3/tests/backend_programs.py
+    - winui3/tests/HostWorker/HostWorker.csproj
+    - winui3/tools/stage_remote_web.py
+    - winui3/tools/workspace_rollback.py
+    - winui3/tools/verify_modular_artifacts.ps1
+    - winui3/tests/verify_skydive_payloads.ps1
+    - winui3/tests/check_remote_web_browser.py
+    - winui3/tests/check_remote_web_integration.py
+    - winui3/tests/check_remote_web_tasks_integration.py
+    - winui3/tests/fixtures/remote-web-overview.json
+    - winui3/tests/fixtures/remote-web-site/**/*.{html,js,css}
+    - docs/yomori-host-workspace-guide.md
+    - docs/yomori-remote-web-plan.md
+    - docs/yomori-remote-web-backend.md
+    - docs/yomori-remote-web-preview.html
     - winui3/src/Yomori.App/Services/ConfigManager.cs
-    - winui3/src/Yomori.App/Views/ChannelsPage.Workspace.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Channels.cs
     - winui3/src/Yomori.Infrastructure.Windows/HeldGesture.cs
     - winui3/tests/HostSplitChecks/HeldGestureProbe.cs
-    - winui3/src/Yomori.App/Views/TaskWorkspacePage.Workspace.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Tasks.cs
     - winui3/src/Yomori.App/Program.cs
     - winui3/src/Yomori.App/StartupRouting.cs
-    - winui3/src/Yomori.App/WorkspaceLaunchStore.cs
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Launch.cs
+    - winui3/src/Yomori.App/ViewModels/HostSession.Windows.cs
+    - winui3/src/Yomori.App/ViewModels/HostSession.Pending.cs
+    - winui3/src/Yomori.App/ViewModels/HostSession.Shutdown.cs
+    - winui3/src/Yomori.App/Views/SettingsPage.Lan.cs
+    - winui3/src/Yomori.Host/HostMigrationMode.cs
+    - winui3/src/Yomori.Host/HostMigrationDiscovery.cs
+    - winui3/src/Yomori.Host/HostMigrationTransaction.cs
+    - winui3/src/Yomori.Host/HostMigrationConversion.cs
+    - winui3/src/Yomori.Host/HostMigrationStorage.cs
+    - winui3/tests/HostSessionChecks/HostSessionChecks.csproj
+    - winui3/tests/HostMigrationChecks/HostMigrationChecks.csproj
+    - winui3/tests/OriginalUiStartupChecks/OriginalUiStartupChecks.csproj
+    - winui3/src/Yomori.App/HostMigration.cs
+    - winui3/src/Yomori.App/ViewModels/HostSession.Launch.cs
     - winui3/tests/StartupRoutingChecks/Program.cs
     - winui3/tests/WorkspaceLaunchStoreChecks/Program.cs
     - winui3/tests/test_modular_host_delivery.py
+    - winui3/tests/test_modular_host_delivery_special.py
     - winui3/tests/check_workspace_ui.py
     - winui3/tests/check_workspace_ui.ps1
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Wizard.cs
-    - winui3/src/Yomori.App/Views/SettingsPage.Workspace.cs
-    - winui3/src/Yomori.App/ViewModels/WorkspaceHomeSource.cs
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Home.cs
-    - winui3/src/Yomori.App/ViewModels/WorkspacePageSource.cs
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Pages.cs
+    - winui3/src/Yomori.App/HostMigrationDialog.cs
+    - winui3/src/Yomori.App/Views/SettingsPage.Host.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.ShellProjection.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Shell.cs
+    - winui3/src/Yomori.App/ViewModels/HostSession.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.cs
     - winui3/src/Yomori.Infrastructure.Windows/ScriptArguments.cs
     - winui3/src/Yomori.Host/HostState.Input.cs
     - winui3/src/Yomori.Infrastructure.Windows/ManualInput.cs
-    - winui3/src/Yomori.App/Views/WorkspaceDisplay.Input.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Graphics.Commands.cs
     - winui3/tests/check_workspace_rollback.py
-    - winui3/src/Yomori.App/Views/WorkspaceDisplay.cs
-    - winui3/src/Yomori.App/Views/WorkspaceTile.cs
-    - winui3/src/Yomori.App/Views/WorkspaceLayout.cs
+    - winui3/tests/test_workspace_rollback.py
+    - winui3/tests/test_workspace_media_rollback.py
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Graphics.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.Graphics.Layout.cs
+    - winui3/src/Yomori.App/Views/MainWindow.Close.cs
     - winui3/src/Yomori.Infrastructure.Windows/WorkspaceFindings.cs
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Findings.cs
+    - winui3/src/Yomori.App/ViewModels/HostPageModels.History.cs
     - winui3/src/Yomori.Infrastructure.Windows/WorkspaceStartup.cs
-    - winui3/src/Yomori.App/Views/WorkspaceWindow.Policy.cs
+    - winui3/src/Yomori.App/ViewModels/HostSession.Commands.cs
     - winui3/src/Yomori.Host/WorkspaceMcp.cs
     - winui3/src/Yomori.Host/HostState.Mcp.cs
     - winui3/src/Yomori.Infrastructure.Windows/WorkspaceAgent.cs
     - winui3/src/Yomori.Infrastructure.Windows/CalendarEdits.cs
+    - winui3/src/Yomori.Infrastructure.Windows/CalendarRules.cs
+    - winui3/src/Yomori.Infrastructure.Windows/LocalCalendar.cs
+    - winui3/src/Yomori.Infrastructure.Windows/WorkspaceGpu.cs
+    - winui3/src/Yomori.Application/RunOwner.cs
     - winui3/tests/check_backend.py
     - .github/actions/host-split-checks/action.yml
     - .github/workflows/build.yml
@@ -91,7 +231,7 @@ code:
 
 查当前工作树 `AGENTS.md` 的“工作流程”，按用户意图和变更风险判断。旧计划不是执行许可。
 
-## 旧文档如何迁移到 llmdoc？
+## 如何将旧文档迁移到 llmdoc 知识库？
 
 用 `context --files` 或 `search` 定位现行知识。对照源码和测试，只迁移仍有效的约束、决策理由与待验证边界，例如[回执丢失不能重发的原因](../execution/remote.mdx)。旧方案、测量样本与实施流水从 Git 历史查，不再另建归档。
 
@@ -103,20 +243,22 @@ code:
 | --- | --- |
 | 页面是否绕过契约、引用是否仍存在？ | 本地检查差异和 `winui3/tests/test_modular_*.py` 等不依赖编译的源码断言。不能据此断言 WinUI 能启动。 |
 | 预检、回执和结算规则对吗？ | 云端运行 `RunnerMemoryChecks`，先确认工程链接了目标生产用例。日历看 `CalendarV2Checks`，控制与诊断看 `DiagnosticChecks`。 |
-| 如何验证双击默认打开独立工作区？ | 对照 `Program.Run` 和 `WorkspaceWindow.Launch.cs`。云端 `StartupRoutingChecks` 检查参数和启动失败后的临时选择，`WorkspaceLaunchStoreChecks` 检查同目录绑定、并发与坏记录保护。整包 `check_workspace_ui.py` 复核无参重开、后台未启动且旧配置未改。正常「设为默认」从下次无参启动生效，损坏记录时手选仅本次有效。 |
-| 更改默认入口后能否清理旧主控？ | 保留 `--legacy-ui` 的明确确认和托盘、通知使用的 `--host-workspace`、`--show-run`。`test_modular_host_delivery.py --require-acceptance` 返回 2 表示 S9 仍有待验项。清理前逐项复核分离计划 A01–A18 和第 15 节六项证据，包括真机和长测。 |
+| 如何验证原版 WinUI 主窗口接入后台和找回原数据？ | 从 `StartupRouting`、`App.xaml.cs` 和 `HostMigration` 跟到 `HostSession.Windows.cs`。核对先匹配绑定、复查后启动、身份失败拒绝和同目录重开。用 `StartupRoutingChecks`、`OriginalUiStartupChecks`、`HostSessionChecks` 和 `HostMigrationChecks` 检查路径。整包再验并发双击、坏绑定、多来源预览、断点恢复与实际窗口。 |
+| 怎样核对普通后端和选窗专项清单？ | `test_modular_host_delivery.py` 无参数查源码，单传 `--backend DIR` 检查普通交付，不自动接受嵌入选窗组件的专项包。专项须显式传 `--backend DIR --special-manifest FILE --manifest-sha256 HEX`，使用候选目录外独立构建记录 `payload-sha256.json` 和可信摘要，两者均不得从待验包反推。核对 Host、Control 单文件、选窗程序集及 8 个私有依赖的摘要、角色与元数据。校验错误返回 1。检查通过可返回 0 且显示 `S9 BLOCKED`，即使 `picker=verified`，有待验项时加 `--require-acceptance` 仍返回 2。 |
+| 如何复验选窗专项的拒绝条件？ | `ci.yml` 的 `adaptations` 作业通过 `python -m unittest discover -s winui3/tests -p "test_modular_*.py"` 收集 `test_modular_host_delivery_special.py`。单跑可将模式改为 `"test_modular_host_delivery_special.py"`。用合成单文件验证清单篡改、混版、角色错配和严格 S9 阻断。真实元数据读取器拒绝伪程序集，成功分支使用模拟元数据，实际交付物另验。 |
+| 原窗口接回后能否通过 S9？ | `--legacy-ui` 只提示合并，`--host-workspace` 与 `--show-run` 只能定位已有绑定和原批次。核对专用入口没有变成另一个桌面执行者。`test_modular_host_delivery.py --require-acceptance` 返回 2 表示仍有待验项。逐项复核分离计划 A01–A18 和第 15 节六项证据，包括真机和长测。 |
 | 如何验证无界面调度和客户端断开重接？ | 实施分支 `codex/host-split-*` 推送时由 `verify-host-split.yml` 独立验证。常规 CI 在 `calendar-v2` 调用同一测试。查找 `HostSplitChecks` 和 `HostSplitClient` 的独立归档。测试使用临时 V2 数据、可控时钟、真实进程和命名管道。执行器与输入为模拟对象。 |
 | 如何核对 MCP 权限、预览版本和撤权？ | 检查回环限制、分页、版本、去重和按批次停止。对照 HostState.Mcp.cs 和 LocalCalendar.Claim 核实通道。check_backend.py 的 delayed 在 revoke-mcp 后完成传输，写入必须被拒绝且未落盘。检查只读工具表、分页统计字段、单路及整轮会话收尾拒绝和关闭监听后管道仍可查询原批次。 check_backend.py 的 MCP stale profile 检查配置过期后拒绝启动及启停队列，操作账本和进程计数保持不变。精确停止仍按原批次。 |
 | 如何核对引导、授权和登录启动？ | 用 check_backend.py 核对未完成引导、保留并撤销原选择、无实际上传、后端 PID、待核实操作优先。检查随机工作区的启动项路径、同名冲突、参数和关闭后的回读。实际登录另测。 工作区引导完成后还需明确授权并开启日历。选择稍后核对时，手动、自动和 MCP 启动都应被拒绝。重看引导后原隐私选择及完成时间保持不变。 |
 | 如何验证工作区历史异常与覆盖升级？ | check_backend.py 检查运行中拒绝、关闭模型时的筛选、54 行分页、通知和统计不变。安装日志按 install.host-lock 核对 Windows 错误码与独占打开结果，busy-host 必须被拦截，退出后 overwrite 必须成功。 |
-| 如何检查多画面与两个视图？ | TestWorkspaceTiles 验证布局。WorkspaceDisplay 切换主画面，WorkspaceWindow.Graphics 跨窗等待释放。核对 GraphicsSession 的两种角色、独立续约和 HostState.Graphics 的进程身份。check_backend.py 验证两种释放顺序与过期请求，真实像素另验。 |
+| 如何检查多画面与两个视图？ | 从 `HostPageModels.Graphics.Layout.cs` 核对换主和弹窗，从 `HostPageModels.Graphics.Commands.cs` 核对授权释放。检查图形会话的两个角色、续约和进程身份，分别验证两种释放顺序、过期请求、实际像素和输入落点。 |
 | 如何验证安装、维护和跨版本回退？ | 在 rollback 作业核对安装器清理时中断、作业进程归零、祖先覆盖恢复，以及两份归档与 SHA、安装版和绿色版各三次代次、文件数、配置、任务与操作号。check_workspace_ui.py 的 reject_mixed_package 不得留下操作记录，interrupted_rollback 须保留原运行待核实，测试程序只启动一次。 verify-host-package.yml 调用 build.yml。核对 app-package 摘要、安装文件和绿色包。自选目录安装后启动配套后端，确认占用时安装器拒绝覆盖，正常关闭后覆盖升级，核对用户文件未变。 |
 | 如何核对手动输入及相对移动？ | 检查 HostState.Input、ManualInput、GraphicsWorker 的焦点、时限、租约、回执和脱敏记录。HeldGestureProbe 模拟长按、失焦、超时、部分失败和逆序释放。check_backend.py 核对两种输入锁和同账户别名。实际落点与键态另测。 核对 ManualGrant.AcceptMotion 及 WorkspaceAgent.MotionGeneration，确认序号与目标绑定。HeldGestureProbe 检查边界，AgentWindowChecks 的假代理检查旧代次拒绝。 |
 | 如何验证工作区传参？ | 对照 ScriptArguments.cs 的授权与 LocalCalendar 认领前检查。check_backend.py 使用 HostWorker 和副本分别写入回执，检查带空格参数、未授权拒绝、撤销、重启及日志脱敏。 |
 | 如何检查工作区原日志与统计页面？ | 在近期运行打开日志页，核对跟随最新与固定批次、清空和撤销。耗时统计只计有记录的主任务，包含等待和子任务的批次重启前后结果相同。后台换代后重新打开页面。 |
-| 工作区首页会直接开始或停止任务吗？ | 首页仅定位到工作区的时段或当前运行。核对选择后再启动或停止。关闭并重开首页应只保留一份订阅，断线时关闭旧窗口。 |
-| 如何核实独立工作区设置隔离？ | 打开工作区设置，切换主题并核对三个子窗。修改脚本镜像后核对应用更新渠道与批次通知不变。模型不可用时，拒绝开启历史分析并恢复开关。 |
-| 如何核实 WinUI 重开与自动退出？ | 查看 verify-host-package 的 rollback 作业末步。只在 GitHub 托管的临时 Windows 上执行，按当前候选包路径与 PID 限定 UI Automation。核查三个子窗、正常退出、异常退出和重新接入后的后台身份与任务。 查看 check_backend.py 的 auto-exit 用例及 check_workspace_ui.py 的最后一批任务。核对停止不退出、旧批次不能取消新批次、重新启动不重放，以及界面和后台均正常退出。 |
+| 如何验证首页启动与停止？ | 沿 `HostPageModels.ShellCommands.cs` 核对预检、确认、当前批次和目标。页面只在收到后台状态后更新进度，断线时按原操作核对结果。 |
+| 如何核实原设置页的权限与偏好？ | 从 `SettingsPage.Host.cs` 核对授权重启与实际快照。修改脚本镜像后核对应用更新渠道与批次通知不变。失败或取消时复核开关还原。 |
+| 如何核实 WinUI 重开与自动退出？ | 在隔离的整包检查中按候选路径和 PID 限定 UI Automation。核对最小化、仅退出界面、异常结束和重开后的后台身份与批次。退出全部时检查等待、停止、取消及退出回执。重开不重放，旧批次不能取消新批次。 |
 | 如何检查任务页、分页和混合队列？ | 在同一工作区运行 Yomori.Control GUID calendar-snapshot，核对末页任务和时段。切换不同任务应正确回填，编辑中不能换到其他任务，放弃后恢复选择。 核对 TaskWorkspacePage 的工作区专用构造、任务与日历切换、按标识定位、日期与配置版本冲突，以及混合队列只派发所选通道。 |
 | 多通道时段如何改时和恢复？ | 载入规则，修改时刻或移动时段，拒绝重复时刻。check_backend.py 核对任务和子任务副本、重复操作、禁用等待改时及跨规则队列独立。连续撤销应还原原顺序、时刻和继承关系。 |
 | 如何验证通知定位与气泡恢复？ | 对照 WorkspaceTray 的超时重试和 TrayProbe 的新旧图标点击检查。无系统外壳时缺少此项证据，不能认定实际气泡已经展示。 check_workspace_ui.py 的 notice 用例检查 --show-run、收起后再次打开同批次、仅一条已读和单次执行。等待已读回显及退出按钮恢复可用后关闭，详情标题只证明定位成功。 |
@@ -127,8 +269,11 @@ code:
 | 如何核实输入到期与卸载保护？ | HeldGestureProbe 检查 60 秒边界、进程、窗口和挂载身份。check_workspace_rollback.py 核对候选卸载器在后台文件锁定时拒绝，解锁后复查工作区与配置摘要。 |
 | 系统远程桌面确认何时失效？ | DesktopPrompt 仅允许原进程在 60 秒内确认同一操作和修订。画面还绑定通道、模式、配置版本和宿主实例。HeldGestureProbe 覆盖时限，check_backend.py 检查其他进程和目标变化，不启动实际连接。 |
 | 如何复核应用下载和临时包故障恢复？ | WorkspacePackages 校验原检查操作和渠道，PackageRecoveryChecks 用回环 HTTP 核对截断、取消、错误摘要、文件占用和成功替换。查看 package-recovery.log 的 application download 记录。 后台归档的 package-recovery.log 记录本地临时包下载中断、摘要不符、预览失效、取消、版本标记锁定回滚与重试。真实镜像故障另验。 |
-| 如何核对同一工作区的并发编辑？ | check_workspace_ui.py 同时打开两个候选前端，等待保存回显并检查独立修订、冲突后的草稿、任务与后台代次。空闲轮询不得占用操作标记。旧快照异常只写本地 workspace.poll-retired。check_backend.py 检查 TodayScope、ExpectedDay、配置版本和跨通道移动撤销。 空闲窗口撤销前临时移开 scripts，核对已受理提示、查询原操作、修订仅增加一次，目录在 finally 内还原。 |
-| 如何核实独立后端的真实执行证据？ | check_backend.py 等待 mcp-expired 增量后在两份安装目录间交替启动并核对工作区独占、旧代次拒绝和原操作编号，再验证进程证据损坏、错批次、PID 复用及真实后台中断后跨未决编辑持续观察、证据替换和退出提示。整包回退探针验证原进程仍活跃时拒绝确认、控制端占用、部分替换后覆盖修复及绿色版目录恢复。 本机经明确授权后使用 pwsh -NoProfile -File winui3/tests/check_host_local.ps1 -ArchiveRoot D:/Yomori-LocalChecks，独立目录中的 hashes.csv 是主要构建文件摘要。核查 agent-wire.json 中的 busy_rejection、idle_after_terminal、active_reconnect_stop 和 unterminated_command，agent-process.json 验证已有进程保护和连续消失时间，agent-replay.json 验证模板变更、创建时间和回放失败回收，concurrent-control.json 保存四个读取端的原始耗时，agent-unit.log 与 agent-golden.log 检查代理分帧和协议样本，backend-fixture.log 核对跨通道授权、代理重连、订阅退出、受理失败保留自动退出、终态记录占用、旧看门狗撤销后重启、作业内外同路径进程退出、撤销记录等长替换及 Skydive 暂停交还和调用方隔离，packages.log 检查画面观察过期、包回滚和下载故障。此入口不运行安装器或真实桌面。核对同一提交的 backend 归档，查看 source.txt 与 backend.log。FreeRDP 后台静止提醒查看 packages.log 的 AVC444 采样检查及 backend-fixture.log 的未连接图形进程拒绝结果。单路直传静止提醒复用 PreviewStallChecks 并检查丢样中断，REOPEN_IDLE 记录退订后的空闲句柄对照，REOPEN_RESOURCES 包含预热后 50 次独立控制端重开和 6 组进程样本。check_backend.py 在临时用户目录启动 Host、Control 和无害程序，分别验证受理、计时、重启、导入和撤销。检查等待步骤、同刻子任务顺序、禁用项、三类通知分别去重以及重启后批次定位、活动与统计。另查本机脚本日志起点、原始归档和持久化，回环代理相同序号只投影一次。目录测试仅复制临时无害 PE 核对识别、过期确认拒绝及重启，未联网下载第三方脚本。核对每周和指定日期、休息继承、跨通道移动撤销及中断恢复。混合批次使用本机进程和仅收发帧的回环对端，逐路停止后检查两条认领与一次批次通知。工作区配置用例核对旧队列与 V1 占用、备份内容、设置冲突、删除通道及中断恢复。ActiveX 和 FreeRDP 模式的图形子进程只做准备、显示租约回收和退出检查，不读取密码或登录。检查共享程序集时，WGC 帧时间戳由前端提供。显存直传检查未授权代理和错模式绑定被拒，另核对 gpu_direct_acquire 不替换已有发布器、停止带原请求编号。真实 Rust 代理用单独的子进程数据目录，另查代理与目标程序的 PID。 |
+| 如何核对同一工作区的并发编辑？ | 用前端与独立控制客户端模拟冲突，核对保存回显、修订、草稿和后台代次。重复双击桌面入口只应唤醒同一个主窗口。 |
+| 如何核实独立后端的真实执行证据？ | check_backend.py 等待 mcp-expired 增量后在两份安装目录间交替启动并核对工作区独占、旧代次拒绝和原操作编号，再验证进程证据损坏、错批次、PID 复用及真实后台中断后跨未决编辑持续观察、证据替换和退出提示。整包回退探针验证原进程仍活跃时拒绝确认、控制端占用、部分替换后覆盖修复及绿色版目录恢复。`check_host_local.ps1` 仅保留 GitHub Actions 构建流程，本机调用会在编译前退出。旧独立构建中的 `hashes.csv` 和下列日志仅供核对对应历史运行。核查 agent-wire.json 中的 busy_rejection、idle_after_terminal、active_reconnect_stop 和 unterminated_command，agent-process.json 验证已有进程保护和连续消失时间，agent-replay.json 验证模板变更、创建时间和回放失败回收，concurrent-control.json 保存四个读取端的原始耗时，agent-unit.log 与 agent-golden.log 检查代理分帧和协议样本，backend-fixture.log 核对跨通道授权、代理重连、订阅退出、受理失败保留自动退出、终态记录占用、旧看门狗撤销后重启、作业内外同路径进程退出、撤销记录等长替换及 Skydive 暂停交还和调用方隔离，packages.log 检查画面观察过期、包回滚和下载故障。当前分离验证查看同一提交的 `backend` 归档中的 `source.txt` 与 `backend.log`。FreeRDP 后台静止提醒查看 packages.log 的 AVC444 采样检查及 backend-fixture.log 的未连接图形进程拒绝结果。单路直传静止提醒复用 PreviewStallChecks 并检查丢样中断，REOPEN_IDLE 记录退订后的空闲句柄对照，REOPEN_RESOURCES 包含预热后 50 次独立控制端重开和 6 组进程样本。check_backend.py 在临时用户目录启动 Host、Control 和无害程序，分别验证受理、计时、重启、导入和撤销。检查等待步骤、同刻子任务顺序、禁用项、三类通知分别去重以及重启后批次定位、活动与统计。另查本机脚本日志起点、原始归档和持久化，回环代理相同序号只投影一次。目录测试仅复制临时无害 PE 核对识别、过期确认拒绝及重启，未联网下载第三方脚本。核对每周和指定日期、休息继承、跨通道移动撤销及中断恢复。混合批次使用本机进程和仅收发帧的回环对端，逐路停止后检查两条认领与一次批次通知。工作区配置用例核对旧队列与 V1 占用、备份内容、设置冲突、删除通道及中断恢复。ActiveX 和 FreeRDP 模式的图形子进程只做准备、显示租约回收和退出检查，不读取密码或登录。检查共享程序集时，WGC 帧时间戳由前端提供。显存直传检查未授权代理和错模式绑定被拒，另核对 gpu_direct_acquire 不替换已有发布器、停止带原请求编号。真实 Rust 代理用单独的子进程数据目录，另查代理与目标程序的 PID。 |
+| 长测材料从哪里取得？ | 只选 `AITNR/Yomori` 的 `codex/host-split-*` 分支推送触发的 `verify-host-split.yml`。独立核实完整提交 SHA、运行 ID、尝试次数及全部作业结果。通过已认证的 GitHub REST 接口把 `actions/runs/{id}` 和 `actions/runs/{id}/artifacts` 的原始响应分别保存为 `TRUST/run.json`、`TRUST/artifacts.json`。按产物 ID 下载同一次成功运行的 `backend` 和 `host-soak`，原始 ZIP 分别保存为 `ZIP/backend.zip`、`ZIP/host-soak.zip`。可信记录单独保存，不能取自包内。失败运行的后端归档只用于排障。 |
+| 如何离线准备和复核？ | 在已核实提交的 `winui3/tests` 下使用 Python 3.11。`py -3.11 -B prepare_host_soak.py prepare OUT --archives ZIP --trusted TRUST --head-sha SHA` 校验原始 ZIP 的大小和 SHA-256、来源、配套脚本及各文件摘要，在全新目录中分别放置后端和无害进程。`py -3.11 -B prepare_host_soak.py verify OUT --trusted TRUST --head-sha SHA` 再核对可信记录和准备目录。两步均不启动被测程序。缺件、跨提交、跨次重跑或内容变化时停止，保留原档，重新准备新目录。 |
+| 怎样验收长测？ | 另获授权后执行 `py -3.11 -B check_backend.py --local-soak OUT smoke --trusted TRUST --head-sha SHA`，正式长测将 `smoke` 换成 `8h`。将各次标准输出分别保存到 `OUT` 外，确认退出码为 0 后，用同一份外部可信记录和已核实的完整提交 SHA 复核对应日志。短测用 `py -3.11 -B summarize_host_soak.py LOG smoke --trusted TRUST --head-sha SHA`，正式长测用 `py -3.11 -B summarize_host_soak.py LOG 8h --trusted TRUST --head-sha SHA`。正式长测要求同一 Host 进程、启动时间和管道代次，至少 28,800 秒，基准和 50 次单、双查看端交替重开共 51 个样本，每轮图形进程退出。另查租约、句柄、线程及内存趋势。材料校验、短测或摘要通过均不能单独放行 S9。 |
 | 如何核对共享纹理、实际帧和输入？ | `MediaProbe` 子进程持有未连接的 mstscax 控件，用 `HostSplitTexture.dll` 发布合成色块。核对设备类型、LUID、四次换进程的像素和关闭证据。WARP 是软件渲染。实际 FreeRDP 解码、远程连接、WGC、呈现与按键释放均须另测。 取得设备和目标授权后单独实测。模拟回执、心跳和绿色构建都不能代替这一步。 |
 | 如何查找依赖窗口或直接写文件的位置？ | 使用 Python 3.11 以上运行 `winui3/tools/host_split_inventory.py`，按相对路径和行号逐项核实调用方。文本命中可能包含注释、示例或未启用的分支。 |
 | 托盘与通知能验证到哪一步？ | 在归档的 `probe.log` 核对隐藏窗口回调、图标注册结果和通知 ID。测试宿主独占消息线程和临时通知文件，模拟 TaskbarCreated 与三类完成事件。无桌面外壳时明确记录受限。真实 Explorer 重启、横幅投递和生产通知策略仍需单独验收。 |
@@ -136,8 +281,91 @@ code:
 | 怎样检查重放与回收失败？ | 在 `probe.log` 查 `PASS controlled calendars`、`exited before release`、`PASS reattach denied` 和 `stale receipts rejected`。100 份独立日历各重放一次。图形进程提前退出后，新客户端应在取得纹理前被拒绝。输入回执是模拟的。 |
 | 如何核对受理后丢失响应？ | 实际后台快照与续租的三轮热态采样见 backend.log 的 CONTROL_TIMING。检查准备状态收到管道消息即唤醒，续租每轮最多连续处理 8 条。 在 `probe.log` 查 `control lost-response` 和 `PASS control`。按原操作 ID 先查询，复核 50 次重接时的批次、认领及结算。三轮热态查询和内存书签操作的原始毫秒值在 `timing`。只覆盖同一宿主生命周期和独立测试客户端。 |
 | 延迟确认或丢失更新会怎样？ | 在 `probe.log` 查 `subscription fast=` 与 `PASS subscription`。快客户端须在慢客户端确认前拿到结算。中间缺号、游标过期或超过三条缓存时重新获取快照。未重启真实宿主或模拟操作系统管道写满。 |
-| 如何核实工作区任务、日志和 MCP？ | 用 check_backend.py 核对 Skydive 核对码隔离、poll 失效不重建、cancel 撤回和旧码拒绝、无前台租约拒绝、隔离 Rust 代理启动后中断及新代理不重派、启动授权隔离及重启重置、本机 UIA 路径、按键和右键拒绝、回放子任务的越界、未授权、跨进程确认拒绝、原进程单次确认、锁外读取后复查版本、撤销和回放失败后的父进程退出，核对工作区密钥隔离、缺密钥拒绝、非环回拒绝及未确认修复拒绝。用 check_backend.py --local-soak 加独立构建归档路径及 smoke 或 8h 复验准备态单、双查看端交替重开。每轮关闭并核实图形进程退出，后台进程必须保持。用 AgentWindowChecks 检查方向键重复请求、投递证据和释放结果。用 check_workspace_rollback.py local-portable 加上两份独立归档的 backend 路径，核对移走祖先、复制服务端、迁移配置前后的四处中断及重复恢复。用 PackageRecoveryChecks 核对静止样本绑定、撤权、过期和回执不明不重发、前台窗口筛选、独立任务 XML、后台与画面进度的独立计时、恢复和解绑。另核对连接前等待的取消和认领复核、本机窗口标题、授权命令匹配与不匹配拒绝。检查 PASS Rust scoped monitor 的窗口和命令匹配、连续消失和未命中失败，旧版代理不能认领关键词任务。另查本机目标、本机目标进程监控跨重启、连续消失 15 秒及撤销、模拟代理收尾指令及旧代次拒绝、一分钟超时清理后继续、仅确认启动的通知和撤销、中文子目录 GBK 日志实读、越界及硬链接拒绝、连接前等待中两个窗口分别退出和崩溃后的唯一派发和代理关键词、运行中目标文件锁定和双清单冲突、登录任务只读检查不派发、限时访问拒绝延长及到期后后台存活。逐通道预检不新增认领。更新下载中断后连续重启两次，只确认预览和摘要匹配的已落盘文件。按通道修改路径后验证旧参数授权失效、其他通道不变和同名登录任务冲突拒绝。混合队列导入须拒绝未知目标和旧配置，重启核对顺序并撤销。 |
+| 如何核实工作区任务、日志和 MCP？ | 用 check_backend.py 核对 Skydive 核对码隔离、poll 失效不重建、cancel 撤回和旧码拒绝、无前台租约拒绝、隔离 Rust 代理启动后中断及新代理不重派、启动授权隔离及重启重置、本机 UIA 路径、按键和右键拒绝、回放子任务的越界、未授权、跨进程确认拒绝、原进程单次确认、锁外读取后复查版本、撤销和回放失败后的父进程退出，核对工作区密钥隔离、缺密钥拒绝、非环回拒绝及未确认修复拒绝。准备态查看端重开使用上文的可信归档和 `--local-soak` 复核流程。用 check_workspace_rollback.py local-portable 加上两份独立归档的 backend 路径，核对移走祖先、复制服务端、迁移配置前后的四处中断及重复恢复。用 PackageRecoveryChecks 核对静止样本绑定、撤权、过期和回执不明不重发、前台窗口筛选、独立任务 XML、后台与画面进度的独立计时、恢复和解绑。另核对连接前等待的取消和认领复核、本机窗口标题、授权命令匹配与不匹配拒绝。检查 PASS Rust scoped monitor 的窗口和命令匹配、连续消失和未命中失败，旧版代理不能认领关键词任务。另查本机目标、本机目标进程监控跨重启、连续消失 15 秒及撤销、模拟代理收尾指令及旧代次拒绝、一分钟超时清理后继续、仅确认启动的通知和撤销、中文子目录 GBK 日志实读、越界及硬链接拒绝、连接前等待中两个窗口分别退出和崩溃后的唯一派发和代理关键词、运行中目标文件锁定和双清单冲突、登录任务只读检查不派发、限时访问拒绝延长及到期后后台存活。逐通道预检不新增认领。更新下载中断后连续重启两次，只确认预览和摘要匹配的已落盘文件。按通道修改路径后验证旧参数授权失效、其他通道不变和同名登录任务冲突拒绝。混合队列导入须拒绝未知目标和旧配置，重启核对顺序并撤销。 |
 | WGC 重新挂载时如何排除旧画面？ | 查看独立归档的 `wgc.log`。测试程序只捕获自己创建的普通窗口和 DWM 隐藏容器，核对帧时间、内容和纹理尺寸、三个采样点中至少两个匹配。普通窗口另查 covered 青色帧和 uncovered 品红帧，两者须来自遮挡前的同一捕获项。两组分别有首帧、调整大小、重新捕获及两次关闭记录，最后为 PASS 才通过该隔离场景。LIMITED 表示环境受限，不能作为实际 RDP 捕获证据。 |
+
+## 如何验证原设置页局域网扫码配对和撤权？
+
+首连和排错查 `docs/yomori-host-workspace-guide.md`。在「设置 → 开发者 → 管理本次后台授权」明确允许远程 Web 只读访问并重启后台才会传入 `--allow-web`，启动后选项复位，仍未监听。另选 Windows 专用网络、具体 IPv4 和匹配 IP SAN 的证书，打开局域网直连。手机首次信任本地签发证书时，核对桌面显示的**签发证书 SHA-256**。二维码只含 HTTPS 地址。兑换一次性配对码后，桌面核对四位确认码并授权。空列表无通道权限，本机队列使用显式空字符串。关闭界面、换网或控制管道失联后复核授权失效、组件退出和无残留监听。
+
+只有已核验的桌面管理管道可用 `LanDesktop.ReadAuditAsync` 按需读取最近 256 条授权审计，Bridge 退出即丢弃。检查 `LanChecks --audit-only` 的范围计数、拒绝、过期和容量边界。用 `WebApiChecks` 确认状态、网页和只读派发不暴露审计，请求日志关闭，异常仅输出固定错误码。
+
+## 远程 Web 只读接口、共享推送与网页资源如何验证？
+
+`docs/yomori-remote-web-backend.md` 列出命令和证据范围，`docs/yomori-remote-web-plan.md` 保留 W1a / W1b 与后续阶段验收。桌面通过 `--lan-control <管道名> --parent <进程号>` 启动同构建的 WebBridge。Host 的 `web-readonly` 角色受只读命令和字段限制。HostReadBridge 合并快照分页，WebProjection 按设备授权裁剪队列和批次。WSS 重新读取授权快照，`changes` 仅提示刷新。`logs` 返回空页，不读脚本原文。Web 从 `wwwroot` 托管入口及其引用的脚本和样式。
+
+`test_remote_web_startup.py` 查启动契约。`LanChecks` 查私网、证书、二维码、并发兑换、控制管道与租约。`WebBridgeChecks` 查角色限制与通道隔离。`WebIdentityChecks` 查配套测试进程和管道身份。`WebApiChecks` 用 TestServer 查 HTTP、WSS 和静态资源，`YOMORI_WEB_DIST` 可指定生产网页目录。`check_remote_web_browser.py` 用 Chromium 与合成接口检查前端。核对 `remote-web-checks`、`stage_remote_web.py` 和 `verify_modular_artifacts.ps1` 实际覆盖的检查，另验整包、普通权限进程、断外网时手机首次信任、双设备隔离、跨日、锁屏恢复和前台更新延迟。
+
+安装版降级时，旧安装器直接覆盖可能残留新版 Web 文件。`workspace_rollback.py` 先对比两份已核验 ZIP，可逆隔离内容匹配的新版独有文件。`remote-web-checks` 中的 `test_workspace_media_rollback.py` 用临时文件核对安装器与回退工具的媒体清单、普通包和媒体包互换、混包拒绝、中断恢复及用户数据保留。`verify-host-package.yml` 经 `build.yml` 运行这项检查，随后在 `rollback` 作业运行 `test_workspace_rollback.py` 和实际归档回退，另查旧包哈希、混包文件和最新用户数据。两组测试都在 Windows NTFS 临时目录创建硬链接。核对 `-v` 输出中媒体文件和 `QRCoder.dll` 的硬链接用例均为 `ok`，回退拒绝移动且外部链接内容不变。创建链接失败须使步骤失败。
+
+**SessionLifecycle 回归。** 验证远程 Web 页面恢复后旧事件失效、写入不重放。在 `web/remote-client` 运行 `npm.cmd test -- src/SessionLifecycle.test.ts`，共享检查的 `npm.cmd test` 也会收集该文件。Vitest 在 jsdom 中模拟 `fetch`、WebSocket、计时和页面事件。核对 `pagehide` 清空快照和待确认操作，缓存恢复时重新获取状态、概览和新事件流快照后再请求权限。旧响应和旧连接事件不得恢复授权，页面切回前台不得重发启动或编排写入。另查待审批、撤权和退出失败。真实浏览器的前进后退缓存和设备切后台行为须另验。
+
+`check_remote_web_integration.py` 在 `remote-web-checks` 的浏览器步骤中复用以生产 `YOMORI_WEB_DIST` 构建的 Release 版 `WebApiChecks`。Playwright 将离线 Chromium 的同源请求交给 TestServer 生产路由，核对网页资源、CSP、待批刷新、审批后 Cookie 续期、快照、批次与事件翻页、撤权和取消配对。TestServer 用页面来源和浏览器 Cookie 建立 WebSocket，Playwright 转送原始快照和关闭帧。网卡、桌面审批操作、Bridge 传输和 Host 数据由测试提供，真实网络、TLS 及浏览器原生握手另验。
+
+双端、输入和配对浏览器联调共用 `Invoke-WebBrowserCheck.ps1`。省略 `-BuildRoot` 时各用下述默认目录。传入已存在的本地目录时，每次新建 `<检查项目名>-<GUID>` 存放产物和日志，并将 `TEMP`、`TMP`、`TMPDIR` 指向其中的 `temp`。退出时恢复环境，失败也保留归档。
+
+双端推送与撤权由共享检查单独运行 `WebDualBrowserChecks/run.ps1`。脚本复用 Python 3.13、Playwright、Chromium 和前端依赖，默认在 `%LOCALAPPDATA%/Yomori-LocalChecks/dual-<时间戳>` 独立构建前端和同名 `WebApiChecks` 程序集。查看 `results.log` 的三条成功标记 `PASS slow send <序号> -> <序号> with resync, peer updated three times`、`PASS Host <YYYY-MM-DD> -> <YYYY-MM-DD>, isolated schedules, both stale frames ignored through <序号>` 和 `PASS isolated projections, pagination, cleared revoked device and continued peer push`，核对慢端恢复同步、另一端持续更新、分页隔离及单端撤权后清屏。两个浏览器上下文共用测试服务器，真机双端网络另验。
+
+## 远程 Web 任务授权、有限编排和媒体隔离如何验证？
+
+只读配对不授予任务权限。核对 WinUI 同时传入 `--allow-web` 和 `--allow-web-tasks` 后，桌面通过 `SettingsPage.Lan.Desktop.cs` 为已配对设备单独授权，`PairingTaskAccess` 按设备复核。沿 `TaskRoutes`、`BridgeTaskDispatcher`、`LocalWebTaskHost`、`WebTaskWire` 和 `WebTaskPipe` 跟到 `HostState.HandleWebTaskAsync`。任务管道与 `web-readonly` 读取通道分开核对。
+
+- W2 任务控制。`WebTaskAccessChecks` 检查设备、代次、时段、通道、到期和撤权。`WebTaskOperationChecks` 用模拟 Host 验证并发去重、确认绑定和启停回执丢失后的查询。`WebBridgeChecks` 中的 `HostWebPreflightChecks` 检查实际 Host 预检。
+- W3 有限编排。`WebArrangementChecks` 用临时工作区检查移动、启停、修订冲突、设备与桌面撤销归属、20 步边界及重启后的授权失效。
+- 撤权时机。`RunOwner.Start` 在绑定全部任务后、派发前通过回调再次执行 `CheckWebLaunch`。移动和启停经 `CalendarRules.cs` 的 `ChangeRule`，撤销经 `CalendarEdits.cs`，均由 `LocalCalendar.Persist` 传递授权检查给 `CalendarStore.SaveGuarded`。用 `LocalWebTaskChecks` 在绑定后、等待文件锁时和临时文件写完后撤权，核对任务未启动，原日历和撤销记录未变。
+- 跨层联调。`WebApiChecks` 内的 `TaskRouteChecks` 使用真实 HTTP 处理程序和模拟 Host，核对设备隔离、启停确认、编排冲突及仅撤销任务权限后保留读取。`WebBridgeChecks` 直接调用 `LocalWebTaskChecks`，用临时工作区、配套测试进程和本机管道检查只读角色拒写、启停回执、重复启动、编排和撤销。
+- 媒体隔离。`WebApiChecks` 核对路由与 HTTP 方法白名单及事件连接拒绝客户端输入。`WebBridgeChecks` 通过 `HostReadChecks` 调用 `MediaBoundaryChecks`，检查已配对设备的本机画面和输入命令被拒绝，且投影不带本机媒体数据。另行验证真机任务执行和撤权。
+- 观察与输入租约。`WebObservationChecks` 直接引用 `WebObservationLease.cs`，检查本机审批、目标变化、帧确认、撤权与释放。`WebInputChecks` 同时引用 `WebInputLease.cs`，模拟宿主检查输入单独确认、目标隔离和按键释放。`WebInputSessionChecks` 通过 `Fixture.cs` 检查帧确认、重连、审批等待、失效和释放不明时的冻结。`LanChecks --input-only` 复用 `InputApprovalChecks.cs` 检查局域网入口的输入审批。
+
+**W2 和 W3 同页任务联调。** `remote-web-checks` 用生产网页和 Release 版 `WebApiChecks` 运行 `check_remote_web_tasks_integration.py --dist <production-dist>`。真实 Chromium 经内存 TestServer 调用生产路由。`TaskBrowserRelay` 模拟桌面授权，`TaskHostFixture` 模拟 Host 执行和丢回执。复跑条件与计数见 `docs/yomori-remote-web-backend.md` 的「W2 和 W3 同页任务联调」。真实网络、设备和任务派发另验。
+
+- `exercise_controls` 在同一页面从只读切换到仅编排、仅启动和仅停止等权限，检查相邻移动、停用、两次撤销、启停预检与确认。待确认时授权过期或撤回，弹窗关闭并保留读取。重新授权后启停回执丢失时回查原操作，编排回执丢失时刷新核对，不自动重发。
+- `task_scenario` 另发同源 HTTP 请求，核对两张旧确认均被拒绝（403）、重复提交不重复执行、编排冲突（409），并核对仅撤任务权限保留读取、设备撤权清屏。直接请求不计入同页操作次数。
+
+## 如何验证远程 Web 输入审批、目标隔离与释放？
+
+`verify-host-split.yml` 和 `build.yml` 的 `remote-web-checks` 依次运行以下 Release 工程。修改这些工程或媒体回退夹具也会触发 `codex/host-split-*` 分支的整包验证。所有输入都投递给替身，真实窗口落点和跨设备行为另验。
+
+- `WebInputCompositionChecks` 用模拟的帧源、媒体和时钟检查 Bridge 绑定、逐次审批、帧确认、占用、断管及释放不明后的核验。
+- `WebInputHostChecks` 检查 `WebInputCoordinator` 的身份复核、顺序、独占、坐标和释放竞态，模拟重启后输入仍冻结，其他只读功能可用。
+- `WebTargetInputChecks` 经 `ControllerInputEndpoint`、`TargetInputPipe` 和 `TargetInputExecutor` 检查原帧、目标代次和焦点，验证命中拒绝与按键逆序释放。
+- `WebInputEndToEndChecks` 用 TestServer 内存 WSS 和本机管道串联 Web、Bridge 和 Host 测试进程，核对帧回执、点击、拖动、断线、撤权及释放不明。`input fixture` 中的三个映像均来自测试程序。
+- `WebInputWindowChecks/check.ps1 -BuildRoot "$env:RUNNER_TEMP"` 在已有目录下隔离构建，只运行 `--self-test`。两份独立计数器验证九点落点、越界、拖动、逆序释放和另一窗口误收。共享检查要求退出码为零，96、120、144、192 DPI 及 `W4 geometry` 五项均有 PASS。自检不创建窗口或投递输入，双窗口真机步骤见该工程的 `README.md`。
+- `WebInputBrowserChecks/run.ps1` 单独构建同名测试程序集，默认输出在 `%TEMP%/Yomori-WebInputBrowserChecks/<时间戳>`。共享检查复用 Node 24、已安装的前端依赖和 Chromium，另用 `py.exe -3.13` 运行 Playwright 1.56.0。核对 `test.log` 中的 `PASS WebInputBrowserChecks clean` 和 `PASS WebInputBrowserChecks unknown`。前者验证拖动停止后可以再次申请输入，后者验证释放结果不明时收到新帧仍冻结且不重复松开。画面来自画布，配对由夹具预置，不覆盖真实配对和跨设备传输。
+
+## 如何检查单路观察的信令与释放？
+
+`LanChecks` 合并检查包含桌面审批。单独复验可运行 `dotnet run --project winui3/tests/LanChecks -c Release -- --observation-only`，输入审批可运行 `dotnet run --project winui3/tests/LanChecks -c Release -- --input-only`。`WebObservationSessionChecks` 用合成窗口检查绑定、帧确认、撤权和释放失败。`WebSignalingChecks` 用 TestServer 验证同源连接、消息顺序、限流和关闭。
+
+- Web 与 Bridge 的独立管道。`WebObservationPipeChecks` 使用测试子进程、本机管道和内存 WSS，沿 `ObservationPipeClient`、`ObservationWire`、`ObservationPipeServer` 核对进程身份、配对、重复绑定、断开和撤权。Web 和 Bridge 都经 `ObservationSdp.VideoOnly` 校验信令。实际选中的地址和端口仍由媒体端核实。
+- Bridge 与 Host 的窗口复核。`WebObservationHostChecks` 使用隔离 Host 检查启动开关。`SelectionChecks.cs` 通过 `SelectionProcess`、`SelectedApplicationWindow`、`TargetWindowPicker`、`WebWindowSelections` 和 `WebWindowSelector` 核对同一会话内的进程、窗口代次、几何和专用窗口选择。再沿 `LocalObservationHost.Inspect`、`WebObservationHostWire`、`WebObservationHostPipe` 和 `WebObservationTargets.InspectAsync` 核对显示绑定。没有可信选择源时拒绝观察。断管、窗口失效或 `HostState.Graphics.cs` 退役显示实例后原身份不可继续使用。
+- 三进程目标帧管道。`WebTargetFrameChecks` 启动隔离 Host、Bridge 和选择进程，使用合成窗口帧核对同一会话、进程身份、窗口证据、拉取节奏、截断帧、超大帧、拒绝和关闭后的精确释放。该工程只验证合成管道，不能代替真实窗口采集、编码或设备验收。
+- 独立帧源。`WebCaptureChecks` 使用合成纹理和编码器，核对 `WebCaptureContracts.cs` 中的帧源生命周期、`WebCaptureValidation.cs` 中的窗口身份和 H.264 数据约束。实际采集与编码另验。
+- 观察组件联调。`WebObservationCompositionChecks` 用合成窗口、媒体和时钟检查 `ObservationComposition` 的启用条件、逐次审批与释放。`ObservationStartup` 还要探测独立管道，只有服务可用时才注册观察路由。合成结果不代表已开放真实画面。
+
+- 媒体诊断离线回归。`remote-web-checks` 在安装 Playwright 后、安装 Chromium 前运行 `WebMediaChecks/test_check_browser_diagnostics.py -v`，将 `YOMORI_BUILD_TEST_ROOT` 设为运行器临时目录，未指定时用系统临时目录。模拟零个、一个、多个物理私网 IPv4，仅接受唯一地址。核对异常返回非零、`result.log` 保留失败位置并隐去未知异常文本。无需启动浏览器、Pion 或网络监听。
+- 同机媒体专项。`verify-host-split.yml` 的 `web-media` 作业用 Go 1.26.x 和 .NET 8 分步运行 `dotnet run --project winui3/tests/WebMediaChecks -c Release` 和 `dotnet run --project winui3/tests/WebMediaMaskedChecks -c Release`。两者的工程引用单独启用 `YomoriBuildWebMedia=true`，使用合成帧和同一台机器的私网 IPv4。前者核对实际 RTP 时间戳和释放，后者复用 `WebMediaChecks/fixtures/black.gz`，核对无候选应答、端口确认前零媒体、错误身份或端口拒绝、撤销及确认后的解密时间戳。默认构建和整包不启用 Pion 辅助程序。
+- 配对浏览器联调。`WebPairedBrowserChecks/run.ps1` 是独立专项，常规 CI 不执行。需普通权限进程、Go、Vue 依赖、Python 3.13 和 Playwright Chromium。默认只读，不加载输入测试宿主。同机 Chromium 经 TestServer 配对，先拒绝观察并核对零媒体，再批准新连接，经 Pion 接收合成 H.264 视频，核对像素、RTP 时间戳、Lan 回执和撤权清屏。默认归档为 `%LOCALAPPDATA%/Yomori/tests/paired-web-<时间戳>`。
+- 同页虚拟输入。加 `-WithInput` 后，`InputProbe.cs` 与 `WebInputEndToEndChecks/PairedHost.cs` 使用同一观察目标，另行审批输入，检查 350 毫秒帧龄限制。批准后须有新帧回执和新手势，按住时撤权只释放一次。两种模式均须退出码为 0 且 `result-*.json` 中 `result=PASS`。输入模式另核对 `withInput=true`、`observationBinding` 与 `inputBinding` 一致、`virtualDown` 和 `virtualUp` 各 1 次，批准前、等待新手势及重放投递均为 0。详见专项 `README.md`。未验证真实取窗、系统输入、TLS 或跨设备网络。
+- 实窗浏览器专项。`WebWindowBrowserChecks/run.ps1` 需要交互式 Windows 桌面、WGC、硬件 H.264 编码器、Pion 和 Chromium，未接入常规 CI。`check_browser.py` 对自建图案窗分别检查默认隐私与显式 IPv4 模式下的像素、时间戳、停顿后首帧和停止清屏。合成媒体检查无法验证这一链路。
+
+在前端目录执行 `npm.cmd test -- src/observation` 检查接收端和手势坐标。Windows 同机收帧专项从仓库根运行 `py -3.13 -X utf8 -B web/remote-client/src/observation/check_browser.py`，需 PowerShell 7、Chromium、Edge 和本机私网地址。默认配置缺少可核验候选时应关闭连接。单独关闭 mDNS 的同机测试结果不能代表默认配置或跨设备支持。
+
+## 单窗口硬件编码检查为什么单列 SKIP？
+
+`WebCaptureEncoderChecks` 默认只检查托管契约和码流。`build.yml` 编译原生层后用 `--native sky-native/Release/YomoriSkydive.dll` 验证 `sky_encode_window_v1` 的合成纹理、原尺寸、关键帧与时间戳。CI 的 `--allow-missing-hardware` 允许缺少 D3D11 视频设备或硬件编码器时单列 SKIP。只有 `PASS native` 才证明运行了硬件编码，真实窗口采集另验。
+
+## 怎样验证 PWA 可安装性？
+
+`build.yml` 和 `verify-host-split.yml` 复用 `remote-web-checks`。先用 Node 24 执行 `npm ci`、测试和生产构建，将 `YOMORI_WEB_DIST` 指向生成的 `web/remote-client/dist`，再运行 Release 版 `WebApiChecks`。`StaticSite` 注入清单链接，`Yomori.Web` 和 `WebApiChecks` 均嵌入 `winui3/src/Yomori.Web/icon-192.png` 和 `assets/logo.png`，分别提供 192 和 512 像素图标。
+
+使用 Playwright 1.56.0 和 `python -m playwright install chromium` 同时安装无头组件和完整浏览器。保留常规路由联调，另跑 `python -X utf8 -B winui3/tests/check_remote_web_integration.py --check-installability`。完整 Chromium 用临时配置先确认空白页缺清单会被拒绝，再检查模拟回环下的生产清单、图标解码和安装条件。检查浏览器未持久化数据或注册 Service Worker。真实手机安装与启动另验。
+
+## 工作区 Web 文件缺失或为空时，怎样验证安装器会拒绝编译？
+
+`verify-host-package.yml` 对 `codex/host-split-*` 分支的推送按路径筛选。单改 `winui3/tests/check_installer_workspace_web.py`、`winui3/tools/installer.iss` 或中文语言文件也会触发整包验证。共享 `build.yml` 的 Windows `package` 作业在编译交付包前，复用已修补模板的 Inno Setup 6.7.3 和 Python 3.12 运行该脚本。
+
+16 组合成目录只用于编译。两种纯桌面目录和完整工作区各生成一个安装包。工作区缺整站，Web、WebBridge、首页、JS 或 CSS 缺失或为空，以及正常资源旁另有空 JS 或 CSS 时，编译器必须报出对应原因并且不生成安装包。任一结果不符即阻断后续打包。在 `installer-workspace-web-<运行 ID>-<尝试次数>-<SHA>` 归档中核对 `summary.json` 的安装脚本摘要及各用例的 `result.json`。该检查不执行安装器，覆盖升级和回退另验。
 
 ## 怎样核实 PR 安装包来自哪次构建？
 

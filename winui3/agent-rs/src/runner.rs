@@ -97,6 +97,7 @@ struct RunControl {
     script_only: bool,
     paused_at: Option<Instant>,
     paused_duration: Duration,
+    pause_revision: u64,
     transfer: handoff::Transfer,
 }
 
@@ -136,9 +137,15 @@ impl StopFlag {
         self.state.lock().map(|state| state.stopped).unwrap_or(true)
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let Ok(mut state) = self.state.lock() else { return };
-        if state.stopped { return; }
+    fn pause_status(&self) -> Option<(bool, u64)> {
+        let state = self.state.lock().ok()?;
+        (!state.stopped).then_some((state.paused_at.is_some(), state.pause_revision))
+    }
+
+    pub fn set_paused(&self, paused: bool, revision: Option<u64>) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        let Some(next) = state.pause_revision.checked_add(1) else { return false };
+        if state.stopped || revision.is_some_and(|n| n != next) { return false; }
         match (paused, state.paused_at) {
             (true, None) => state.paused_at = Some(Instant::now()),
             (false, Some(start)) => {
@@ -146,8 +153,10 @@ impl StopFlag {
                 state.paused_at = None;
                 self.signal.notify_all();
             }
-            _ => {}
+            _ => return false,
         }
+        state.pause_revision = next;
+        true
     }
 
     fn active_time(&self) -> Instant {
@@ -999,12 +1008,17 @@ impl Runner {
             events.drain(0..events.len() - EVENT_LIMIT);
         }
 
+        let pause = if state.status.phase == "running" && state.status.terminal_outcome.is_empty() {
+            self.stop.pause_status()
+        } else { None };
         Frame::Status {
             id: self.config.command_id.clone(),
             agent_user: self.config.agent_user.clone(),
             agent_version: self.config.agent_version.clone(),
             phase: state.status.phase.clone(),
             terminal_outcome: state.status.terminal_outcome.clone(),
+            paused: pause.map(|p| p.0),
+            pause_revision: pause.map(|p| p.1),
             status_text: state.status.status_text.clone(),
             current_task: state.status.current_task.clone(),
             progress: state.status.progress,
@@ -1047,6 +1061,11 @@ impl Runner {
         if let Err(error) = self.tx.send(frame) {
             self.log.trace("agent_status_delivery_failed", &self.config.command_id, 0, error.code(), 0);
         }
+    }
+
+    // A paused worker may be asleep indefinitely. Publish the actual flag immediately.
+    pub(crate) fn publish_pause(&self, id: &str) {
+        if id == self.config.command_id { self.push_status(|_| {}); }
     }
 
     fn raise_status(&self, text: &str) {
@@ -3607,6 +3626,30 @@ fn schedule_shutdown(delay_seconds: i32, log: Arc<AgentLog>, command_id: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_receipts_are_monotonic_and_stop_wins() {
+        let flag = StopFlag::new();
+        assert_eq!(flag.pause_status(), Some((false, 0)));
+        assert!(!flag.set_paused(true, Some(2)));
+        assert!(flag.set_paused(true, Some(1)));
+        let frozen = flag.active_time();
+        assert!(!flag.set_paused(false, Some(1)));
+        assert!(!flag.set_paused(true, Some(2)));
+        assert_eq!(flag.active_time(), frozen);
+        assert_eq!(flag.pause_status(), Some((true, 1)));
+        assert!(flag.set_paused(false, Some(2)));
+        assert!(!flag.set_paused(true, Some(1)));
+        assert!(flag.set_paused(true, None)); // Legacy controller.
+        assert_eq!(flag.pause_status(), Some((true, 3)));
+        flag.request_with(false, true);
+        assert!(flag.wait_while_paused());
+        assert!(!flag.set_paused(false, Some(4)));
+        assert_eq!(flag.pause_status(), None);
+        assert!(flag.is_script_only());
+        flag.request(true);
+        assert!(!flag.is_script_only());
+    }
 
     #[test]
     fn log_pump_flushes_once_when_runner_releases_its_sender() {

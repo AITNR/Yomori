@@ -11,7 +11,7 @@ public sealed record Removal(string Id, string Name, int References, int Enabled
 
 // The host serializes edits. A version is always bound to the complete file, including fields
 // the current UI does not project. Neither passwords nor configuration documents cross the pipe.
-public sealed class WorkspaceConfiguration : IConfigSaveHost
+public sealed partial class WorkspaceConfiguration : IConfigSaveHost
 {
     private readonly Guid _id;
     private readonly ConfigManager _manager;
@@ -36,12 +36,35 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     }
     public WorkspaceStartup Startup { get; }
     public bool Local => _value.LocalExecutionEnabled;
+    // Captured under the host gate at surface creation. Re-enabling starts a new generation.
+    private CancellationTokenSource? _workingSetTrim;
+    public CancellationToken WorkingSetTrimCancellation => _value.TrimWorkingSetOnIdle
+        ? (_workingSetTrim ??= new()).Token : new(canceled: true);
+    private void CancelWorkingSetTrim()
+    {
+        if (_workingSetTrim is not { } pendingTrim) return;
+        _workingSetTrim = null;
+        pendingTrim.Cancel();
+        pendingTrim.Dispose();
+    }
     internal bool TimeoutShots => _value.EnableTimeoutScreenshot;
     internal bool ErrorShots => _value.EnableLogErrorScreenshot;
     public bool AutoExit => _value.AutoExitAfterDone;
     public string UpdateChannel => _value.UpdateChannel;
     public bool ScriptMirror => _value.PreferMirrorChyanForScripts;
-    internal UpdateNetworkSettings Network => UpdateNetworkSettings.FromConfig(_value);
+    internal UpdateNetworkSettings Network
+    {
+        get
+        {
+            RequireProxyReady();
+            CheckCurrent();
+            if (_proxyNetwork?.Revoked.IsCancellationRequested == true) _proxyNetwork = null;
+            return UpdateNetworkSettings.FromConfig(_value) with
+            {
+                Host = _proxyNetwork ??= new UpdateService.HostNetwork(RequireProxyReady)
+            };
+        }
+    }
     public bool AnalyzeHistory => _value.UseTaskLogModelForErrors;
     public bool AnalyzeLogs => _value.UseTaskLogModel;
     public bool ModelInstalled => TaskLogModel.Installed;
@@ -78,7 +101,8 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         if (Directory.Exists(backups)) CheckBackupTree(backups);
         _manager = new(Path.Combine(workspace.Root, "config.json"));
         _saves = new(this);
-        _value = _manager.LoadForWorkspace();
+        RecoverProxyOnOpen();
+        _value = _proxyPending ? _manager.LoadExisting() : _manager.LoadForWorkspace();
         Reload();
     }
     private static void CheckBackupTree(string root)
@@ -106,7 +130,10 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         _orphans.Clear();
         if (data["workspace_orphans"] is { } orphaned)
             foreach (var id in orphaned.AsArray()) _orphans.Add(id!.GetValue<string>());
+        if (_value.UpdateProxyMode != current.UpdateProxyMode || _value.UpdateProxyUrl != current.UpdateProxyUrl)
+            RevokeProxyNetwork();
         _value = current;
+        if (!current.TrimWorkingSetOnIdle) CancelWorkingSetTrim();
         UploadChoice = data.Any(p => p.Key.Equals("telemetry_upload_enabled", StringComparison.OrdinalIgnoreCase) ||
             p.Key.Equals("telemetry_enabled", StringComparison.OrdinalIgnoreCase) || p.Key.Equals("telemetry_script_logs", StringComparison.OrdinalIgnoreCase) ||
             p.Key.Equals("telemetry_consented", StringComparison.OrdinalIgnoreCase)) ? current.TelemetryUploadChoice : null;
@@ -122,17 +149,22 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
     }
     public void CheckCurrent()
     {
+        // After isolation, ordinary preferences may change. Network and proxy edits always
+        // perform the stronger check, even for an unchanged configuration digest.
+        if (!_proxyPaused || ActiveProxyMarker()) RequireProxyReady();
         if (Capture().Digest != Version || ChannelRemovalFiles.Pending(_manager.ConfigPath))
             throw new InvalidOperationException("工作区配置已由外部修改，请退出后台后重新接入。");
     }
-    private bool InputLocked(RdpChannel item)
+    public static bool SameInputAccount(string host, string user, string otherHost, string otherUser)
     {
         static string Account(string user) => user[(user.LastIndexOf('\\') + 1)..].Split('@')[0];
-        return item.InputLocked || item.AllInputLocked || _value.Rdp.Channels.Any(other => other.AllInputLocked &&
-            ((RdpTargets.IsLocal(item.Host) && RdpTargets.IsLocal(other.Host)) ||
-              string.Equals(item.Host, other.Host, StringComparison.OrdinalIgnoreCase)) &&
-            string.Equals(Account(item.User), Account(other.User), StringComparison.OrdinalIgnoreCase));
+        static string Endpoint(string value) => value.EndsWith(":3389", StringComparison.Ordinal) ? value[..^5] : value;
+        return string.Equals(Account(user), Account(otherUser), StringComparison.OrdinalIgnoreCase) &&
+            (string.Equals(Endpoint(host), Endpoint(otherHost), StringComparison.OrdinalIgnoreCase) ||
+             RdpTargets.IsLocal(host) && RdpTargets.IsLocal(otherHost));
     }
+    private bool InputLocked(RdpChannel item) => item.InputLocked || item.AllInputLocked ||
+        _value.Rdp.Channels.Any(other => other.AllInputLocked && SameInputAccount(item.Host, item.User, other.Host, other.User));
     public ConfiguredChannel[] Channels() => _value.Rdp.Channels.Select(c =>
         new ConfiguredChannel(c.Id, c.DisplayName, c.Enabled, RdpCredentialStore.WorkspaceStatus(_id, c.Host, c.User) switch
         {
@@ -301,7 +333,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         return (RdpTargets.IsLocal(host) ? "本机" : host) + "/" + RdpChannelPaths.Slug(channel.User);
     }
     public bool IsConfiguredChannel(string id) => !_orphans.Contains(id) && _value.Rdp.Channels.Count(c => c.Id == id) == 1;
-    public void CheckChannel(string id)
+    public void CheckChannel(string id, WorkspaceAgents? scheduledListeners = null)
     {
         if (id.Length == 0)
         {
@@ -311,7 +343,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         if (_orphans.Contains(id)) throw new InvalidOperationException("原通道已删除，请明确移动队列到有效通道。");
         var channels = _value.Rdp.Channels.Where(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (channels.Length > 1 || (channels.Length == 1 && (!channels[0].Enabled ||
-            _listeners?.Require(id).Matches(channels[0]) != true)))
+            (_listeners ?? scheduledListeners)?.Require(id).Matches(channels[0]) != true)))
             throw new InvalidOperationException("通道已禁用、重复或与独立代理目标不符。");
     }
     public bool SaveConfigNow(bool announce, string? correlation, bool syncStartup)
@@ -326,6 +358,7 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
         var next = ConfigManager.SnapshotForSave(before);
         switch (preference)
         {
+            case "settings-import" when !enabled.HasValue && operation != Guid.Empty: ImportSettings(operation, name); return;
             case "revoke-upload" when enabled == false: next.TelemetryUploadChoice = false; break;
             case "startup" when enabled.HasValue: Startup.Set(enabled.Value, name); return;
             case "theme" when name is "system" or "dark" or "light": next.Theme = name; break;
@@ -333,6 +366,9 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
             case "auto-exit" when enabled.HasValue: next.AutoExitAfterDone = enabled.Value; break;
             case "script-mirror" when enabled.HasValue: next.PreferMirrorChyanForScripts = enabled.Value; break;
             case "update-channel" when name is UpdateChannels.Stable or UpdateChannels.Beta: next.UpdateChannel = name; break;
+            case "sky-profile" when enabled == null:
+                EditSkyProfile(next, name);
+                break;
             case "sky-enabled" when enabled.HasValue:
                 if (next.Skydive.Enabled != enabled.Value || !enabled.Value) next.Skydive.ControlEnabled = next.Skydive.ExternalEnabled = next.Skydive.VoiceEnabled = false;
                 next.Skydive.Enabled = enabled.Value;
@@ -366,7 +402,9 @@ public sealed class WorkspaceConfiguration : IConfigSaveHost
                 break;
             case "task-notices" when enabled.HasValue: next.Rdp.NotifyOnTaskDone = enabled.Value; break;
             case "channel-notices" when enabled.HasValue: next.Rdp.NotifyOnChannelDone = enabled.Value; break;
-            default: throw new InvalidOperationException("设置名称或值无效。");
+            case "proxy-auth-address" or "channel_password_never_expires":
+                throw new InvalidOperationException("请从本机设置页重新确认。");
+            default: EditSettings(preference, name, enabled); return;
         }
         _preference = preference;
         var result = _saves.TrySaveEdit("workspace.preferences", operation.ToString("N"),

@@ -1,8 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 一格画面（M6 多画面同屏）：
-     每格 = 一块 RdpView + 顶部「通道名 / 状态 / 操作」条 + 无画面时的占位。
-     通道页按「单画面 / 多画面」摆 1 格或最多 2×2 格，每格各挂**自己那条通道**的内嵌连接
-     （连接和画面分别按通道管理）。 -->
 <UserControl
     x:Class="Yomori.Views.RdpSurfaceCell"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -15,32 +11,7 @@
             BorderThickness="1"
             CornerRadius="6">
         <Grid>
-            <!-- FreeRDP / direct_gpu 画面区：与下方 MstscaxAnchor / MstscaxCaptureSurface 统一
-                 给顶条留出 44px（Margin="1,44,1,1"），避免半透明 TopBar 盖住远端画面顶部并拦住鼠标；
-                 MinHeight="0" 防止多画面缩略格较矮时把画面撑出底边。 -->
-            <views:RdpView x:Name="SurfaceView"
-                           Margin="1,44,1,1"
-                           MinHeight="0"
-                           HorizontalAlignment="Stretch"
-                           VerticalAlignment="Stretch" />
-
-            <!-- mstscax 后端的画面锚点：页面会把真实 HWND 宿主摆到这块矩形上。
-                 与 RdpView 二选一显示（SetMstscaxMode 切换）。
-                 顶部留 44 给 TopBar —— 原生 HWND 永远画在 XAML 之上，
-                 不留出来会把顶条整条盖掉（按 42 留过一段时间，实际顶条高 44，
-                 最底下 2px 一直被宿主压着，兼且缩略格的切主按钮正落在那条缝里）。 -->
-            <Grid x:Name="MstscaxAnchor"
-                  Margin="1,44,1,1"
-                  Background="Black"
-                  Visibility="Collapsed" />
-
-            <!-- 纹理模式（mstscax_capture）：画面是 XAML 里的 SwapChainPanel，
-                 与原生锚点互斥显示。它不受 airspace 限制，但仍给顶条留 44 ——
-                 免得缩略格里画面盖住通道名与「主画面」按钮。 -->
-            <views:MstscaxCaptureView x:Name="MstscaxCaptureSurface"
-                                      Margin="1,44,1,1"
-                                      Visibility="Collapsed" />
-
+            <views:MstscaxCaptureView x:Name="DisplayView" Margin="1,44,1,1" MinHeight="0" />
             <!-- 拖动期间的冻结层（两层叠放做「清晰 → 模糊」的过渡）：
                  SharpFrame = 清晰缓存帧，进冻结时先显示它；
                  FreezeFrame = 模糊缓存帧，Opacity 从 0 淡入盖住清晰帧。
@@ -49,7 +20,7 @@
                  ⚠️ Stretch 必须是 **Uniform**（保持宽高比、完整显示、多余处留黑边），
                  不能写 UniformToFill。缓存帧是远端桌面的 16:9 画面，UniformToFill
                  会为了让帧盖满格子而裁掉两侧/上下 —— 用户看到的就是「画面被拉伸铺满」，
-                 与远端真实画面比例不符。宁可留黑边（MstscaxAnchor 的黑底）也别裁。
+                 与远端真实画面比例不符。宁可留黑边也别裁。
                  换主缩放时同样走 Uniform：缩放的是这张 16:9 的图，比例始终不变。 -->
             <Image x:Name="SharpFrame"
                    Margin="1,44,1,1"
@@ -62,16 +33,6 @@
                    IsHitTestVisible="False"
                    Opacity="0"
                    Visibility="Collapsed" />
-
-            <!-- 弹窗过渡用的模糊底图：原生画面窗口藏起来之后才看得见。
-                 同样 Uniform —— 它和上面两层是同一份缓存帧，比例必须一致。 -->
-            <Image x:Name="DialogBlur"
-                   Margin="1,44,1,1"
-                   Stretch="Uniform"
-                   IsHitTestVisible="False"
-                   Opacity="0"
-                   Visibility="Collapsed" />
-
             <!-- 槽位交换时原位置的 1px 虚线占位框。 -->
             <Rectangle x:Name="SwapPlaceholder"
                        Margin="1,44,1,1"
@@ -228,7 +189,7 @@
                     </Button>
 
                     <!-- 相对鼠标（3D 锁视角）：按需开启，通过 Rust 3.2.20+ 代理发送纯相对鼠标增量，F9 / Ctrl+Alt 退出。 -->
-                    <Button x:Name="RelativeMouseButton"
+                    <Button x:Name="RelativeMouseButton" AllowFocusOnInteraction="False"
                             Click="OnRelativeMouseClicked"
                             Width="34" Height="32"
                             Padding="0"
@@ -245,7 +206,7 @@
                     <!-- 锁定：开锁 / 闭锁 两态。
                          语义 = 这把锁**当前**的状态：没锁时显示开锁，锁上了显示闭锁。
                          可见性由 ApplyLockChrome 切，XAML 里的初值对应「未锁定」。 -->
-                    <Button x:Name="LockButton"
+                    <Button x:Name="LockButton" AllowFocusOnInteraction="False"
                             Click="OnLockClicked"
                             Width="34" Height="32"
                             Padding="0"

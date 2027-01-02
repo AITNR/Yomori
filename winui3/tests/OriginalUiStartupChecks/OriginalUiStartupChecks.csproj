@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Yomori.App/WorkspaceLaunchStore.cs" Link="Production/WorkspaceLaunchStore.cs" />
+    <Compile Include="../../src/Yomori.App/StartupRouting.cs" Link="Production/StartupRouting.cs" />
+    <Compile Include="../../src/Yomori.App/Services/SingleInstance.cs" Link="Production/SingleInstance.cs" />
+    <Compile Include="../../src/Yomori.App/ViewModels/HostPageModels.cs" Link="Production/HostPageModels.cs" />
+    <Compile Include="../../src/Yomori.App/ViewModels/HostSession*.cs"
+             Exclude="../../src/Yomori.App/ViewModels/HostSession.Dispatcher.cs" Link="Production/%(Filename)%(Extension)" />
+    <ProjectReference Include="../../src/Yomori.Client/Yomori.Client.csproj" />
+    <Compile Include="../../src/Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
+    <Compile Include="../HostSessionChecks/IsolatedFailureLog.cs" Link="IsolatedFailureLog.cs" />
+  </ItemGroup>
+</Project>

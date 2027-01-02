@@ -4,6 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:models="using:Yomori.Models"
+    xmlns:skyViews="using:Yomori.Views"
     xmlns:yc="using:Yomori.Views.Controls">
 
     <!--
@@ -87,6 +88,12 @@
                     <StackPanel Orientation="Horizontal" Spacing="10">
                         <FontIcon Glyph="&#xE8B7;" FontSize="14" Opacity="0.8" />
                         <TextBlock Text="数据归档" FontSize="13.5" VerticalAlignment="Center" />
+                    </StackPanel>
+                </ListViewItem>
+                <ListViewItem Tag="lan">
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <FontIcon Glyph="&#xE968;" FontSize="16" />
+                        <TextBlock Text="远程 Web 访问" FontSize="13.5" VerticalAlignment="Center" />
                     </StackPanel>
                 </ListViewItem>
                 <ListViewItem Tag="developer">
@@ -234,7 +241,7 @@
                                     </Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="连接后自动回收多余内存" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip ShowOnHover="True" Title="工作集内存整理" Body="连接成功后 18 秒整理一次应用的常驻物理内存，不中断任务，也不清空显存。" />
+                                        <yc:HelpTip ShowOnHover="True" Title="工作集内存整理" Body="每路内嵌连接成功 18 秒后，图形进程只整理自身的常驻物理内存一次。断开连接或关闭开关会取消待执行的整理。不会清理显存。" />
                                     </StackPanel>
                                     <ToggleSwitch x:Name="TrimWorkingSetOnIdleSwitch" Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                                   AutomationProperties.Name="连接后自动回收多余内存"
@@ -575,11 +582,11 @@
                                     </ComboBox>
                                 </Grid>
                                 <ToggleSwitch x:Name="SkyControlEnabled" Header="允许选择普通窗口或整个副会话桌面" />
-                                <TextBlock Text="默认关闭。仅本机单独副会话；整屏可能包含通知、新打开的网页和弹窗。顶栏默认选择可用通道整屏，点开始即授权共享画面和受限操作。后台和收进托盘后仍共享。按 F8 或使用托盘、顶栏停止。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="在画面页核对当前目标，需后台授权。切页或失焦会停止共享和控制。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyExternalEnabled" Header="允许外部 Agent 通过 MCP 请求 Skydive" />
-                                <TextBlock Text="需先启用普通目标和本机 MCP。默认免令牌；若已设置本机 MCP 令牌，客户端需在请求头中提供。外部任务仍需本人确认，不能开启麦克风。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="需先启用普通目标及本机 MCP。客户端必须提供本次令牌。每次外部控制仍需在本机确认，不能开启麦克风。" TextWrapping="Wrap" FontSize="12" />
                                 <ToggleSwitch x:Name="SkyVoiceEnabled" Header="允许在 Skydive 运行中使用麦克风" />
-                                <TextBlock Text="默认关闭。打开后可选择录音设备。连接后默认静音。点开后持续发送声音，任务完成、切到后台、最小化、收进托盘或等待画面时仍会发送。再点仅关麦。按 F8 或使用托盘、顶栏停止 Skydive；后台热键冲突时请用菜单或顶栏。未选择可用设备仍可发文字。不会保存录音；已发送的声音无法撤回。连接测试不开麦。" TextWrapping="Wrap" FontSize="12" />
+                                <TextBlock Text="默认关闭。打开后可选择录音设备，连接后默认静音。切页或失焦会停止共享和控制。已发送的声音无法撤回。" TextWrapping="Wrap" FontSize="12" />
                                 <ComboBox x:Name="SkyMicrophone" Header="主控麦克风或声卡输入" PlaceholderText="请选择录音设备" HorizontalAlignment="Stretch" Visibility="Collapsed" />
                                 <Button x:Name="SkyRefreshInputs" Content="刷新录音设备" Visibility="Collapsed" />
                                 <TextBlock x:Name="SkyVoiceStatus" TextWrapping="Wrap" FontSize="12" AutomationProperties.LiveSetting="Polite" />
@@ -644,8 +651,13 @@
                         <TextBlock x:Name="SkyWindowHeading" Text="本地预览与固定键鼠自检" Style="{StaticResource YomoriSectionEyebrowStyle}" />
                         <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                             <StackPanel Spacing="10">
-                                <TextBlock Text="此处只做本地预览与测试窗自检。实时控制请从顶部 Skydive 选择目标；专用测试需启动同构建 WindowInputProbe.exe --drive。" TextWrapping="Wrap" />
+                                <TextBlock Text="刷新窗口会在本机显示已连接通道的直传画面和窗口列表。选中后可单独预览一个窗口。切页、失焦或停止都会结束本轮，不会上传画面。" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="SkyReload" Content="重新读取配置" />
+                                    <Button x:Name="SkyOpenSurface" Content="打开单路画面" />
+                                </StackPanel>
                                 <TextBlock x:Name="SkyReady" TextWrapping="Wrap" />
+                                <skyViews:MstscaxCaptureView x:Name="SkyLocalDisplay" Height="180" Visibility="Collapsed" IsHitTestVisible="False" IsTabStop="False" />
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -684,7 +696,7 @@
                         <StackPanel>
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="单个任务完成通知" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="0" Text="远程通道单个任务完成通知" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                 <ToggleSwitch Grid.Column="1" OnContent="" OffContent="" MinWidth="0" VerticalAlignment="Center"
                                               x:Name="NotifyOnTaskDoneSwitch" Tag="NotifyOnTaskDone" Toggled="OnGeneralBooleanSettingToggled" />
                             </Grid>
@@ -965,7 +977,11 @@
 
                             <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="启动时自动检查" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+                                    <TextBlock Text="启动时检查应用更新" Style="{StaticResource YomoriBodyStyle}" />
+                                    <TextBlock Text="后台启动并接入主窗口后检查一次。重新打开窗口不会重复检查。自动下载只保存安装包，需手动安装。"
+                                               TextWrapping="Wrap" FontSize="12" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
+                                </StackPanel>
                                 <ComboBox x:Name="UpdateCheckModeBox" Grid.Column="1" Width="190"
                                           ItemsSource="{x:Bind VM.UpdateCheckModeItems, Mode=OneWay}"
                                           DisplayMemberPath="Value" SelectedValuePath="Key"
@@ -984,6 +1000,10 @@
                                           DisplayMemberPath="Value" SelectedValuePath="Key"
                                           SelectionChanged="OnUpdateProxyModeChanged" />
                             </Grid>
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                                <Button Content="核对上次代理更改" Click="OnCheckProxyRecovery" />
+                                <Button Content="重新设置代理" Click="OnResetProxy" />
+                            </StackPanel>
                         </StackPanel>
                     </Border>
 
@@ -1026,8 +1046,8 @@
                                 <Grid Style="{StaticResource YomoriSettingRowStyle}">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                                        <TextBlock Text="配置备份" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip ShowOnHover="True" Title="导入覆盖范围" Body="此处只导入或导出旧版队列，开机自启与自动关机等本机偏好保持不变。任务库与日历请在任务设置标题旁的下拉菜单中备份或恢复。" />
+                                        <TextBlock Text="偏好备份" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
+                                        <yc:HelpTip ShowOnHover="True" Title="偏好备份和恢复" Body="从配置目录导入或导出 Yomori.preferences.json。保留任务库、日历、账户、凭据、授权、整轮通知和自动关机设置。要恢复导入前的偏好，请先移走现有文件，再把对应的 .before- 副本复制为 Yomori.preferences.json 并重新导入。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                                         <Button Content="导出" Click="OnExport" />
@@ -1089,7 +1109,7 @@
                                     <StackPanel Spacing="4" Margin="0,0,12,0" VerticalAlignment="Center">
                                         <StackPanel Orientation="Horizontal" Spacing="8">
                                             <TextBlock Text="上报使用统计和原始脚本日志" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                            <yc:HelpTip ShowOnHover="True" Title="上报内容" Body="每天首次启动时上报，两类数据通过安装标识关联，可随时关闭。&#xA;使用统计：Windows 和 Yomori 版本、CPU、内存、物理显卡、屏幕、系统盘容量、使用时长、页面访问和远程桌面连接次数，以及崩溃和失败操作统计。&#xA;原始日志：发送已添加脚本前一天匹配到的原始日志文件。" />
+                                            <yc:HelpTip ShowOnHover="True" Title="上报内容" Body="本工作区仅保存上报许可，当前后台不上传使用统计或原始脚本日志。关闭不会更改其他副本的许可，也不会清理其待上传队列。&#xA;旧版启用上报后，每天首次启动时上报，两类数据通过安装标识关联，可随时关闭。&#xA;使用统计：Windows 和 Yomori 版本、CPU、内存、物理显卡、屏幕、系统盘容量、使用时长、页面访问和远程桌面连接次数，以及崩溃和失败操作统计。&#xA;原始日志：发送已添加脚本前一天匹配到的原始日志文件。" />
                                         </StackPanel>
                                         <TextBlock x:Name="TelemetryStatusText"
                                                    FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource YomoriTextSecondaryBrush}" />
@@ -1147,6 +1167,9 @@
                 </StackPanel>
 
                 <!-- ==================== 分类 7：开发者 ==================== -->
+                <StackPanel x:Name="Section_lan" Tag="lan" Spacing="14" Width="740" Visibility="Collapsed">
+                    <StackPanel x:Name="LanSection" Spacing="14" />
+                </StackPanel>
                 <StackPanel x:Name="Section_developer" Tag="developer" Spacing="14" Width="740" Visibility="Collapsed">
                     <Border Padding="0" Style="{StaticResource YomoriCardStyle}">
                         <StackPanel>
@@ -1156,7 +1179,7 @@
                                     <TextBlock Text="启用 Skydive（实验性）" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
                                     <yc:HelpTip ShowOnHover="True" Title="启用 Skydive（实验性）" Body="打开后显示 Skydive 设置和操作入口。关闭将停止共享、麦克风和控制，不删除已保存的偏好。" />
                                 </StackPanel>
-                                <ToggleSwitch Grid.Column="1" MinWidth="0" OnContent="" OffContent="" AutomationProperties.Name="启用 Skydive（实验性）"
+                                <ToggleSwitch x:Name="SkyEnabledSwitch" Grid.Column="1" MinWidth="0" OnContent="" OffContent="" AutomationProperties.Name="启用 Skydive（实验性）"
                                               IsOn="{x:Bind VM.SkySettings.Enabled, Mode=OneWay}" Toggled="OnSkydiveEnabledToggled" />
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
@@ -1184,11 +1207,22 @@
                             </Grid>
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
 
+                            <TextBlock x:Name="HostAccessState" TextWrapping="Wrap" />
+                            <StackPanel Spacing="4">
+                                <Button Content="管理长期计划授权" Click="OnPlanApprovals" />
+                                <TextBlock Text="默认关闭。仅在正常重启后台后恢复勾选的自动计划。查看生效范围、重新选择或撤销请点上方按钮。" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="管理本次后台授权" Click="OnHostPermissions" />
+                                <Button Content="查看操作记录" Click="OnOperationHistory" />
+                                <Button x:Name="McpRevokeWrite" Content="撤销 MCP 写权限" Click="OnMcpRevokeWrite" />
+                                <Button x:Name="McpLimitAccess" Content="限时访问" Click="OnMcpLimit" />
+                            </StackPanel>
                             <Grid x:Name="McpSettingRow" Style="{StaticResource YomoriSettingRowStyle}">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="本机 AI 接入（MCP）" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip ShowOnHover="True" Title="本机 AI 接入（MCP）" Body="开启后，本机 AI 客户端可直接查看画面（含显存直连）、发送键鼠输入、管理脚本、修改配置并运行任务。默认免令牌直连本机回环；如需额外校验，请设置环境变量 YOMORI_MCP_TOKEN 并重启 Yomori。端口范围 1024–65535，点入后可直接输入或用滚轮微调。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="本机 AI 接入（MCP）" Body="仅允许本机回环访问。启用前确认本次权限并设置临时令牌。可单独撤销写入、限时访问或关闭本次接入。" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <Button x:Name="McpCopyEndpointButton" Content="复制地址" Click="OnCopyMcpEndpoint" />
@@ -1201,9 +1235,10 @@
                             <Border Style="{StaticResource YomoriRowDividerStyle}" />
                             <Grid Style="{StaticResource YomoriSettingRowStyle}" ColumnSpacing="12">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                     <TextBlock Text="指定窗口连续视频流" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                    <yc:HelpTip ShowOnHover="True" Title="指定窗口连续视频流" Body="本机 MCP 客户端首次取帧后，长按和拖动期间也能持续查看窗口。订阅会增加 GPU 和显存占用，切换后请重新开流。帧率上限为 1–60 FPS，点入后可直接输入或用滚轮微调。" />
+                                    <yc:HelpTip ShowOnHover="True" Title="允许 MCP 申请窗口视频" Body="默认关闭。开启后，已认证的本机客户端可申请只读共享。每次仍需在单路直传画面核对前台窗口、读者进程和确认码。对方可保存画面。帧率上限为 1–60 FPS。" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                                     <TextBlock Text="帧率上限" VerticalAlignment="Center" />
@@ -1212,6 +1247,8 @@
                                     <ToggleSwitch x:Name="WindowVideoSwitch" AutomationProperties.Name="指定窗口连续视频流" MinWidth="0"
                                                   OnContent="" OffContent="" Toggled="OnWindowVideoToggled" />
                                 </StackPanel>
+                                <TextBlock Grid.Row="1" Grid.ColumnSpan="2" TextWrapping="Wrap" FontSize="12"
+                                           Text="开启仅允许申请。每次须在本机确认，从申请起最多共享 30 秒。关闭或更改帧率会撤销当前申请和共享。" />
                             </Grid>
                             <Border x:Name="McpSettingDivider" Style="{StaticResource YomoriRowDividerStyle}" />
 

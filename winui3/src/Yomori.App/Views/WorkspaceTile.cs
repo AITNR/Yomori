@@ -13,6 +13,28 @@ internal sealed class WorkspaceTile
     private readonly Guid _lease = Guid.NewGuid();
     private readonly bool _observer;
     private readonly HostClient _client;
+    private readonly Func<bool>? _current;
+    private Task<Reply> ExchangeAsync(Command request, Guid epoch, CancellationToken ct = default)
+    {
+        if (epoch != Epoch || _current?.Invoke() == false) throw new InvalidOperationException("后台连接已变化。");
+        return _client.SendAsync(request, Epoch, ct);
+    }
+    internal bool Failed => _failed;
+    internal bool Released { get; private set; } = true;
+    internal bool RendererReleased { get; private set; } = true;
+    internal Command ReleaseCheck => Intent("surface-released");
+    internal long Frames => _capture?.PresentedFrames ?? _frames;
+    internal bool HasPicture => !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
+        (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
+    internal static string SurfaceLabel(SurfaceView surface) => surface.Error ?? (surface.State switch
+    {
+        "starting" => "正在启动", "ready" => "已准备，等待确认连接", "authorizing" => "正在核对凭据",
+        "waiting-frame" => "等待 AVC444 直显首帧", "presenting" => "AVC444 GPU 已呈现",
+        "connecting" => "正在连接", "connected" when surface.Mode == "direct_gpu" => "基础连接已建立",
+        "connected" when surface.Mode == "embedded" => "已连接，等待查看",
+        "connected" => surface.LoggedIn ? "已登录" : "已连接，等待登录确认",
+        "closing" => "正在断开", "disconnected" => "已断开", _ => "连接状态待核实"
+    });
     private readonly SurfaceView _target;
     private readonly TextBlock _status = new() { Margin = new Thickness(10), TextWrapping = TextWrapping.Wrap };
     private readonly SwapChainPanel _panel = new();
@@ -20,6 +42,7 @@ internal sealed class WorkspaceTile
     private MstscaxCaptureSession? _capture;
     private bool _busy, _mounted, _closed, _failed;
     private long _source;
+    internal nint CaptureSource => (nint)_source;
     private readonly DispatcherTimer _present = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private RdpD3DRenderer? _renderer;
     private Guid _binding;
@@ -108,15 +131,17 @@ internal sealed class WorkspaceTile
     internal Grid Body { get; } = new();
     internal SurfaceView Target => _target;
     internal SwapChainPanel Picture => _panel;
-    internal bool CanInput => !_observer && !_closed && !_failed && _mounted && _panel.IsLoaded && _panel.Visibility == Visibility.Visible &&
-        (_target.Mode == "direct_gpu" ? _verified : _capture?.PresentedFrames > 0);
+    internal bool CanInput => !_observer && HasPicture && _current?.Invoke() != false;
     internal Guid LiveBinding => CanInput && _target.Mode == "direct_gpu" ? _binding : Guid.Empty;
+    internal Command LocalSkyViewer(long window, string version, long revision) =>
+        Intent("sky-local") with { ViewerWindow = window, Version = version, Revision = revision,
+            Scope = "list", Name = Guid.NewGuid().ToString("N") };
     internal async Task RevokeLiveAsync(long window, Guid review, Guid originalBinding)
     {
         // A remount must not suppress or redirect the stop for the original review.
         var command = Intent("sky-review") with { Enabled = false, ViewerWindow = window,
             Target = review.ToString("N"), Binding = originalBinding };
-        var reply = await _client.SendAsync(command, Epoch);
+        var reply = await ExchangeAsync(command, Epoch);
         if (reply.Error != null) throw new InvalidOperationException("停止请求未获确认。");
     }
     internal async Task<SkyInspection> PrepareLiveAsync(long window, string version, bool offer, bool desktop, CancellationToken ct)
@@ -124,7 +149,7 @@ internal sealed class WorkspaceTile
         if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("请等待单路直传画面就绪。");
         var command = Intent("sky-live-prepare") with { Enabled = true, Name = offer ? "offer" : null, ViewerWindow = window,
             Scope = desktop ? "desktop" : null, Version = version };
-        var reply = await _client.SendAsync(command, Epoch, ct);
+        var reply = await ExchangeAsync(command, Epoch, ct);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
         if (!CanInput || command.Binding != _binding || reply.Sky is not { Review: Guid review } view || review == Guid.Empty ||
             view.ReaderPid != Environment.ProcessId)
@@ -138,7 +163,7 @@ internal sealed class WorkspaceTile
         var command = Intent("sky-live-instruction") with { ViewerWindow = window, Target = ticket.ToString("N"),
             Child = op?.ToString("N"), Name = op == null ? "preview" : ack == null ? "take" : "ack",
             FromChannel = ack?.ToString("N"), Enabled = sent };
-        var reply = await _client.SendAsync(command, Epoch, ct);
+        var reply = await ExchangeAsync(command, Epoch, ct);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
         if (!CanInput || command.Binding != _binding) throw new OperationCanceledException();
         return reply.Instruction;
@@ -151,7 +176,7 @@ internal sealed class WorkspaceTile
             throw new InvalidOperationException("请重新核对本机实时会话。");
         var command = Intent("sky-live-open") with { Enabled = true, Name = WorkspaceLiveApproval.Confirmation(mode), ViewerWindow = window,
             Version = version, Target = ticket.ToString("N"), Child = instruction?.Operation.ToString("N") };
-        var reply = await _client.SendAsync(command, Epoch, ct);
+        var reply = await ExchangeAsync(command, Epoch, ct);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
         if (!CanInput || command.Binding != _binding || reply.LivePipe is not { } live || live.Channel != _target.Channel ||
             live.Width != view.Width || live.Height != view.Height || live.AdapterLuid != _renderer?.AdapterLuid)
@@ -168,7 +193,7 @@ internal sealed class WorkspaceTile
         {
             ct.ThrowIfCancellationRequested();
             if (!Current()) throw new OperationCanceledException();
-            var reply = await _client.SendAsync(basis with { Operation = operation, LiveControl = payload }, Epoch, ct);
+            var reply = await ExchangeAsync(basis with { Operation = operation, LiveControl = payload }, Epoch, ct);
             if (!Current()) throw new OperationCanceledException();
             if (reply.Error != null || reply.LiveResult is not { } result || result.OperationId != operation)
                 throw new InvalidDataException("键鼠请求回执缺失或不匹配。");
@@ -179,7 +204,7 @@ internal sealed class WorkspaceTile
     {
         if (!CanInput || _target.Mode != "direct_gpu") throw new InvalidOperationException("请等待直传画面就绪。");
         var binding = _binding;
-        var reply = await _client.SendAsync(Intent("sky-inspect") with { Enabled = true, ViewerWindow = window }, Epoch);
+        var reply = await ExchangeAsync(Intent("sky-inspect") with { Enabled = true, ViewerWindow = window }, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + error.Action);
         if (!CanInput || binding != _binding || reply.Sky == null) throw new InvalidOperationException("目标已变化，请重新检查。");
         return reply.Sky;
@@ -187,7 +212,7 @@ internal sealed class WorkspaceTile
     internal async Task<string> SkyProgressAsync(long window, Guid code)
     {
         var command = Intent("sky-progress") with { ViewerWindow = window, Target = code.ToString("N") };
-        var reply = await _client.SendAsync(command, Epoch);
+        var reply = await ExchangeAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message);
         return reply.ObjectId ?? throw new InvalidOperationException("核对状态未知。");
     }
@@ -197,7 +222,7 @@ internal sealed class WorkspaceTile
         // original viewer, instance, lease, binding, channel and review code.
         if ((approved && !CanInput) || _target.Mode != "direct_gpu") throw new InvalidOperationException("直传画面已变化。");
         var command = Intent("sky-review") with { Enabled = approved, Name = approved && readerPid > 0 ? $"confirm-video-{readerPid}" : approved && navigation != null ? ReviewedPointer.Confirmation(navigation) : approved && frames ? "confirm-five-previews" : approved && preview ? "confirm-window-preview" : null, ViewerWindow = window, Target = code.ToString("N") };
-        var reply = await _client.SendAsync(command, Epoch);
+        var reply = await ExchangeAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message);
     }
     internal async Task<string> ClaimAsync(long window, bool relative)
@@ -206,7 +231,7 @@ internal sealed class WorkspaceTile
         var command = new Command("manual-input", Guid.NewGuid(), Enabled: true, Channel: _target.Channel,
             Instance: _target.Instance, Lease: _lease, Binding: _binding,
             Gesture: new(window, Environment.TickCount64, relative ? "claim-relative" : "claim", 0, 0));
-        var reply = await _client.SendAsync(command, Epoch);
+        var reply = await ExchangeAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
         return reply.ObjectId ?? throw new InvalidOperationException("未取得输入授权。");
     }
@@ -214,26 +239,28 @@ internal sealed class WorkspaceTile
     {
         try
         {
-            await _client.SendAsync(new("release-manual", Target: token, Instance: _target.Instance,
+            var response = await ExchangeAsync(new("release-manual", Target: token, Instance: _target.Instance,
                 Lease: _lease, Binding: _binding), Epoch);
+            if (response.Error != null) throw new InvalidOperationException(response.Error.Message);
         }
-        catch (Exception error) { FailureLog.Write("workspace.control-release", error, localOnly: true); }
+        catch (Exception error) { FailureLog.Write("workspace.control-release", error, localOnly: true); if (_current != null) throw; }
     }
     internal async Task SendAsync(string token, Guid operation, ManualGesture gesture, int? sequence = null)
     {
         if (!CanInput) throw new InvalidOperationException("当前窗口还没有可操作的画面。");
         var command = new Command("manual-input", operation, Target: token, Enabled: true, Channel: _target.Channel,
             Instance: _target.Instance, Lease: _lease, Binding: _binding, Gesture: gesture, Index: sequence);
-        var reply = await _client.SendAsync(command, Epoch);
+        var reply = await ExchangeAsync(command, Epoch);
         if (reply.Error is { } error) throw new InvalidOperationException(error.Message + " " + error.Action);
     }
     private readonly Grid _viewport = new();
     private double _ratio = 16d / 9;
     private Task _renewing = Task.CompletedTask;
     private Task _releasing = Task.CompletedTask;
-    internal WorkspaceTile(HostClient client, Guid epoch, SurfaceView target, bool multi)
+    internal WorkspaceTile(HostClient client, Guid epoch, SurfaceView target, bool multi, Func<bool>? current = null)
     {
         _client = client;
+        _current = current;
         Epoch = epoch;
         _target = target;
         _observer = multi && target.Mode is "mstscax_capture" or "embedded";
@@ -360,23 +387,33 @@ internal sealed class WorkspaceTile
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var response = await _client.SendAsync(Intent("surface-unmount"), Epoch, timeout.Token);
-            if (response.Error != null) throw new InvalidOperationException(response.Error.Message);
-            if (response.Gpu != null && _binding != Guid.Empty)
+            var response = await ExchangeAsync(Intent("surface-unmount"), Epoch, timeout.Token);
+            if (response.Error != null || response.Surface is not { } detached || detached.Instance != _target.Instance ||
+                detached.Pid != _target.Pid || detached.Channel != _target.Channel || detached.Mode != _target.Mode)
+                throw new InvalidOperationException("解绑目标已变化。");
+            if (response.Gpu != null && _binding != Guid.Empty && response.Gpu.Binding != _binding)
+                throw new InvalidOperationException("纹理绑定已变化。");
+            if (response.Gpu is { } retiring && _binding == Guid.Empty) _binding = retiring.Binding;
+            if (_target.Mode == "direct_gpu" && _binding != Guid.Empty)
             {
                 do
                 {
                     await Task.Delay(120, timeout.Token);
-                    response = await _client.SendAsync(Intent("surface-released"), Epoch, timeout.Token);
+                    response = await ExchangeAsync(Intent("surface-released"), Epoch, timeout.Token);
                 } while (response.ObjectId == "retiring");
-                if (response.ObjectId != "released") throw new InvalidOperationException("未确认显存发布器释放。");
+                if (response.Error != null || response.ObjectId != "released") throw new InvalidOperationException("未确认显存发布器释放。");
             }
+            Released = true;
         }
         catch (Exception error) { FailureLog.Write("workspace.release-display", error, localOnly: true); }
         finally
         {
             _renderer?.Dispose();
-            if (_renderer is { ReleaseSucceeded: false }) FailureLog.Write("workspace.renderer-release", correlation: _binding.ToString("N"), localOnly: true);
+            if (_renderer is { ReleaseSucceeded: false })
+            {
+                RendererReleased = Released = false;
+                FailureLog.Write("workspace.renderer-release", correlation: _binding.ToString("N"), localOnly: true);
+            }
             _renderer = null;
         }
     }
@@ -387,12 +424,16 @@ internal sealed class WorkspaceTile
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-            var response = await _client.SendAsync(Intent(_mounted ? "surface-renew" : "surface-mount"), Epoch, deadline.Token);
-            if (response.Error != null || response.Surface is not { } view || view.Pid != _target.Pid || view.Instance != _target.Instance)
+            Released = false;
+            var response = await ExchangeAsync(Intent(_mounted ? "surface-renew" : "surface-mount"), Epoch, deadline.Token);
+            if (!_mounted && response.Error is { MayHaveApplied: false }) Released = true;
+            if (response.Error != null || response.Position.Epoch != Epoch || _current?.Invoke() == false ||
+                response.Surface is not { Mounted: true } view || view.Pid != _target.Pid || view.Instance != _target.Instance ||
+                view.Channel != _target.Channel || view.Mode != _target.Mode)
                 throw new InvalidOperationException(response.Error?.Message ?? "图形进程已改变。");
             _mounted = true;
             if (_closed || _failed) { await ReleaseAsync(); return; }
-            var label = view.Channel + " · " + WorkspaceWindow.SurfaceLabel(view);
+            var label = view.Channel + " · " + SurfaceLabel(view);
             if (view.Error != null || view.State == "closing") throw new InvalidOperationException(label);
             if (_target.Mode == "direct_gpu")
             {
@@ -408,7 +449,7 @@ internal sealed class WorkspaceTile
             }
             if (_target.Mode == "mstscax")
             {
-                _status.Text = label + "。请在原生远程桌面窗口中操作。关闭此管理窗口可隐藏画面并保留连接。";
+                _status.Text = label + "。请在原生远程桌面窗口中操作，离开画面页时隐藏并保留连接。";
                 return;
             }
             if (view.Capture is not long handle || handle == 0)

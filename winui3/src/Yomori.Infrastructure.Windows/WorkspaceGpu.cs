@@ -15,6 +15,7 @@ public sealed class WorkspaceGpu : IDisposable
     private volatile GpuView _view;
     private long _adapter;
     public long ActiveAdapter => !Retiring && View.Phase == "stream" ? _adapter : 0;
+    public bool OwnsGeneration(string generation) => !Retiring && _generation == generation && _current();
     private Task? _monitor;
     public Guid Lease { get; }
     public string Channel { get; }

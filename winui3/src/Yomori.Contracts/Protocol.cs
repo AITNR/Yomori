@@ -7,8 +7,8 @@ public static class Protocol
     public static readonly string[] Capabilities = ["snapshot", "changes", "calendar-v2", "local-exe", "history", "settings", "notices", "shutdown", "recovery", "undo", "import-v2", "agent-v1", "mstsc", "calendar-rules", "parallel-queues", "workspace-config", "steps", "activity", "ax-host", "embedded-host", "gpu-view", "run-notices", "script-logs", "packages", "workspace-policy", "history-findings", "manual-gesture", "script-arguments", "stats-page", "workspace-wizard", "slot-order", "calendar-copy", "dual-view", "pointer-hold", "channel-settings", "paired-build", "auto-exit", "keyboard-hold", "channel-target", "revoke-mcp", "today-edit", "manual-grant", "queue-preflight", "stop-script", "relative-motion", "agent-shots", "update-download", "desktop-prompt", "surface-prompt", "agent-repair", "launcher-monitor", "local-replay", "startup-rights", "sky-inspection", "sky-target-review", "sky-observe", "picture-progress", "agent-replay", "task-archive", "wait-keep-game", "background-picture", "task-picture", "remove-watchdog", "sky-progress", "task-game", "agent-game", "task-stall", "sky-preview", "sky-navigation", "replace-monitor", "create-entry", "sky-sequence", "sky-live-control"];
 }
 
-public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null);
-public sealed record Welcome(Guid Workspace, int Major, int Minor, Guid Epoch, int Pid, string[] Capabilities, string? Error, string? Build = null);
+public sealed record Hello(Guid Workspace, int Major, int Minor, string[] Required, string? Build = null, string Role = "control");
+public sealed record Welcome(Guid Workspace, int Major, int Minor, Guid Epoch, int Pid, string[] Capabilities, string? Error, string? Build = null, string Role = "control");
 public sealed record Cursor(Guid Epoch, long Sequence);
 public sealed record TaskPaths(string? Program, string? Log, bool Changed);
 public sealed record ArgumentView(string Program, string Text, bool Approved, Guid? Confirmation = null);
@@ -48,10 +48,11 @@ public sealed record ControlLiveResult(Guid OperationId, string Delivery, bool R
 {
     public override string ToString() => OperationId == Guid.Empty ? "ControlLiveResult" : $"ControlLiveResult operation={OperationId:N}";
 }
-public sealed record AgentInspection(string Channel, string Payload, string Logon, string Readiness, Guid? Confirmation = null, string? RepairTarget = null);
+public sealed record AgentInspection(string Channel, string Payload, string Logon, string Readiness, Guid? Confirmation = null, string? RepairTarget = null,
+    bool? DeploymentVerified = null, string? ListenerId = null);
 public sealed record AgentInfo(string Channel, bool Online, string Readiness = "unknown", string? FinishGeneration = null, string? FinishTarget = null, string? CleanupGeneration = null, string? CleanupTarget = null);
 public sealed record ChannelRun(string Channel, string? Claim, string? CommandId, string? Generation, string State,
-    int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null);
+    int? ExitCode = null, string? Reason = null, DateTimeOffset? Finished = null, bool CanPause = false, bool CanResume = false);
 public sealed record ProfileChannel(string Id, string Name, bool Enabled, string Credential, string? Host = null,
     string? Account = null, int Width = 0, int Height = 0, bool InputLocked = false, int AgentPort = 0);
 public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Width, uint Height,
@@ -59,13 +60,14 @@ public sealed record GpuView(Guid Binding, string Texture, string Sid, uint Widt
 public sealed record ManualGesture(long Window, long Issued, string Kind, double X, double Y, int Key = 0);
 public sealed record PictureProgress(ulong Sequence, long SampleMs, long ObservedMs, int StableTiles);
 public sealed record SurfaceView(Guid Instance, string Channel, string Mode, string State, int Pid,
-    long? Capture, bool Mounted, bool LoggedIn, string? Error, int Viewers = 0, bool PictureQuiet = false, bool BackgroundPicture = false, bool PictureFresh = false, Guid Observation = default);
+    long? Capture, bool Mounted, bool LoggedIn, string? Error, int Viewers = 0, bool PictureQuiet = false, bool BackgroundPicture = false, bool PictureFresh = false, Guid Observation = default, bool Muted = false);
 public sealed record WorkspacePolicy(string Startup, bool WizardPending, bool? UploadChoice, bool UploadActive,
     string Mcp, int HostPid, DateTimeOffset Started, int Pending, int Viewers, bool AgentEnabled, bool DesktopEnabled, DateTimeOffset? McpUntil = null,
     bool Replay = false, bool AgentRepair = false, bool AutoConnect = false, bool SessionFinish = false, bool Shots = false, bool AgentReplay = false);
 public sealed record OperationInfo(Guid Id, string Method, string State, string? Batch, string? Error);
 public sealed record ProfileView(string Version, string Theme, bool Local, bool ChannelNotices, bool Migrated,
-    ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false, WorkspacePolicy? Policy = null, bool AnalyzeHistory = false, bool AutoExit = false, SkyPreferences? Sky = null);
+    ProfileChannel[] Channels, bool TaskNotices = false, bool LogModel = false, bool ModelInstalled = false, string UpdateChannel = "stable", bool ScriptMirror = false, WorkspacePolicy? Policy = null, bool AnalyzeHistory = false, bool AutoExit = false, SkyPreferences? Sky = null,
+    WindowPreferences? Window = null, UiPreferences? Preferences = null);
 public sealed record SkyPreferences(bool Enabled, bool Control, bool External, bool Voice, string DeviceHash, string Model, string Effort);
 public sealed record CatalogItem(string Id, string Name, string Game, bool Download, bool Mirror, string[] Entries);
 public sealed record PackageView(Guid Operation, string? Project, string Phase, string Message, string? Version = null,
@@ -73,13 +75,16 @@ public sealed record PackageView(Guid Operation, string? Project, string Phase, 
 public sealed record RemovalView(string Version, long Revision, string Id, string Name, int References, int EnabledToday,
     string[] Targets);
 public sealed record Settings(long Revision, bool Notifications);
-public sealed record Notice(string Id, string Title, string Message, bool Read, string? Batch = null);
+public sealed record Notice(string Id, string Title, string Message, bool Read, string? Batch = null,
+    DateTimeOffset? CreatedAt = null, string? Kind = null);
 public sealed record RunInfo(Guid Operation, string Batch, string Slot, string State, DateTimeOffset Started,
     DateTimeOffset? Finished = null, int? ExitCode = null, string? Reason = null, string? Claim = null, string Channel = "", string? CommandId = null, string? Generation = null, ChannelRun[]? Channels = null);
 public sealed record Snapshot(Cursor Position, long Revision, bool Automatic, Settings Settings,
     TaskInfo[] Tasks, SlotInfo[] Today, RunInfo? Active, RunInfo? Latest, int Unread, bool Maintenance, string? Warning,
     Guid? Unresolved = null, bool CanRunLocal = false, bool? TrayInstalled = null, Guid? LastEdit = null, string? AgentChannel = null, bool AgentOnline = false,
-    DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false, string? AutoExitBatch = null, string? TodayScope = null, ArchivedTask[]? Archived = null);
+    DesktopView? Desktop = null, AgentInfo[]? Agents = null, string? TodayKey = null, ProfileView? Profile = null, SurfaceView[]? Surfaces = null, bool AllowGraphics = false, PackageView? Package = null, bool AllowInput = false, string? AutoExitBatch = null, string? TodayScope = null, ArchivedTask[]? Archived = null,
+    string? ShutdownBatch = null, int ShutdownSeconds = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ScriptAdaptationState? Adaptations = null);
 public sealed record DesktopView(string Host, int Port, string User, int Width, int Height, int? Pid, long? Created);
 public sealed record ImportPreview(string Digest, int Tasks, int Slots, string[] Channels, string Version);
 public sealed record Change(long Sequence, string Kind, string? Id);
@@ -100,7 +105,9 @@ public sealed record Command(string Method, Guid Operation = default, long Revis
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? ViewerWindow = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] PictureProgress? Picture = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ControlLiveRequest? LiveControl = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? MirrorCredential = null)
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? MirrorCredential = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] TaskEditorChange? TaskEdit = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelAction? ChannelAction = null)
 {
     public override string ToString() => Operation == Guid.Empty ? "Command" : $"Command operation={Operation:N}";
 }
@@ -108,4 +115,10 @@ public sealed record Request(Guid Id, Guid Epoch, Command Command);
 public sealed record Reply(Guid Id, Cursor Position, Fault? Error = null, Snapshot? Snapshot = null,
     Change[]? Changes = null, RunInfo? Run = null, RunInfo[]? History = null, Notice[]? Notices = null,
     string? ObjectId = null, long? Revision = null, string[]? Scripts = null, bool More = false, ImportPreview? Preview = null, CalendarView? Calendar = null, RemovalView? Removal = null,
-    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null, SkyInspection? Sky = null, SkyLivePipe? LivePipe = null, SkyInstruction? Instruction = null, ControlLiveResult? LiveResult = null);
+    ActivityInfo[]? Activity = null, ChannelTotals[]? Totals = null, SurfaceView? Surface = null, GpuView? Gpu = null, ScriptLine[]? Lines = null, CatalogItem[]? Catalog = null, PackageView? Package = null, OperationInfo[]? Operations = null, FindingView? Findings = null, ArgumentView? Arguments = null, QueueCheck[]? Checks = null, ShotInfo[]? Shots = null, byte[]? ImageChunk = null, AgentInspection? Inspection = null, TaskPaths? Paths = null, SkyInspection? Sky = null, SkyLivePipe? LivePipe = null, SkyInstruction? Instruction = null, ControlLiveResult? LiveResult = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] TaskEditorChunk? TaskEditor = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ChannelDetails? ChannelDetails = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? SkyProfilesChunk = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] SkyLocalResult? SkyLocal = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] LegacyStatsPage? LegacyStats = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] ScriptAdaptationPart? AdaptationPart = null);
