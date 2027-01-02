@@ -12,6 +12,17 @@ try
     if (args is ["--web", var workspace, var epoch, var parent, "space and trailing\\"])
         await CheckWebAsync(Guid.Parse(workspace), Guid.Parse(epoch), int.Parse(parent), deadline.Token);
     else if (args is ["--bridge"]) await CheckBridgeAsync(deadline.Token);
+    else if (args is ["--check-runner"])
+    {
+        // Keep the real elevated-token negative case separate from the ordinary-user fixture.
+        using var identity = WindowsIdentity.GetCurrent();
+        Check(new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator), "expected-admin-runner");
+        try { LocalPipe.RequireOrdinaryWebProcess(); Check(false, "admin-web"); }
+        catch (UnauthorizedAccessException error) when (error.Message == "web-integrity")
+        {
+            Console.WriteLine("PASS elevated runner rejected as Web");
+        }
+    }
     else if (args.Length == 0)
     {
         Check(LocalPipe.AllowsWebToken(false, "S-1-16-8192", 0, 0), "allow-normal-web");

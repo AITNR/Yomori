@@ -32,13 +32,16 @@ internal static partial class Checks
 
         // Playwright intercepts the browser socket. Only raw text from that socket goes
         // to TestServer. The fixture cookie lives in this process and never reaches Python.
-        using var driver = Process.Start(new ProcessStartInfo("py.exe")
+        var python = Environment.GetEnvironmentVariable("YOMORI_WEB_TEST_PYTHON");
+        var start = new ProcessStartInfo(python ?? "py.exe")
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
-            ArgumentList = { "-3.13", "-X", "utf8", "-B", "check_browser.py", run.Scenario }
-        }) ?? throw new InvalidOperationException();
+            ArgumentList = { "-X", "utf8", "-B", "check_browser.py", run.Scenario }
+        };
+        if (python is null) start.ArgumentList.Insert(0, "-3.13");
+        using var driver = Process.Start(start) ?? throw new InvalidOperationException();
         driver.BeginErrorReadLine(); // Never forward raw browser or Playwright diagnostics.
         WebSocket? socket = null;
         Guid operation = default;

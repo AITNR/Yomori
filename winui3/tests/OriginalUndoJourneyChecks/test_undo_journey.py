@@ -150,7 +150,7 @@ class ReceiptChecks(unittest.TestCase):
 
     def test_reject_stale_input_or_output_and_duplicate_keys(self):
         with tempfile.TemporaryDirectory() as folder:
-            scratch = Path(folder) / 'scratch'
+            scratch = Path(folder).resolve() / 'scratch'
             scratch.mkdir()
             source = scratch / 'undo-counts.json'
             target = scratch.parent / 'original-undo.json'

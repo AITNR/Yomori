@@ -44,6 +44,19 @@ runs:
           'WebBridgeChecks', 'WebIdentityChecks', 'WebApiChecks'
         )
         foreach ($project in $projects) {
+          # Hosted administrators need not have a linked ordinary UAC token. Keep
+          # the build under the runner and run the complete IPC fixture as a user.
+          if ($project -in 'WebObservationPipeChecks', 'WebInputEndToEndChecks', 'WebIdentityChecks') {
+            $bin = Join-Path $env:RUNNER_TEMP "$project-$([guid]::NewGuid())"
+            dotnet build "winui3/tests/$project" -c Release -o $bin
+            if ($LASTEXITCODE) { throw "$project 构建失败" }
+            if ($project -eq 'WebIdentityChecks') {
+              & "$bin/$project.exe" --check-runner
+              if ($LASTEXITCODE) { throw 'Web 管理员权限拒绝测试失败' }
+            }
+            & ./.github/actions/remote-web-checks/Invoke-WebFixture.ps1 -Image "$bin/$project.exe"
+            continue
+          }
           dotnet run --project "winui3/tests/$project" -c Release
           if ($LASTEXITCODE) { throw "$project 失败" }
           if ($project -eq 'LanChecks') {
@@ -65,6 +78,8 @@ runs:
         if ($LASTEXITCODE) { throw '媒体浏览器离线诊断检查失败' }
     - name: 使用 Chromium 离线检查生产页面、真实路由和 PWA 可安装性
       shell: pwsh
+      env:
+        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/web-check-chromium
       run: |
         # 常规联调用无头组件，PWA 可安装性检查另需完整 Chromium。
         python -m playwright install chromium
@@ -78,8 +93,9 @@ runs:
         if ($LASTEXITCODE) { throw '远程 Web PWA 可安装性检查失败' }
         python -X utf8 -B winui3/tests/check_remote_web_tasks_integration.py --dist "$env:YOMORI_WEB_DIST"
         if ($LASTEXITCODE) { throw '远程 Web 授权任务与 TestServer 联调失败' }
-    # Web.cs 通过 py.exe -3.13 启动浏览器驱动，后续打包仍使用调用方的 Python。
+    # 夹具账户与构建账户的 Python 注册信息不同，传递解释器绝对路径。
     - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      id: browser-python
       with:
         python-version: '3.13'
         update-environment: false
@@ -88,9 +104,11 @@ runs:
       env:
         TEMP: ${{ runner.temp }}
         TMP: ${{ runner.temp }}
+        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/web-check-chromium
+        YOMORI_WEB_TEST_PYTHON: ${{ steps.browser-python.outputs.python-path }}
       run: |
         # 与上一步共用 Chromium。测试程序集与 WebInputEndToEndChecks 同名，必须由专用脚本隔离输出。
-        py.exe -3.13 -m pip install --disable-pip-version-check playwright==1.56.0
+        & $env:YOMORI_WEB_TEST_PYTHON -m pip install --disable-pip-version-check playwright==1.56.0
         if ($LASTEXITCODE) { throw 'Python 3.13 浏览器驱动准备失败' }
         pwsh -NoProfile -NonInteractive -File winui3/tests/WebInputBrowserChecks/run.ps1 | Tee-Object -Variable browserChecks
         if ($LASTEXITCODE) { throw '浏览器输入联调失败' }
@@ -99,6 +117,8 @@ runs:
         }
     - name: 验证双端推送、慢端重新同步和单端撤权
       shell: pwsh
+      env:
+        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/web-check-chromium
       run: |
         # 该工程复用 WebApiChecks 程序集名，专用脚本将前端和 TestServer 输出放到同一份独立归档。
         pwsh -NoProfile -NonInteractive -File winui3/tests/WebDualBrowserChecks/run.ps1 | Tee-Object -Variable dualChecks

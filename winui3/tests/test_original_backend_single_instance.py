@@ -165,6 +165,60 @@ class BackendSingleInstance(unittest.TestCase):
         self.assertTrue(self.maintenance)
         self.assertIsNone(self.owner)
 
+    def prompt_client(self, replies):
+        # Exercise the real CLI result checks without starting Control or a Host.
+        requests = []
+
+        def run(command, *, input, **kwargs):
+            method = json.loads(input)["Method"]
+            requests.append((method, command[3:]))
+            if method == "snapshot":
+                body = dict(Error=None, Snapshot=dict(Active=None))
+            elif method == "prepare-shutdown":
+                code, error = next(replies)
+                return SimpleNamespace(returncode=code, stdout=json.dumps(dict(Error=error)))
+            else:
+                self.assertEqual(method, "shutdown")
+                body = dict(Error=None)
+            return SimpleNamespace(returncode=0, stdout=json.dumps(body))
+
+        self.env["subprocess"] = SimpleNamespace(run=run, PIPE=-1)
+        self.owner.wait.side_effect = None
+        self.owner.wait.return_value = 0
+        exec(ast.get_source_segment(DRIVER, next(f for f in TREE.body if isinstance(f, ast.FunctionDef)
+                                                 and f.name == "call")), self.env)
+        return requests
+
+    def test_close_after_prompt_waits_for_expiry_on_the_same_host(self):
+        busy = dict(Code="busy", Stage="admission", MayHaveApplied=False)
+        requests = self.prompt_client(iter([(3, busy)] * 30 + [(0, None)]))
+        self.env["close"](prompt_epoch="original")
+        self.assertEqual(requests, [("snapshot", [])] + [("prepare-shutdown", ["original"])] * 31 +
+                         [("shutdown", ["original"])])
+        self.owner.wait.assert_called_once_with(10)
+
+    def test_prompt_close_does_not_repeat_unknown_or_unrelated_failures(self):
+        busy = dict(Code="busy", Stage="admission", MayHaveApplied=False)
+        for result in ((3, dict(busy, Stage="desktop")), (3, dict(busy, MayHaveApplied=True)),
+                       (3, dict(busy, Code="stale")), (5, None), (0, busy), (3, None)):
+            with self.subTest(result=result):
+                requests = self.prompt_client(iter([result]))
+                with self.assertRaises(AssertionError):
+                    self.env["close"](prompt_epoch="original")
+                self.assertEqual(len(requests), 2)
+                self.owner.wait.assert_not_called()
+
+    def test_prompt_close_times_out_and_normal_close_never_retries(self):
+        busy = dict(Code="busy", Stage="admission", MayHaveApplied=False)
+        requests = self.prompt_client(iter([(3, busy)] * 70))
+        with self.assertRaises(AssertionError):
+            self.env["close"]()
+        self.assertEqual(len(requests), 2)
+        with self.assertRaisesRegex(AssertionError, "after expiry"):
+            self.env["close"](prompt_epoch="original")
+        self.assertNotIn("shutdown", [method for method, _ in requests])
+        self.owner.wait.assert_not_called()
+
     def test_serial_wall_clock_precedence_across_midnight(self):
         doc = self.env["unattended_rules"]("task")
         self.assertEqual(doc["Library"], [{"Id": "daily"}])

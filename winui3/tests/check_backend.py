@@ -144,10 +144,11 @@ def call(method, error=None, epoch=None, *, workspace_id=None, redact=False, **f
     result = subprocess.run([str(client), workspace_id or workspace, "request"] + ([epoch] if epoch else []),
                             input=payload, encoding="utf-8", stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE if redact else None, timeout=18)
-    assert result.returncode == (3 if error else 0), (method, result.returncode, None if redact else result.stdout[:700])
+    expected = error if isinstance(error, tuple) else (error,)
+    assert result.returncode in (0, 3), (method, result.returncode, None if redact else result.stdout[:700])
     reply = json.loads(result.stdout)
-    code = (reply["Error"] or {}).get("Code")
-    assert code == error, (method, code if redact else reply)
+    code = None if reply["Error"] is None else reply["Error"]["Code"]
+    assert code in expected and result.returncode == (3 if code else 0), (method, code if redact else reply)
     return reply
 
 
@@ -416,7 +417,7 @@ def count():
     return len(starts.read_text().splitlines()) if starts.exists() else 0
 
 
-def close():
+def close(*, prompt_epoch=None):
     # Wait for the last task to settle. A recovery hold keeps Maintenance true
     # across restarts, so let prepare-shutdown decide whether exit is allowed.
     deadline = time.monotonic() + 15
@@ -426,8 +427,22 @@ def close():
             break
         assert time.monotonic() < deadline, ("prepare-shutdown", "busy")
         time.sleep(.1)
-    call("prepare-shutdown")
-    call("shutdown")
+    if prompt_epoch is None:
+        call("prepare-shutdown")
+        call("shutdown")
+    else:
+        # A one-shot Control owns the prompt. Other PIDs cannot dismiss it.
+        # Allow the 60 s DesktopPrompt lifetime and the Host's next sweep.
+        deadline = time.monotonic() + 65
+        while True:
+            reply = call("prepare-shutdown", epoch=prompt_epoch, error=(None, "busy"))
+            error = reply["Error"]
+            if error is None:
+                break
+            assert error["Stage"] == "admission" and error["MayHaveApplied"] is False, error
+            assert time.monotonic() < deadline, "desktop prompt still blocking shutdown after expiry"
+            time.sleep(2)
+        call("shutdown", epoch=prompt_epoch)
     assert process.wait(10) == 0
 
 
@@ -2235,7 +2250,9 @@ try:
     assert original["Desktop"]["Host"] == "127.0.0.2" and original["Desktop"]["Pid"] is None
     write("open-desktop", 5, Enabled=False, error="denied")
     call("desktop-prompt", Revision=4, error="stale")
-    ticket = call("desktop-prompt", Revision=5)["ObjectId"]
+    desktop_prompt = call("desktop-prompt", Revision=5)
+    ticket = desktop_prompt["ObjectId"]
+    call("prepare-shutdown", epoch=desktop_prompt["Position"]["Epoch"], error="busy")
     # Each Control invocation has its own authenticated PID. Change the target as an
     # independent guard against actually opening mstsc even if peer checks regress.
     target_file.write_text(json.dumps(dict(target, Port=3390)))
@@ -2255,7 +2272,7 @@ try:
     write("delete-slot", 6, Target=slot)
     write("delete-task", 7, Target=task)
     assert not call("snapshot")["Snapshot"]["Tasks"]
-    close()
+    close(prompt_epoch=desktop_prompt["Position"]["Epoch"])
     calendar = "daily_orchestration.v2.json"
     assert len(json.loads((root / calendar).read_text(encoding="utf-8-sig"))["Runs"]) == 3
     # A real parent, two small child executables, a disabled entry and a timed wait.
@@ -2782,7 +2799,9 @@ try:
             write("surface-connect", rev, **params, Instance=str(uuid.uuid4()), error="stale")
             call("surface-prompt", Revision=rev, **dict(params, Version="old"), Instance=str(instance), error="stale")
             if mode == "embedded":
-                token = call("surface-prompt", Revision=rev, **params, Instance=str(instance))["ObjectId"]
+                surface_prompt = call("surface-prompt", Revision=rev, **params, Instance=str(instance))
+                token = surface_prompt["ObjectId"]
+                call("prepare-shutdown", epoch=surface_prompt["Position"]["Epoch"], error="busy")
                 # Never send a real connect to this fixture, even on a regression.
                 write("surface-connect", rev, op=token, **params, Instance=str(uuid.uuid4()), error="stale")
                 assert not (legacy / "operations" / (token + ".json")).exists()
@@ -2843,7 +2862,7 @@ try:
         changed = call("snapshot")["Snapshot"]
         assert not changed["Profile"]["Channels"] and changed["Revision"] == rev + 1
         assert next(s for s in changed["Today"] if s["Id"] == "old-slot")["Channels"] == [""]
-        close()
+        close(prompt_epoch=surface_prompt["Position"]["Epoch"])
         # Recreate a power loss after publishing config but before publishing the calendar.
         folder = next((legacy / "backups" / "channel-removal").glob("*/config.after.json")).parent
         def digest_of(file):
