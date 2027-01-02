@@ -11,6 +11,16 @@ import time
 import tempfile
 import uuid
 
+try:
+    from backend_programs import start_approved_host, start_unapproved_host
+except ModuleNotFoundError as exc:
+    if exc.name != "backend_programs":
+        raise
+    raise SystemExit("Missing backend_programs.py. Run the GitHub Actions verify-host-split backend job.") from None
+
+WORKER = ("HostWorker.exe",)
+STEPS = WORKER + ("FirstStep.exe", "SecondStep.exe")
+CLEANUP = WORKER + ("CleanupLauncher.exe", "CleanupGame.exe")
 soak = sys.argv[1:2] == ["--local-soak"]
 catalog = sys.argv[1:2] == ["--local-catalog"]
 local_replay = soak or catalog or sys.argv[1:2] == ["--local-replay"]
@@ -18,12 +28,20 @@ if not __debug__ or sys.platform != "win32" or (not local_replay and os.getenv("
     raise SystemExit("Full integration requires Windows Actions. Use --local-replay for the isolated failure fixture.")
 
 if local_replay:
-    build = Path(sys.argv[2]).resolve(strict=True)
+    if soak:
+        from prepare_host_soak import copy_soak_inputs, verify_soak
+        build, soak_mode, soak_files, soak_source = verify_soak(sys.argv[2:])
+    else:
+        build = Path(sys.argv[2]).resolve(strict=True)
     scratch = tempfile.TemporaryDirectory(prefix="yomori-replay-check-")
-    package = Path(scratch.name)
-    for role in ("server", "client"):
-        shutil.copytree(build / "backend" / role, package / role)
-    worker = build / "worker"
+    if soak:
+        package, worker = copy_soak_inputs(build, Path(scratch.name), soak_files)
+        print("SOAK_SOURCE", json.dumps(soak_source, sort_keys=True), flush=True)
+    else:
+        package = Path(scratch.name)
+        for role in ("server", "client"):
+            shutil.copytree(build / "backend" / role, package / role)
+        worker = build / "worker"
 else:
     package, worker, agent_program = map(lambda p: Path(p).resolve(), sys.argv[1:])
 server = package / "server" / "Yomori.Host.exe"
@@ -100,7 +118,7 @@ def held_mcp_reads(total):
             conn.close()
 
 
-def boot(allow=True, mcp=None):
+def boot(allow=True, mcp=None, *, programs=None):
     global process
     flags = ["--allow-local"] if allow else []
     env = os.environ.copy()
@@ -109,10 +127,14 @@ def boot(allow=True, mcp=None):
         if mcp == "write":
             flags.append("--allow-mcp-write")
         env.update(YOMORI_WORKSPACE_MCP_PORT=str(mcp_port), YOMORI_WORKSPACE_MCP_TOKEN=mcp_token)
-    process = subprocess.Popen(command + flags, stdout=subprocess.PIPE, encoding="utf-8", env=env)
-    line = process.stdout.readline().strip()
-    print(line, flush=True)
-    assert line.startswith("ready pid="), (line, process.poll())
+    if programs is None:
+        programs = WORKER if allow else ()
+    if programs:
+        process = start_approved_host(command + flags, client=client, workspace_root=base / workspace,
+                                      worker=worker, programs=programs, env=env)
+    else:
+        process = start_unapproved_host(command + flags, env=env)
+    print(f"ready pid={process.pid} workers={len(programs)}", flush=True)
 
 
 def call(method, error=None, epoch=None, *, workspace_id=None, redact=False, **fields):
@@ -277,71 +299,117 @@ def until(read, ok, seconds=12):
         time.sleep(.15)
 
 
-@contextmanager
-def competing_rules():
-    # Run real hosts concurrently at the same wall-clock boundary. None has a UI or a live client at the tick.
-    fixtures = []
+def check_session_exclusion(initial):
+    # A distinct workspace cannot be blocked by the first workspace's .host.lock.
+    other = uuid.uuid4().hex
+    assert other != workspace and not (base / other).exists()
+    assert subprocess.run([str(server), "--workspace", other], timeout=10).returncode == 4
+    assert process.poll() is None and not (base / other).exists()
+    current = call("snapshot")["Snapshot"]
+    assert current["Profile"]["Policy"]["HostPid"] == process.pid and current == initial
+    print("PASS session excludes another workspace, original host still responsive", flush=True)
+
+
+def next_rule_minute():
+    return (datetime.now() + timedelta(seconds=90)).replace(second=0, microsecond=0)
+
+
+def check_clock_claim(run, due, records, receipt, starts_expected):
+    assert datetime.fromisoformat(run["Started"]).timestamp() >= due.timestamp()
+    matches = [row for row in records if row["Token"] == run["Claim"]]
+    assert len(matches) == 1, "history must match exactly one persisted calendar claim"
+    assert matches[0]["SlotId"] == run["Slot"] and matches[0]["Day"] == due.date().isoformat()
+    pids = receipt.read_text().splitlines()
+    assert len(pids) == starts_expected and all(int(pid) > 0 for pid in pids)
+
+
+def unattended_rules(task):
+    # Keep the daily case on the original host. Release its session mutex before
+    # starting any additional Host, without disturbing the recovery fixture.
+    due = next_rule_minute()
+    timed = write("save-slot", 3, Name=task, Time=due.strftime("%H:%M"))["ObjectId"]
+    write("automatic", 4, Enabled=True)
+    assert (due - datetime.now()).total_seconds() > 3
+    until(count, lambda n: n == 3, 105)  # No client is connected while the timer fires.
+    result = until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
+    assert result["Slot"] == timed and result["Claim"]
+    view = call("snapshot")["Snapshot"]
+    assert view["Profile"]["Policy"]["HostPid"] == process.pid and view["Automatic"] and view["TodayScope"] == "daily"
+    close()
+    doc = json.loads((root / "daily_orchestration.v2.json").read_text(encoding="utf-8-sig"))
+    assert len(doc["Runs"]) == 3 and len({r["Token"] for r in doc["Runs"]}) == 3
+    check_clock_claim(result, due, doc["Runs"], starts, 3)
+    print("PASS headless real clock, starts=3 results=3 claims=3", flush=True)
+    for mode in ("weekly", "date", "rest"):
+        competing_rules(mode)
+    return doc  # The later import and pagination cases reuse the original daily calendar.
+
+
+def competing_rules(mode):
+    ident = uuid.uuid4().hex
+    folder = base / ident / "scripts"
+    folder.parent.mkdir()
+    host = None
     try:
-        for mode in ("weekly", "date", "rest"):
-            ident = uuid.uuid4().hex
-            folder = base / ident / "scripts"
-            assert not folder.parent.exists()
-            shutil.copytree(worker, folder)
-            (folder / "fixture.flag").touch()
-            (folder / "finish.flag").touch()
-            host = subprocess.Popen([str(server), "--workspace", ident, "--allow-local"], stdout=subprocess.PIPE, encoding="utf8")
-            fixtures.append((mode, ident, folder, host))
-            assert host.stdout.readline().startswith("ready pid=")
-            initial = call("snapshot", workspace_id=ident)["Snapshot"]
-            write("complete-wizard", initial["Revision"], workspace_id=ident, Name="manual", Enabled=True,
-                  Version=initial["Profile"]["Version"])
-        due = (datetime.now() + timedelta(seconds=90)).replace(second=0, microsecond=0)
+        shutil.copytree(worker, folder)
+        (folder / "fixture.flag").touch()
+        (folder / "finish.flag").touch()
+        host = start_approved_host([str(server), "--workspace", ident, "--allow-local"], client=client,
+                                   workspace_root=folder.parent, worker=worker, programs=WORKER)
+        initial = call("snapshot", workspace_id=ident)["Snapshot"]
+        write("complete-wizard", initial["Revision"], workspace_id=ident, Name="manual", Enabled=True,
+              Version=initial["Profile"]["Version"])
+        saved = write("save-task", workspace_id=ident, Name="rule-" + mode, Executable="HostWorker.exe")
+        revision = saved["Revision"]
+        due = next_rule_minute()
         day, week = due.date().isoformat(), f"week-{due.weekday()}"
-        expected = {}
-        for mode, ident, folder, host in fixtures:
-            saved = write("save-task", workspace_id=ident, Name="rule-" + mode, Executable="HostWorker.exe")
-            revision = saved["Revision"]
-            for scope in ("daily", week, day):
-                if scope == day and mode == "weekly":
-                    break
-                if scope == day and mode == "rest":
-                    result = write("rest-day", revision, workspace_id=ident, Scope=scope, Enabled=True)
-                    expected[ident] = None
-                else:
-                    result = write("save-slot", revision, workspace_id=ident, Name=saved["ObjectId"],
-                                   Scope=scope, Time=due.strftime("%H:%M"))
-                    expected[ident] = result["ObjectId"]
-                revision = result["Revision"]
-            write("automatic", revision, workspace_id=ident, Enabled=True)
-        assert (due - datetime.now()).total_seconds() > 3
-        yield due
-        for mode, ident, folder, host in fixtures:
-            receipt = folder / "starts.txt"
-            if mode != "rest":
-                until(lambda: receipt.exists() and receipt.stat().st_size > 0, bool, 15)
-                until(lambda: call("snapshot", workspace_id=ident)["Snapshot"]["Active"], lambda active: active is None)
-            view = call("snapshot", workspace_id=ident)["Snapshot"]
-            assert view["Profile"]["Policy"]["HostPid"] == host.pid and view["Automatic"]
-            assert view["TodayScope"] == (week if mode == "weekly" else day)
-            runs = call("history", workspace_id=ident)["History"]
-            if mode == "rest":
-                assert not receipt.exists() and not view["Today"] and not runs
+        scopes = ("daily", week) if mode == "weekly" else ("daily", week, day)
+        for scope in scopes:
+            if scope == day and mode == "rest":
+                result = write("rest-day", revision, workspace_id=ident, Scope=scope, Enabled=True)
             else:
-                run, = runs
-                assert run["Slot"] == expected[ident] and run["Claim"] and run["State"] == "completed"
-                assert len(receipt.read_text().splitlines()) == 1
-            call("prepare-shutdown", workspace_id=ident)
-            call("shutdown", workspace_id=ident)
-            assert host.wait(15) == 0
-            print("PASS unattended wall clock", mode, due.isoformat(), "claims", len(runs), flush=True)
+                result = write("save-slot", revision, workspace_id=ident, Name=saved["ObjectId"],
+                               Scope=scope, Time=due.strftime("%H:%M"))
+                expected = result["ObjectId"]
+            revision = result["Revision"]
+        write("automatic", revision, workspace_id=ident, Enabled=True)
+        assert (due - datetime.now()).total_seconds() > 3
+        # No Control requests across the boundary. A rest day has no worker to
+        # signal it, so allow several one-second ticks before checking absence.
+        observe = due + timedelta(seconds=3 if mode == "rest" else 0)
+        until(datetime.now, lambda now: now >= observe, 105)
+        receipt = folder / "starts.txt"
+        if mode != "rest":
+            until(lambda: receipt.exists() and receipt.stat().st_size > 0, bool, 15)
+            until(lambda: call("snapshot", workspace_id=ident)["Snapshot"]["Active"], lambda active: active is None)
+        view = call("snapshot", workspace_id=ident)["Snapshot"]
+        assert view["Profile"]["Policy"]["HostPid"] == host.pid and view["Automatic"]
+        assert view["TodayScope"] == (week if mode == "weekly" else day)
+        runs = call("history", workspace_id=ident)["History"]
+        if mode == "rest":
+            assert not receipt.exists() and not view["Today"] and not runs
+        else:
+            run, = runs
+            assert run["Slot"] == expected and run["Claim"] and run["State"] == "completed"
+        call("prepare-shutdown", workspace_id=ident)
+        call("shutdown", workspace_id=ident)
+        assert host.wait(15) == 0
+        calendar = folder.parent / "daily_orchestration.v2.json"
+        records = json.loads(calendar.read_text(encoding="utf-8-sig"))["Runs"]
+        if mode == "rest":
+            assert not records and not receipt.exists()
+        else:
+            assert len(records) == 1
+            check_clock_claim(run, due, records, receipt, 1)
+        print("PASS unattended wall clock", mode, due.isoformat(), "claims", len(runs), flush=True)
     finally:
-        for _, ident, folder, host in fixtures:
+        if host is not None:
             if host.poll() is None:
                 host.kill()
                 host.wait(15)
             host.stdout.close()
-            if folder.parent.resolve() == base.resolve() / ident:
-                shutil.rmtree(folder.parent)
+        if folder.parent.resolve() == base.resolve() / ident:
+            shutil.rmtree(folder.parent)
 
 
 def count():
@@ -358,8 +426,19 @@ def local_edit(method, **fields):
     return write(method, call("snapshot")["Snapshot"]["Revision"], **fields)
 
 
+def set_task_notifications(*, local, remote):
+    profile = call("snapshot")["Snapshot"]["Profile"]
+    for target, enabled in (("notify_local_task_done", local), ("task-notices", remote)):
+        local_edit("profile", Version=profile["Version"], Target=target, Enabled=enabled)
+        profile = call("snapshot")["Snapshot"]["Profile"]
+    assert profile["Preferences"]["NotifyLocalTaskDone"] is local and profile["TaskNotices"] is remote
+    return profile
+
+
 def replay_checks(timed_task, timeout_slot, marker):
-    boot()
+    # The full timeout queue also contains FirstStep. Local replay has only its parent.
+    programs = WORKER if local_replay else WORKER + ("FirstStep.exe",)
+    boot(programs=programs)
     replay = dict(Target=timed_task, Name="回放", Executable="plan.json", Seconds=2, Enabled=True, Destination=0)
     local_edit("save-replay", **dict(replay, Executable="../plan.json"), error="rejected")
     change = uuid.uuid4().hex
@@ -380,7 +459,7 @@ def replay_checks(timed_task, timeout_slot, marker):
         else:
             shutil.copyfile(Path(__file__).resolve().parents[1] / "tools" / leaf, media / leaf)
     command.append("--allow-replay")
-    boot()
+    boot(programs=programs)
     view = call("snapshot")["Snapshot"]
     permissions = view["Profile"]["Policy"]
     assert permissions["Replay"] and not any(permissions[k] for k in ("AgentRepair", "SessionFinish", "AutoConnect", "Shots"))
@@ -483,7 +562,7 @@ def replay_checks(timed_task, timeout_slot, marker):
     close()
     fixture.write_bytes(original_script)
     command.remove("--allow-replay")
-    boot()
+    boot(programs=programs)
     assert not call("snapshot")["Snapshot"]["Profile"]["Policy"]["Replay"]
     local_edit("undo", Target=change)
     print("PASS unapproved GUI subtask denied before parent launch and undo", flush=True)
@@ -1074,7 +1153,7 @@ def owned_cleanup_check():
     for name in (launcher, game):
         shutil.copyfile(scripts / "HostWorker.exe", scripts / name)
     (scripts / "cleanup.fixture").touch()
-    boot()
+    boot(programs=CLEANUP)
     task = local_edit("save-task", Name="job fixture", Executable=launcher)["ObjectId"]
     slot = local_edit("save-slot", Name=task)["ObjectId"]
     grant = dict(Target=task, Name="confirm-owned-game", Enabled=True, Executable=game, Channel="")
@@ -1097,7 +1176,7 @@ def owned_cleanup_check():
             other.wait(10)
     assert other.returncode == 0 and (scripts / f"natural-{other.pid}").exists()
     close()
-    boot()
+    boot(programs=CLEANUP)
     def blocked():
         view = call("snapshot")["Snapshot"]
         row, = call("preflight", Target=slot, Revision=view["Revision"], Scope=view["TodayKey"], Version=view["Profile"]["Version"])["Checks"]
@@ -1154,7 +1233,7 @@ def locked_terminal_check():
     for restart in (False, True):
         if restart:
             close()
-            boot()
+            boot(programs=())
         result = write("start", revision, Target=slot, op=op, error="uncertain")["Run"]
         assert result["Batch"] == run["Batch"] and result["State"] == "uncertain" and result["Finished"] is None
         assert all(c["State"] == "uncertain" for c in result["Channels"])
@@ -1263,7 +1342,7 @@ def local_dispatch_checks(task):
     encode = lambda data: base64.b64encode(data).decode("ascii")
     shutil.copyfile(scripts / "HostWorker.exe", scripts / "WireGame.exe")
     command.extend(["--allow-agent", "--allow-agent-replay"])
-    boot(False)
+    boot(False, programs=WORKER + ("WireGame.exe",))
     remote = local_edit("save-slot", Name=task, Channel="test")["ObjectId"]
     local_edit("wait-mode", Target=task, Name="process_name", Executable="HostWorker.exe", Enabled=True)
     prior = count()
@@ -1601,6 +1680,31 @@ def isolated_catalog():
             return json.loads(result["content"][0]["text"])
 
         subscribe = dict(action="pipe_open", request=uuid.uuid4().hex, client_pid=os.getpid())
+        if mode == "read":
+            # Change only the stopped catalog fixture. Control is not the paired settings UI.
+            for enabled in (None, False, True):
+                close()
+                fixture = json.loads(config.read_text(encoding="utf-8-sig"))
+                if enabled is None:
+                    fixture.pop("mcp_window_video_enabled", None)
+                    fixture.pop("mcp_window_video_fps", None)
+                else:
+                    fixture.update(mcp_window_video_enabled=enabled, mcp_window_video_fps=17)
+                config.write_text(json.dumps(fixture), encoding="utf-8")
+                boot(False, mcp=mode)
+                snapshot = call("snapshot")["Snapshot"]
+                profile = snapshot["Profile"]
+                assert profile["Sky"]["External"] and profile["Preferences"]["WindowVideo"] is bool(enabled)
+                assert profile["Preferences"]["WindowVideoFps"] == (30 if enabled is None else 17)
+                if not enabled:
+                    write("profile", snapshot["Revision"], Version=profile["Version"],
+                          Target="mcp_window_video_enabled", Enabled=True, error="denied")
+                    assert video(**subscribe)["result"]["isError"]
+                    preview = frame_result(action="open", request=uuid.uuid4().hex)
+                    assert preview["phase"] == "pending_local_preview" and preview["scope"] == "foreground_frames"
+                    assert frame_result(action="close", review=preview["review"])["phase"] == "cancelled"
+                    assert not call("snapshot")["Snapshot"]["Surfaces"]
+            print("PASS missing and disabled window-video preference deny even authenticated requests", flush=True)
         for invalid in (dict(client_pid=True), dict(client_pid=0), dict(client_pid=-1), dict(client_pid="1"),
                         dict(window={}), dict(scope="foreground_preview"), dict(for_input=True), dict(request="0" * 32)):
             assert video(**dict(subscribe, **invalid))["error"]["code"] == -32602
@@ -1707,8 +1811,7 @@ try:
         isolated_catalog()
         raise SystemExit(0)
     if soak:
-        assert len(sys.argv) == 4 and sys.argv[3] in ("smoke", "8h")
-        isolated_soak(1 if sys.argv[3] == "smoke" else 28800)
+        isolated_soak(1 if soak_mode == "smoke" else 28800)
         raise SystemExit(0)
     if local_replay:
         boot()
@@ -1838,6 +1941,7 @@ try:
         shutil.rmtree(alternate)
     assert call("snapshot")["Snapshot"] == initial
     assert subprocess.run(command, timeout=10).returncode == 4
+    check_session_exclusion(initial)
     call("not-a-method", error="unsupported")
     assert initial["Desktop"] is None
     write("open-desktop", Enabled=True, error="denied")
@@ -1902,7 +2006,7 @@ try:
             if process.poll() is None:
                 process.kill()
                 process.wait(10)
-    boot()
+    boot(programs=())
     call("snapshot", epoch=second_epoch, error="resync")
     call("snapshot", epoch=epoch, error="resync")
     restored = call("snapshot")["Snapshot"]
@@ -1919,6 +2023,17 @@ try:
     assert not marker.exists() and not call("history")["History"]
     wizard_rev, wizard_id, wizard_args = finish_wizard()
     completed_marker = marker.read_bytes()
+    # Calendar confirmation and --allow-local confer no program approval on a standalone Control.
+    unapproved = call("snapshot")["Snapshot"]
+    assert unapproved["CanRunLocal"] and not unapproved["Profile"]["Policy"]["WizardPending"]
+    call("settings-credential-prompt", epoch=unapproved["Position"]["Epoch"], Revision=unapproved["Revision"],
+         Version=unapproved["Profile"]["Version"], Target="programs", Enabled=True, error="denied", redact=True)
+    denied, = call("preflight", Revision=unapproved["Revision"], Version=unapproved["Profile"]["Version"],
+                   Target=slot, Scope=unapproved["TodayKey"])["Checks"]
+    assert denied["Steps"] == 0 and "授权" in denied["Problem"] and "自动计划暂停" in unapproved["Warning"]
+    write("start", unapproved["Revision"], Target=slot, error="rejected")
+    assert not call("history")["History"] and count() == 0
+    print("PASS standalone Control cannot approve programs, local scope alone cannot launch", flush=True)
     close()
     boot()
     assert not call("snapshot")["Snapshot"]["Profile"]["Policy"]["WizardPending"]
@@ -1926,6 +2041,8 @@ try:
     write("complete-wizard", wizard_rev, **wizard_args, error="rejected")
     assert marker.read_bytes() == completed_marker
     print("PASS setup gates, explicit completion, privacy, restart and read-only replay", flush=True)
+    # Remote task notices alone must leave local task notices off.
+    set_task_notifications(local=False, remote=True)
     try:
         (scripts / "HostWorker.exe").rename(scripts / "replaced.exe")
     except PermissionError:
@@ -1944,7 +2061,11 @@ try:
     running = write("start", 3, op=op, Target=slot)["Run"]
     call("preflight", **inspection, error="busy")
     until(count, lambda n: n == 1)
-    assert call("snapshot")["Snapshot"]["Active"] == running
+    # Only the live projection advertises the local worker's pause window.
+    lane, = running["Channels"]
+    assert lane["Channel"] == "" and lane["State"] == "running" and lane["Finished"] is None
+    assert lane["CanPause"] is False and lane["CanResume"] is False
+    assert call("snapshot")["Snapshot"]["Active"] == dict(running, Channels=[dict(lane, CanPause=True)])
     assert write("start", 3, op=op, Target=slot)["Run"] == running
     call("prepare-shutdown", error="busy")
     call("stop", Target="old", error="stale")
@@ -1952,10 +2073,20 @@ try:
     done = until(lambda: call("operation", Operation=op)["Run"], lambda r: r["State"] == "completed")
     assert done["Batch"] == running["Batch"] and done["ExitCode"] == 0 and count() == 1
     notices = call("notices")["Notices"]
-    assert len(notices) == 1 and notices[0]["Batch"] == done["Batch"]
+    assert len(notices) == 1 and notices[0]["Batch"] == done["Batch"] and notices[0]["Title"] == "批次已完成"
     assert call("activity", Target=notices[0]["Batch"])["Run"]["State"] == "completed"
     write("read-notice", Target=notices[0]["Id"])
     close()
+    # The prior launch consumed its approval. A new host with the same flag must still refuse.
+    boot(programs=())
+    restarted = call("snapshot")["Snapshot"]
+    assert restarted["Profile"]["TaskNotices"] and not restarted["Profile"]["Preferences"]["NotifyLocalTaskDone"]
+    after_restart, = call("preflight", Revision=restarted["Revision"], Version=restarted["Profile"]["Version"],
+                          Target=slot, Scope=restarted["TodayKey"])["Checks"]
+    assert after_restart["Steps"] == 0 and "授权" in after_restart["Problem"] and count() == 1
+    set_task_notifications(local=False, remote=False)
+    close()
+    print("PASS selected worker pinned for one launch, no approval inherited, local task notifications off", flush=True)
     boot(mcp="write")
     assert call("snapshot")["Snapshot"]["Unread"] == 0
     assert write("start", 3, op=op, Target=slot)["Run"] == done and count() == 1
@@ -2046,21 +2177,12 @@ try:
     assert call("snapshot")["Snapshot"]["Profile"]["Policy"]["Mcp"] == "off"
     print("PASS live MCP downgrade during pending request, read-only access, listener closed, original host retained", flush=True)
     finish.touch()
-    with competing_rules() as due:
-        timed = write("save-slot", 3, Name=task, Time=due.strftime("%H:%M"))["ObjectId"]
-        write("automatic", 4, Enabled=True)
-        until(count, lambda n: n == 3, 105)  # No client is connected while the timer fires.
-    result = until(lambda: call("history")["History"][0], lambda r: r["State"] == "completed")
-    assert result["Slot"] == timed and result["Claim"]
-    close()
-    doc = json.loads((root / "daily_orchestration.v2.json").read_text(encoding="utf-8-sig"))
-    assert len(doc["Runs"]) == 3 and len({r["Token"] for r in doc["Runs"]}) == 3
-    print("PASS headless real clock, starts=3 results=3 claims=3", flush=True)
+    doc = unattended_rules(task)
     ledger = root / "operations" / (op + ".json")
     pending = json.loads(ledger.read_text())
     pending["State"] = "running"
     ledger.write_text(json.dumps(pending))
-    boot()
+    boot(programs=())
     unresolved = call("operation", Operation=op, error="uncertain")["Run"]
     diagnostic = call("diagnostics")["Operations"][0]
     assert diagnostic["State"] == "uncertain" and uuid.UUID(diagnostic["Id"]).hex == op
@@ -2087,7 +2209,7 @@ try:
     for _ in range(2):
         assert call("acknowledge-interruption", Operation=op, Target=running["Batch"], Enabled=True)["Run"]["State"] == "acknowledged"
     close()
-    boot()
+    boot(programs=())
     assert call("snapshot")["Snapshot"]["Maintenance"]
     write("start", 5, Target=slot, error="busy")
     call("resume")
@@ -2132,7 +2254,7 @@ try:
         shutil.copyfile(scripts / "HostWorker.exe", scripts / (program + ".exe"))
     finish.unlink()
     command = [str(server), "--workspace", workspace]
-    boot()
+    boot(programs=STEPS)
 
     def children():
         return call("snapshot")["Snapshot"]["Tasks"][0]["Children"]
@@ -2211,9 +2333,8 @@ try:
     print("PASS task copy with distinct child IDs, replay, disabled wait edit and undo", flush=True)
     profile = call("snapshot")["Snapshot"]["Profile"]
     assert not profile["TaskNotices"]
-    local_edit("profile", Version=profile["Version"], Target="task-notices", Enabled=True)
-    profile = call("snapshot")["Snapshot"]["Profile"]
-    assert profile["TaskNotices"] and not profile["ChannelNotices"]
+    profile = set_task_notifications(local=True, remote=False)
+    assert not profile["ChannelNotices"]
     local_edit("profile", Version=profile["Version"], Target="channel-notices", Enabled=True)
     notices_before = len(call("notices")["Notices"])
     batch = local_edit("start", Target=queue)["ObjectId"]
@@ -2249,7 +2370,9 @@ try:
     boot(False)
     assert call("stats-page", Target=batch)["Activity"] == stats
     assert activity() == trace and call("totals")["Totals"][0] == totals
-    assert call("notices")["Notices"] == inbox and call("snapshot")["Snapshot"]["Profile"]["TaskNotices"]
+    restored_profile = call("snapshot")["Snapshot"]["Profile"]
+    assert call("notices")["Notices"] == inbox and restored_profile["Preferences"]["NotifyLocalTaskDone"]
+    assert not restored_profile["TaskNotices"]
     assert sum("12345" in row["Text"] for row in panel()) == 1
     assert list((root / "logs").rglob("*.rawlog"))
     assert call("findings", **reading)["Findings"]["Phase"] == "rules"
@@ -2338,7 +2461,7 @@ try:
     assert not list(updates.glob("*.receipt")) and len(list(updates.glob("*.exe"))) == 6
     print("PASS interrupted download journal, digest, preview binding, staged file, two restarts", flush=True)
     print("PASS local catalog, managed program discovery, stale confirmation, update channel and restart", flush=True)
-    boot()
+    boot(programs=STEPS)
     argument_task = local_edit("save-task", Name="arguments", Executable="HostWorker.exe")["ObjectId"]
     argument_slot = local_edit("save-slot", Name=argument_task)["ObjectId"]
     local_edit("save-child", Target=argument_task, Name="helper", Executable="FirstStep.exe", Seconds=0)
@@ -2385,13 +2508,13 @@ try:
     result = until(lambda: call("operation", Operation=run["Operation"])["Run"], lambda r: r["State"] == "completed")
     assert all(path.read_text().splitlines() == ["ok"] for path in arg_files)
     close()
-    boot()
+    boot(programs=STEPS)
     local_edit("start", Target=argument_slot, error="rejected")
     assert all(path.read_text().splitlines() == ["ok"] for path in arg_files)
     close()
     print("PASS paired program and channel argument grants, quoting, redacted journal, child and restart", flush=True)
     # The marked worker stays alive longer than the real one-minute timeout.
-    boot()
+    boot(programs=WORKER + ("FirstStep.exe",))
     timed_task = local_edit("save-task", Name="timeout fixture", Executable="HostWorker.exe")["ObjectId"]
     local_edit("timeout", Target=timed_task, Seconds=60, Name="invalid", error="rejected")
     local_edit("timeout", Target=timed_task, Seconds=60, Name="kill_and_continue")
@@ -2431,7 +2554,7 @@ try:
     watch_op = uuid.uuid4().hex
     local_edit("wait-mode", **watch, Enabled=True, op=watch_op)
     close()
-    boot()
+    boot(programs=WORKER + ("FirstStep.exe",))
     watched = next(t for t in call("snapshot")["Snapshot"]["Tasks"] if t["Id"] == timed_task)
     assert watched["WaitMode"] == "process_name" and watched["MonitorProgram"] == "HostWorker.exe"
     previous_count = count()
@@ -3165,7 +3288,7 @@ try:
         (imported / "agent-target.json").write_text(json.dumps(dict(Channel="test", Account=username, Session=session.value, Port=port, WaitForAgentSeconds=45)))
         sandbox = imported / "scripts"
         (sandbox / "fixture.flag").touch()
-        boot(False)
+        boot(False, programs=WORKER)
         receipt = sandbox / "starts.txt"
         offline = snap()
         pending_checks = call("preflight", Revision=revision, Target=remote, Channel="test",
@@ -3354,7 +3477,7 @@ try:
         saved_edit["Intent"]["Operation"] = str(earlier)
         saved_edit["State"] = "pending"
         (journal / (earlier.hex + ".json")).write_text(json.dumps(saved_edit), encoding="utf-8")
-        boot()
+        boot(programs=())
         blocked = snap()
         assert uuid.UUID(blocked["Unresolved"]) == earlier
         cursor = dict(Epoch=blocked["Position"]["Epoch"], Sequence=0)

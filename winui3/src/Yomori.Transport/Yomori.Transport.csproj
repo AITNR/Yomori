@@ -6,5 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Yomori.Contracts/Yomori.Contracts.csproj" />
+    <InternalsVisibleTo Include="WebIdentityChecks" />
+    <InternalsVisibleTo Include="WebWindowBrowserChecks" />
   </ItemGroup>
 </Project>

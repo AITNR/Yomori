@@ -11,6 +11,7 @@
     <Grid Padding="22,8,22,18" RowSpacing="14">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -36,7 +37,7 @@
                     </TextBlock>
                 </Border>
                 <yc:HelpTip x:Name="PageHelp" Title="日志与诊断说明"
-                            Body="数字表示当前筛选结果的行数。“警告”包含错误。高频 [embed] 与 [memory] 诊断行默认隐藏以保持清爽（磁盘日志完整保留，可在「设置 → 开发者」开启显示）。" />
+                            Body="按批次查看最近的脚本日志与任务事件。警告包含错误。清空只影响当前显示，原始归档可从文件夹打开。" />
             </StackPanel>
 
             <controls:Segmented x:Name="LevelSegmented"
@@ -66,8 +67,18 @@
             </StackPanel>
         </Grid>
 
-        <!-- ===== 纯净等宽日志画布 ===== -->
-        <Border Grid.Row="1"
+        <Grid x:Name="HistoryTools" Grid.Row="1" ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Button Content="查找批次" Click="OnFindBatch" />
+            <TextBlock x:Name="HistoryLabel" Grid.Column="1" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                       Style="{StaticResource YomoriCaptionStyle}" AutomationProperties.LiveSetting="Polite" />
+            <Button Grid.Column="2" x:Name="FollowLatest" Content="跟随最新批次" Click="OnFollowLatest" />
+        </Grid>
+        <Border Grid.Row="2"
                 BorderBrush="{ThemeResource YomoriSemanticBorderBrush}"
                 BorderThickness="1"
                 CornerRadius="16"

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Yomori.Transport/Yomori.Transport.csproj" />
+    <PackageReference Include="QRCoder" Version="1.10.0" />
+    <InternalsVisibleTo Include="LanChecks" />
+    <InternalsVisibleTo Include="WebApiChecks" />
+    <InternalsVisibleTo Include="WebIdentityChecks" />
+    <InternalsVisibleTo Include="Yomori.WebBridge" />
+    <InternalsVisibleTo Include="WebObservationPipeChecks" />
+    <InternalsVisibleTo Include="WebObservationCompositionChecks" />
+  </ItemGroup>
+</Project>

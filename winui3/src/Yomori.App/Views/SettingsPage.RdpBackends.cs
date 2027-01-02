@@ -69,12 +69,12 @@ public sealed partial class SettingsPage
         }
     }
 
-    private void SubmitRdpBackendSelection(SetRdpBackendCommand command, long generation)
+    private async void SubmitRdpBackendSelection(SetRdpBackendCommand command, long generation)
     {
         if (!IsCurrentLoad(generation)) return;
         try
         {
-            var result = VM.SetRdpBackend(command);
+            var result = await VM.SetRdpBackendAsync(command);
             if (!result.Saved && IsCurrentLoad(generation)) ShowSaveStatus(false, command.RequestId);
         }
         catch (Exception error)

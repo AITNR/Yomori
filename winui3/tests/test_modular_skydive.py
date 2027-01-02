@@ -144,17 +144,33 @@ class SkydiveIntegration(unittest.TestCase):
         self.assertIn('!external || config.ExternalEnabled && window.Controlled && !window.Monitor', choices)
         self.assertIn('!external && window.Controlled || !otherWork && !window.ReferenceExpired', choices)
         self.assertIn('config.Enabled && (!window.Controlled || config.ControlEnabled) && window.Target.Current', choices)
-        self.assertIn('SkyWindowChoices.Candidates(rows, enabled, includeDesktop: false)', read('Views/MainWindow.SkydiveHeader.cs'))
-        self.assertIn('SkyWindowChoices.Candidates(rows, true, includeDesktop: true)', read('Views/MainWindow.SkyAgent.cs'))
-        self.assertEqual(read('App.xaml.cs').count('new UseCases.Skydive.CodexSessionCoordinator('), 1)
+        header = read('Views/MainWindow.SkydiveHeader.cs')
+        for token in ('VM.SkyBasis != basis', '_driveEpoch != VM.SkyBasis?.Epoch', 'VM.AllInputLocked(id)',
+                      'GraphicsControl(id)', 'await VM.InspectSkyAsync(id)', 'await VM.StartSkyAsync(id)'):
+            self.assertIn(token, header)
+        self.assertFalse((APP / 'Views/MainWindow.SkyAgent.cs').exists())
+        self.assertNotIn('CodexSessionCoordinator(', read('App.xaml.cs'))
+        viewer = read('ViewModels/HostPageModels.SkyViewer.cs')
+        for token in ('tile.Epoch == basis.Epoch', 'tile.LiveBinding == binding', 'Current?.Active == null',
+                      'WindowActivationState.Deactivated) stop.Cancel()', 'overlay.Unloaded += Detached',
+                      '!basis.Settings.Control || !basis.Settings.External', 'Policy?.Mcp != "write"'):
+            self.assertIn(token, viewer)
+        live = read('ViewModels/HostPageModels.SkyLive.cs')
+        for token in ('WorkspaceLiveApproval.MatchesScope(desktop, view)', 'external ? null : device?.Id',
+                      'next != original', 'next.Operation != original.Operation', 'tile.RevokeLiveAsync(window, ticket, binding)'):
+            self.assertIn(token, live)
+        self.assertLess(live.index('tile.PrepareLiveAsync'), live.index('var choice = await ConfirmAsync'))
+        self.assertLess(live.index('await ApproveLiveControlAsync'), live.index('tile.OpenLiveAsync'))
+        self.assertLess(live.index('tile.OpenLiveAsync'), live.index('tile.BindLiveControl'))
         target = read('Application/Skydive/SkyTargetSelection.cs')
         for token in ('matches.Length != 1', 'session == facts.ControllerSession', 'facts.RunningAlias(key)',
                       'server.CaptureEpoch(generation)', 'target.Current ? target : null'):
             self.assertIn(token, target)
         self.assertNotIn('MainViewModel.SharingTarget', read('Services/RelativeMouseController.cs'))
         activated = read('Views/MainWindow.xaml.cs').split('private void OnWindowActivated(', 1)[1].split('private void ReleaseWindowedKeysInCurrentPage', 1)[0]
-        self.assertLess(activated.index('ReleaseWindowedKeysInCurrentPage();'), activated.index('if (LocalSharing) return;'))
-        self.assertLess(activated.index('if (LocalSharing) return;'), activated.index('SkyStopReason.Focus'))
+        self.assertIn('if (_windowDeactivated)', activated)
+        self.assertLess(activated.index('VM.StopSky();'), activated.index('SetGraphicsSuspended(true);'))
+        self.assertNotIn('if (LocalSharing) return;', activated)
 
     def test_stop_bound_to_listener_and_agent(self):
         server = read('Services/YomoriMcpServer.cs')

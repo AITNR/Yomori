@@ -18,7 +18,9 @@ public sealed partial class Workspace : IDisposable
     internal static string Key(string project, string folder, string path) =>
         $"{project} / {Path.GetFileName(path)} · {Yomori.Services.ScriptSetup.Digest(Path.GetRelativePath(folder, path))[..12]}";
     public string ProgramKey(string path) => _managed.FirstOrDefault(item => string.Equals(item.Value, path, StringComparison.OrdinalIgnoreCase)).Key
-        ?? Path.GetFileName(path);
+        ?? (Path.IsPathFullyQualified(path) && !string.Equals(Path.GetDirectoryName(path), Scripts, StringComparison.OrdinalIgnoreCase)
+            ? ExternalProgramKey(path) : Path.GetFileName(path));
+    private static string ExternalProgramKey(string path) => "external/" + ScriptSetup.Digest(path.ToUpperInvariant());
     public IEnumerable<string> Programs() => Directory.EnumerateFiles(Scripts, "*.exe")
         .Where(p => !File.GetAttributes(p).HasFlag(FileAttributes.ReparsePoint)).Select(p => Path.GetFileName(p)!).Concat(_managed.Keys);
     internal void RefreshManaged()
@@ -58,24 +60,54 @@ public sealed partial class Workspace : IDisposable
         }
         catch { _lock.Dispose(); throw; }
     }
-    // Hold the images approved at startup against replacement until shutdown. New files
-    // may be edited into the plan, but require another explicit launch before execution.
-    public void AuthorizeInstalledPrograms()
+    // Only pinned files from the verified launch manifest may be run. Enumeration is for the picker only.
+    public void AuthorizeInstalledPrograms(IEnumerable<Yomori.Contracts.ProgramApproval> selected)
     {
-        CheckPath(Scripts);
-        foreach (var file in Programs().Select(ProgramPath))
+        var pending = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            CheckPath(file);
-            var image = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (!_authorized.TryAdd(file, image)) image.Dispose();
+            if (_authorized.Count != 0) throw new InvalidOperationException("须在启动前确认程序授权。");
+            foreach (var approval in selected)
+            {
+                var image = OpenProgramImage(approval.Path);
+                if (!pending.TryAdd(approval.Path, image)) { image.Dispose(); throw new InvalidDataException(); }
+                if (ReadProgramIdentity(image) != approval) throw new InvalidDataException("程序已替换，请重新核对。");
+            }
+            foreach (var pair in pending) _authorized.Add(pair.Key, pair.Value);
+            pending.Clear();
         }
+        finally { foreach (var image in pending.Values) image.Dispose(); }
+    }
+    public static Yomori.Contracts.ProgramApproval InspectProgram(string path)
+    {
+        using var file = OpenProgramImage(path);
+        return ReadProgramIdentity(file);
+    }
+    private static FileStream OpenProgramImage(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal) || path.Length > 1024 ||
+            path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path.AsSpan(2).Contains(':') ||
+            path.Any(char.IsControl) || new DriveInfo(path[..3]).DriveType != DriveType.Fixed)
+            throw new InvalidDataException("请核对本机程序路径。");
+        for (var parent = new FileInfo(path).Directory; parent != null; parent = parent.Parent) CheckPath(parent.FullName);
+        CheckPath(path);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    }
+    private static Yomori.Contracts.ProgramApproval ReadProgramIdentity(FileStream image)
+    {
+        var (volume, high, low) = Identity(image);
+        return new(image.Name, $"{volume:X8}-{high:X8}{low:X8}", image.Length,
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(image)));
     }
     public string ApprovedPath(string? name)
     {
-        var path = ProgramPath(name);
+        var path = name != null && name.StartsWith("external/", StringComparison.Ordinal)
+            ? _authorized.Keys.SingleOrDefault(p => ExternalProgramKey(p) == name) ?? throw new InvalidOperationException("请先核对外部程序授权。")
+            : ProgramPath(name);
         if (!_authorized.TryGetValue(path, out var image))
             throw new InvalidOperationException("此程序未在本次启动时授权，请核对脚本后重启后端。");
-        using var current = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var current = OpenProgramImage(path);
         if (Identity(image) != Identity(current)) throw new InvalidOperationException("任务程序已改变，请核对后重启后端。");
         return path;
     }

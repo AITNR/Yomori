@@ -206,6 +206,7 @@ public sealed class ConfigManager
         },
         Window = new WindowConfig
         {
+            CloseAction = WindowConfig.CloseActionUi,
             ChannelEventsWidth = 311,
         },
     };

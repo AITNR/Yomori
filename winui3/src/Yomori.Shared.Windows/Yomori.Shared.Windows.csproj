@@ -12,6 +12,29 @@
     <InternalsVisibleTo Include="Yomori.Host" />
     <InternalsVisibleTo Include="Yomori.Infrastructure.Windows" />
     <Compile Include="../Yomori.App/Models/RdpModels.cs" Link="Production/Models/RdpModels.cs" />
+    <Compile Include="../Yomori.App/Models/RdpAccountModels.cs" Link="Production/Models/RdpAccountModels.cs" />
+    <Compile Include="../Yomori.App/Models/RdpAccelerationSettings.cs" Link="Production/Models/RdpAccelerationSettings.cs" />
+    <Compile Include="../Yomori.App/Models/RdpReleaseModels.cs" Link="Production/Models/RdpReleaseModels.cs" />
+    <Compile Include="../Yomori.App/Models/RdpTransactionModels.cs" Link="Production/Models/RdpTransactionModels.cs" />
+    <Compile Include="../Yomori.App/Models/RdpUnlockModels.cs" Link="Production/Models/RdpUnlockModels.cs" />
+    <Compile Include="../Yomori.App/Services/LocalGroupMembershipService.cs" Link="Production/Services/LocalGroupMembershipService.cs" />
+    <Compile Include="../Yomori.App/Services/LocalUserAccountService.cs" Link="Production/Services/LocalUserAccountService.cs" />
+    <Compile Include="../Yomori.App/Services/LocalUserPasswordPolicy.cs" Link="Production/Services/LocalUserPasswordPolicy.cs" />
+    <Compile Include="../Yomori.App/Services/LocalUserVisibility.cs" Link="Production/Services/LocalUserVisibility.cs" />
+    <Compile Include="../Yomori.App/Services/MonitoredProcess.cs" Link="Production/Services/MonitoredProcess.cs" />
+    <Compile Include="../Yomori.App/Services/ProcessHelper.cs" Link="Production/Services/ProcessHelper.cs" />
+    <Compile Include="../Yomori.App/Services/RdpAcceleration.cs" Link="Production/Services/RdpAcceleration.cs" />
+    <Compile Include="../Yomori.App/Services/RdpBundledWrapper.cs" Link="Production/Services/RdpBundledWrapper.cs" />
+    <Compile Include="../Yomori.App/Services/RdpReadOnlyDetector.cs" Link="Production/Services/RdpReadOnlyDetector.cs" />
+    <Compile Include="../Yomori.App/Services/RdpRegistryService.cs" Link="Production/Services/RdpRegistryService.cs" />
+    <Compile Include="../Yomori.App/Services/RdpServiceControl.cs" Link="Production/Services/RdpServiceControl.cs" />
+    <Compile Include="../Yomori.App/Services/RdpToolProcessTree.cs" Link="Production/Services/RdpToolProcessTree.cs" />
+    <Compile Include="../Yomori.App/Services/RdpToolRunner.cs" Link="Production/Services/RdpToolRunner.cs" />
+    <Compile Include="../Yomori.App/Services/RdpTransactionStore.cs" Link="Production/Services/RdpTransactionStore.cs" />
+    <!-- RdpBundledWrapper 从自身程序集读取受信清单。 -->
+    <EmbeddedResource Include="$(RdpWrapperPackageDir)/manifest.json"
+                      Condition="'$(RdpWrapperPackageDir)' != ''"
+                      LogicalName="Yomori.RdpWrapper.manifest.json" />
     <Compile Include="../Yomori.App/Models/RdpChannel.cs" Link="Production/Models/RdpChannel.cs" />
     <Compile Include="../Yomori.App/Models/RdpChannelPaths.cs" Link="Production/Models/RdpChannelPaths.cs" />
     <Compile Include="../Yomori.App/Services/RuntimeStatsManager.cs" Link="Production/Services/RuntimeStatsManager.cs" />
@@ -41,6 +64,8 @@
     <Compile Include="../Yomori.App/Models/TaskStallGuard.cs" Link="Production/Models/TaskStallGuard.cs" />
     <Compile Include="../Yomori.App/Models/AgentVersionInfo.cs" Link="Production/Models/AgentVersionInfo.cs" />
     <Compile Include="../Yomori.App/Services/SkySampleGate.cs" Link="Production/Services/SkySampleGate.cs" />
+    <Compile Include="../Yomori.App/Services/SkyReceipt.cs" Link="Production/Services/SkyReceipt.cs" />
+    <Compile Include="../Yomori.App/Services/CodexRpc.cs" Link="Production/Services/CodexRpc.cs" />
     <Compile Include="../Yomori.App/Services/CodexObservationGuard.cs" Link="Production/Services/CodexObservationGuard.cs" />
     <Compile Include="../Yomori.App/Models/CalendarPlan.cs" Link="Production/Models/CalendarPlan.cs" />
     <Compile Include="../Yomori.App/Models/DailyOrchestration.cs" Link="Production/Models/DailyOrchestration.cs" />
@@ -54,6 +79,7 @@
     <Compile Include="../Yomori.App/Helpers/ObservableObject.cs" Link="Production/Helpers/ObservableObject.cs" />
     <Compile Include="../Yomori.App/Helpers/KeywordHelper.cs" Link="Production/Helpers/KeywordHelper.cs" />
     <Compile Include="../Yomori.App/Services/FailureLog.cs" Link="Production/Services/FailureLog.cs" />
+    <Compile Include="../Yomori.App/Services/WorkingSetTrimmer.cs" Link="Production/Services/WorkingSetTrimmer.cs" />
     <Compile Include="../Yomori.App/Models/AppNotification.cs" Link="Production/Models/AppNotification.cs" />
     <Compile Include="../Yomori.App/Services/ArtifactFileWriter.cs" Link="Production/Services/ArtifactFileWriter.cs" />
     <Compile Include="../Yomori.App/Services/NotificationCenter.cs" Link="Production/Services/NotificationCenter.cs" />
@@ -149,14 +175,17 @@
     <Compile Include="../Yomori.App/Services/UpdateService.cs" Link="Production/Services/UpdateService.cs" />
     <Compile Include="../Yomori.App/Services/ScriptSetup.cs" Link="Production/Services/ScriptSetup.cs" />
     <Compile Include="../Yomori.App/Services/GitHubTokenStore.cs" Link="Production/Services/GitHubTokenStore.cs" />
+    <Compile Include="../Yomori.App/Services/GitHubTokenProbe.cs" Link="Production/Services/GitHubTokenProbe.cs" />
     <Compile Include="../Yomori.App/Services/UpdateProxySecretStore.cs" Link="Production/Services/UpdateProxySecretStore.cs" />
     <Compile Include="../Yomori.App/Services/MirrorChyanUpdate.cs" Link="Production/Services/MirrorChyanUpdate.cs" />
     <Compile Include="../Yomori.App/Services/ScriptAdaptationPackage.cs" Link="Production/Services/ScriptAdaptationPackage.cs" />
+    <Compile Include="../Yomori.App/Services/ScriptAdaptationIconPackage.cs" Link="Production/Services/ScriptAdaptationIconPackage.cs" />
     <Compile Include="../Yomori.App/Services/GitHubTokenFormat.cs" Link="Production/Services/GitHubTokenFormat.cs" />
     <Compile Include="../Yomori.App/Services/CommandLine.cs" Link="Production/Services/CommandLine.cs" />
     <Compile Include="../Yomori.App/Services/LocalMcpAccess.cs" Link="Production/Services/LocalMcpAccess.cs" />
     <Compile Include="../Yomori.App/Services/InitWizardState.cs" Link="Production/Services/InitWizardState.cs" />
     <Compile Include="../Yomori.App/Services/CalendarStore.cs" Link="Production/Services/CalendarStore.cs" />
+    <Compile Include="../Yomori.App/Services/ProcessAudioMute.cs" Link="Production/Services/ProcessAudioMute.cs" />
     <Compile Include="../Yomori.App/Services/CalendarCoordinator.cs" Link="Production/Services/CalendarCoordinator.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarSchedule.cs" Link="Production/Application/Scheduling/CalendarSchedule.cs" />
     <Compile Include="../Yomori.App/Application/Scheduling/CalendarScheduler.cs" Link="Production/Application/Scheduling/CalendarScheduler.cs" />

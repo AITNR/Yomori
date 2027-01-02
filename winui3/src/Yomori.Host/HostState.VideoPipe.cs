@@ -70,11 +70,14 @@ internal sealed partial class HostState
             _agent?.All.SingleOrDefault(a => a.Channel == viewer.Channel) is not { } agent ||
             !_gpu.TryGetValue(viewer.Channel!, out var gpu) || gpu.ActiveAdapter == 0 ||
             !_inspecting.Add(viewer.Instance)) return Denied();
-        var adapter = review.LocalLive ? review.LiveAdapter : gpu.ActiveAdapter;
+        var adapter = review.LiveAdapter;
+        var fps = review.LocalLive ? 30 : review.Video?.Fps ?? 0;
         var opening = _videoOpening = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool Current() => ReferenceEquals(Volatile.Read(ref _skyReview), review) &&
             Environment.TickCount64 - review.Started >= 0 && Environment.TickCount64 - review.Started < review.Lifetime &&
             !review.ContactLost() && !ShuttingDown &&
+            (review.LocalLive || review.Tool == "workspace_video" && review.Video?.Version == _config.Version &&
+                McpMode != "off" && SkyConfigured && gpu.View is { Phase: "stream", Sequence: > 0, Error: null }) &&
             (review.ControlMode == null || AllowInput && _config.SkyPreferences.Control) &&
             (!review.Delegated || SkyConfigured && McpMode == "write" && _delegation.Running(review.Code)) &&
             !gpu.Retiring && gpu.Lease == viewer.Lease && gpu.ActiveAdapter == adapter && gpu.View.Binding == viewer.Binding &&
@@ -86,13 +89,13 @@ internal sealed partial class HostState
             var remaining = (int)(review.Lifetime - (Environment.TickCount64 - review.Started));
             if (review.Delegated) remaining = Math.Min(remaining, _delegation.RemainingMilliseconds(review.Code));
             // An expired offer must follow the normal opening cleanup without contacting the agent.
-            if (remaining > 0)
+            if (remaining > 0 && Current())
             {
                 opened = review.Desktop
                     ? await agent.OpenDesktopVideoAsync(review.ReaderPid, review.ReaderStarted, generation, adapter, target,
                         Current, remaining, ct)
                     : await agent.OpenVideoAsync(review.ReaderPid, review.ReaderStarted, generation, adapter, target,
-                        review.Reference!, Current, remaining, ct);
+                        review.Reference!, Current, remaining, fps, ct);
             }
         }
         catch (WorkspaceAgent.VideoReleaseException error)

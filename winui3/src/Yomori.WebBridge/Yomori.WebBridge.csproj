@@ -1,0 +1,73 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <!-- These are compile-time acceptance facts. A normal build must keep both
+         capabilities closed even when a caller supplies a runtime switch. -->
+    <YomoriWebObservationVerified Condition="'$(YomoriWebObservationVerified)' == ''">false</YomoriWebObservationVerified>
+    <YomoriWebInputVerified Condition="'$(YomoriWebInputVerified)' == ''">false</YomoriWebInputVerified>
+    <YomoriBuildWebMedia Condition="'$(YomoriBuildWebMedia)' == ''">false</YomoriBuildWebMedia>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(YomoriWebObservationVerified)' == 'true'">
+    <DefineConstants>$(DefineConstants);YOMORI_WEB_OBSERVATION_VERIFIED</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(YomoriWebInputVerified)' == 'true'">
+    <DefineConstants>$(DefineConstants);YOMORI_WEB_INPUT_VERIFIED</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="YomoriWebObservationVerified" Value="$(YomoriWebObservationVerified)" />
+    <AssemblyMetadata Include="YomoriWebInputVerified" Value="$(YomoriWebInputVerified)" />
+    <AssemblyMetadata Include="YomoriBuildWebMedia" Value="$(YomoriBuildWebMedia)" />
+  </ItemGroup>
+  <!-- The media assembly already pins the worker. Pin its generated license text
+       in this build too, so packaging never has to trust a loose hash file. -->
+  <Target Name="PinWebMediaNotices" BeforeTargets="GetAssemblyAttributes"
+          DependsOnTargets="GetCopyToOutputDirectoryItems" Condition="'$(YomoriWebObservationVerified)' == 'true' and '$(YomoriBuildWebMedia)' == 'true'">
+    <ItemGroup>
+      <WebMediaNotices Include="@(AllItemsFullPathWithTargetPath)" Condition="'%(TargetPath)' == 'Yomori.WebMedia.NOTICES.txt'" />
+    </ItemGroup>
+    <Error Condition="'@(WebMediaNotices->Count())' != '1'" Text="Expected exactly one WebMedia notices file." />
+    <GetFileHash Files="@(WebMediaNotices)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="WebMediaNoticesHash" />
+    </GetFileHash>
+    <ItemGroup>
+      <AssemblyMetadata Include="WebMediaNoticesHash" Value="$(WebMediaNoticesHash)" />
+    </ItemGroup>
+  </Target>
+  <!-- OpenWorker uses AppContext.BaseDirectory. A bundled native EXE would be
+       extracted into the .NET cache instead of being published beside Bridge. -->
+  <Target Name="PublishWebMediaBesideBridge" BeforeTargets="_ComputeFilesToBundle" Condition="'$(YomoriBuildWebMedia)' == 'true'">
+    <ItemGroup>
+      <ResolvedFileToPublish Condition="'%(ResolvedFileToPublish.RelativePath)' == 'Yomori.WebMedia.Pion.exe' or '%(ResolvedFileToPublish.RelativePath)' == 'Yomori.WebMedia.NOTICES.txt'">
+        <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
+  <Target Name="ValidateWebVerificationProperties" BeforeTargets="CoreCompile">
+    <Error Condition="'$(YomoriBuildWebMedia)' != 'true' and '$(YomoriBuildWebMedia)' != 'false'"
+           Text="YomoriBuildWebMedia must be explicitly true or false." />
+    <Error Condition="'$(YomoriWebObservationVerified)' != 'true' and '$(YomoriWebObservationVerified)' != 'false'"
+           Text="YomoriWebObservationVerified must be explicitly true or false." />
+    <Error Condition="'$(YomoriWebInputVerified)' != 'true' and '$(YomoriWebInputVerified)' != 'false'"
+           Text="YomoriWebInputVerified must be explicitly true or false." />
+    <Error Condition="'$(YomoriWebObservationVerified)' == 'true' and '$(YomoriBuildWebMedia)' != 'true'"
+           Text="YomoriWebObservationVerified=true requires the explicit YomoriBuildWebMedia=true media build." />
+    <Error Condition="'$(YomoriWebInputVerified)' == 'true' and '$(YomoriWebObservationVerified)' != 'true'"
+           Text="YomoriWebInputVerified=true requires YomoriWebObservationVerified=true." />
+  </Target>
+  <ItemGroup>
+    <ProjectReference Include="../Yomori.Client/Yomori.Client.csproj" />
+    <ProjectReference Include="../Yomori.Contracts/Yomori.Contracts.csproj" />
+    <ProjectReference Include="../Yomori.Lan/Yomori.Lan.csproj" />
+    <ProjectReference Include="../Yomori.Transport/Yomori.Transport.csproj" />
+    <ProjectReference Include="../Yomori.WebCapture/Yomori.WebCapture.csproj" />
+    <ProjectReference Include="../Yomori.WebMedia/Yomori.WebMedia.csproj" />
+    <InternalsVisibleTo Include="WebObservationCompositionChecks" />
+    <InternalsVisibleTo Include="WebInputCompositionChecks" />
+    <InternalsVisibleTo Include="WebBridgeChecks" />
+    <InternalsVisibleTo Include="WebIdentityChecks" />
+    <InternalsVisibleTo Include="WebApiChecks" />
+  </ItemGroup>
+</Project>

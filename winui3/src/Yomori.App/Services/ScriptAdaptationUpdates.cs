@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -18,7 +17,7 @@ internal static class ScriptAdaptationUpdates
     private static string IconCachePath => Path.Combine(CacheDirectory, ScriptAdaptationIconPackage.AssetName);
     private static readonly object Gate = new();
     private static readonly Version AppVersion = typeof(ScriptAdaptationUpdates).Assembly.GetName().Version ?? new Version(0, 0, 0);
-    private static readonly Lazy<byte[]> PublicKey = new(ReadPublicKey);
+    private static readonly Lazy<byte[]> PublicKey = new(() => ScriptAdaptationPackage.ReadPublicKey(typeof(ScriptAdaptationUpdates).Assembly));
     private static ScriptAdaptationPackage? _installed;
     private static EntityTagHeaderValue? _etag;
     private static string? _etagPayloadHash;
@@ -29,6 +28,8 @@ internal static class ScriptAdaptationUpdates
     private static string _inFlightCorrelation = "";
     private static string _lastResult = string.Empty;
 
+    internal static ScriptAdaptationPackage? Installed => Volatile.Read(ref _installed);
+    internal static ScriptAdaptationIconPackage? InstalledIcons => Volatile.Read(ref _icons);
     internal static string LastResult => Volatile.Read(ref _lastResult);
     internal static event Action<string>? Changed;
     internal static event Action<string>? LibraryChanged;
@@ -37,7 +38,7 @@ internal static class ScriptAdaptationUpdates
 
     internal static byte[]? FindIcon(string id) => Volatile.Read(ref _icons)?.Icons.GetValueOrDefault(id);
 
-    internal static (Task<string> Result, string Correlation) CheckAsync(UpdateNetworkSettings network, string correlation)
+    internal static (Task<string> Result, string Correlation) CheckAsync(UpdateNetworkSettings network, string correlation, CancellationToken stop)
     {
         lock (Gate)
         {
@@ -48,8 +49,9 @@ internal static class ScriptAdaptationUpdates
                 try
                 {
                     if (!IsConfigured) return SetResult("当前构建使用内置脚本适配。", correlation);
-                    var icons = CheckIconsAsync(network, correlation);
-                    var adaptations = CheckCoreAsync(network, correlation);
+                    stop.ThrowIfCancellationRequested();
+                    var icons = CheckIconsAsync(network, correlation, stop);
+                    var adaptations = CheckCoreAsync(network, correlation, stop);
                     await Task.WhenAll((Task)adaptations, icons).ConfigureAwait(false);
                     var result = await adaptations.ConfigureAwait(false);
                     var iconResult = await icons.ConfigureAwait(false);
@@ -65,10 +67,11 @@ internal static class ScriptAdaptationUpdates
         }
     }
 
-    private static async Task<string> CheckCoreAsync(UpdateNetworkSettings network, string correlation)
+    private static async Task<string> CheckCoreAsync(UpdateNetworkSettings network, string correlation, CancellationToken stop)
     {
         var stage = "script-adaptation.library-load-cache";
-        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(stop, network.Revoked);
+        budget.CancelAfter(TimeSpan.FromSeconds(25));
         try
         {
             var initial = ReadCache(CachePath, "script-adaptation.library-primary", correlation);
@@ -98,6 +101,7 @@ internal static class ScriptAdaptationUpdates
 
             using var stream = await response.Content.ReadAsStreamAsync(budget.Token).ConfigureAwait(false);
             var bytes = await ReadBoundedAsync(stream, budget.Token).ConfigureAwait(false);
+            budget.Token.ThrowIfCancellationRequested();
             stage = "script-adaptation.library-validate";
             var package = ScriptAdaptationPackage.Read(bytes, PublicKey.Value, AppVersion, LaunchPresetStore.Baseline);
             if (package.Library.Rev == LaunchPresetStore.Baseline.Rev && _installed is null)
@@ -150,11 +154,12 @@ internal static class ScriptAdaptationUpdates
         }
     }
 
-    private static async Task<string?> CheckIconsAsync(UpdateNetworkSettings network, string correlation)
+    private static async Task<string?> CheckIconsAsync(UpdateNetworkSettings network, string correlation, CancellationToken stop)
     {
         ScriptAdaptationIconPackage Decode(byte[] bytes) => ScriptAdaptationIconPackage.Read(bytes, PublicKey.Value);
         var stage = "script-adaptation.icon-load-cache";
-        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(stop, network.Revoked);
+        budget.CancelAfter(TimeSpan.FromSeconds(25));
         try
         {
             var initial = ReadCache(IconCachePath, Decode, "script-adaptation.icon-primary", correlation);
@@ -183,6 +188,7 @@ internal static class ScriptAdaptationUpdates
                 throw new InvalidDataException("脚本图标包超过 1 MiB。");
             using var stream = await response.Content.ReadAsStreamAsync(budget.Token).ConfigureAwait(false);
             var bytes = await ReadBoundedAsync(stream, budget.Token).ConfigureAwait(false);
+            budget.Token.ThrowIfCancellationRequested();
             stage = "script-adaptation.icon-validate";
             var candidate = Decode(bytes);
             stage = "script-adaptation.icon-revision";
@@ -428,8 +434,8 @@ internal static class ScriptAdaptationUpdates
     private static void Activate(ScriptAdaptationPackage? package, string correlation)
     {
         if (package is null || package.Library.Rev <= LaunchPresetStore.Library.Rev) return;
-        _installed = package;
         LaunchPresetStore.Activate(package.Library);
+        Volatile.Write(ref _installed, package);
         FailureLog.Write("script-adaptation.library-activated", correlation: correlation, code: package.Library.Rev, level: FailureLog.Level.Info);
         Notify(LibraryChanged, "script-adaptation.library-observer", correlation);
         Notify(Changed, "script-adaptation.status-observer", correlation);
@@ -449,26 +455,6 @@ internal static class ScriptAdaptationUpdates
         {
             try { observer(correlation); }
             catch (Exception error) { FailureLog.Write(operation, error, correlation, level: FailureLog.Level.Warning); }
-        }
-    }
-
-    private static byte[] ReadPublicKey()
-    {
-        try
-        {
-            var base64 = typeof(ScriptAdaptationUpdates).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
-                .FirstOrDefault(attribute => attribute.Key == "YomoriAdaptationPublicKey")?.Value;
-            if (string.IsNullOrEmpty(base64)) return Array.Empty<byte>();
-            var bytes = Convert.FromBase64String(base64);
-            using var key = ECDsa.Create();
-            key.ImportSubjectPublicKeyInfo(bytes, out var length);
-            if (length != bytes.Length || key.KeySize != 256) throw new CryptographicException("适配公钥格式无效。");
-            return bytes;
-        }
-        catch (Exception error) when (IsUpdateError(error))
-        {
-            FailureLog.Write("script-adaptation.read-public-key", error);
-            return Array.Empty<byte>();
         }
     }
 }

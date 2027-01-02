@@ -1,5 +1,4 @@
 using Yomori;
-using static Yomori.StartupRouting.Answer;
 
 var checks = 0;
 void Check(bool ok, string scenario)
@@ -11,14 +10,18 @@ void Check(bool ok, string scenario)
 var workspace = Guid.NewGuid();
 var batch = Guid.NewGuid();
 string id = workspace.ToString("N"), run = batch.ToString("N"), empty = Guid.Empty.ToString("N");
-Check(StartupRouting.TryParseWorkspace(["--host-workspace", workspace.ToString("D")], out var parsed, out var selected)
-    && parsed == workspace && selected == null, "explicit workspace");
-Check(StartupRouting.TryParseWorkspace(["--host-workspace", id, "--show-run", run.ToUpperInvariant()], out parsed, out selected)
-    && parsed == workspace && selected == run, "tray and notification deep link");
+Check(StartupRouting.TryParseDesktop([], out var launch) && launch == default, "default window");
+Check(StartupRouting.TryParseDesktop(["--legacy-ui"], out launch) && launch == new DesktopActivation(Legacy: true),
+    "old shortcut requests the same window");
+Check(StartupRouting.TryParseDesktop(["--host-workspace", workspace.ToString("D")], out launch) &&
+    launch == new DesktopActivation(workspace), "tray link");
+Check(StartupRouting.TryParseDesktop(["--host-workspace", id, "--show-run", run.ToUpperInvariant()], out launch)
+    && launch == new DesktopActivation(workspace, batch), "notification deep link");
 
 string[][] invalid =
 [
-    [], ["--unknown"], ["--show-run", run], ["--host-workspace"], ["--host-workspace", empty],
+    ["--unknown"], ["--host-workspace", " " + id], ["--host-workspace", workspace.ToString("B")],
+    ["--legacy-ui", "--host-workspace", id], ["--host-workspace", id, "--embed-nod3d"], ["--show-run", run], ["--host-workspace"], ["--host-workspace", empty],
     ["--host-workspace", "bad"], ["--host-workspace", id, "--show-run"], ["--host-workspace", id, "--show-run", empty],
     ["--host-workspace", id, "--show-run", batch.ToString("D")], ["--host-workspace", id, "--show-run", " " + run],
     ["--host-workspace", id, "--other", run], ["--host-workspace", id, "--show-run", run, "--legacy-ui"],
@@ -33,7 +36,7 @@ string[][] invalid =
     ["--legacy-ui", "--unknown"], ["--rdp-diagnose", "--deploy-agent"], ["--install-mcp-defaults", "extra"]
 ];
 foreach (var call in invalid)
-    Check(!StartupRouting.TryParseWorkspace(call, out _, out _) && !StartupRouting.IsLegacyAgent(call) &&
+    Check(!StartupRouting.TryParseDesktop(call, out _) && !StartupRouting.IsLegacyAgent(call) &&
         !StartupRouting.IsRdpHost(call) && !StartupRouting.IsGraphicsProbe(call), "reject malformed or mixed options");
 
 Check(StartupRouting.IsLegacyAgent(["--RDP-AGENT"]), "legacy agent");
@@ -48,42 +51,55 @@ foreach (var option in new[] { "--mstscax-inproc", "--enable-direct-gpu", "--dir
 Check(StartupRouting.IsGraphicsProbe(["--MSTSCAX-INPROC", "--ENABLE-DIRECT-GPU", "--EMBED-AVC420-ONLY"]), "case-insensitive graphics options");
 Check(StartupRouting.IsGraphicsProbe(["--embed-nod3d", "--embed-vm", "host", "user", "value", "--embed-nokeys"]), "embedded probe");
 
-IReadOnlyList<Guid> UnexpectedList() => throw new InvalidOperationException("unexpected enumeration");
-StartupRouting.Answer UnexpectedPrompt(string _) => throw new InvalidOperationException("unexpected prompt");
-Check(StartupRouting.TryResolveDefault(() => workspace, UnexpectedList, UnexpectedPrompt, out parsed) && parsed == workspace,
-    "normal launch skips prompts");
-int reads = 0;
-Check(StartupRouting.TryResolveDefault(() => ++reads == 1 ? throw new TimeoutException() : workspace,
-    UnexpectedList, _ => Yes, out parsed) && reads == 2 && parsed == workspace, "retry after lock contention");
-foreach (var error in new Exception[] { new InvalidDataException("hidden"), new UnauthorizedAccessException("hidden"),
-    new IOException("hidden"), new TimeoutException("hidden") })
+const string worker = "--task-log-model-worker";
+var digest = new string('a', 64);
+Check(StartupRouting.IsModelWorker([worker, "11", "22", digest], worker), "model worker");
+Check(!StartupRouting.IsModelWorker([worker, "11", "11", digest], worker), "worker duplicate handles");
+Check(!StartupRouting.IsModelWorker([worker, "11", "22", "--legacy-ui"], worker), "worker mixed options");
+Check(!StartupRouting.IsModelWorker([worker, "11", "22", digest, "--deploy-agent"], worker), "worker trailing option");
+foreach (var activation in new DesktopActivation[] { default, new(Legacy: true), new(workspace), new(workspace, batch) })
 {
-    int prompts = 0;
-    Check(!StartupRouting.TryResolveDefault(() => throw error, UnexpectedList, prompt =>
-    {
-        Check(!prompt.Contains("hidden"), "sanitized error");
-        prompts++;
-        return Cancel;
-    }, out parsed) && prompts == 1 && parsed == Guid.Empty, "cancel on store failure");
+    var bytes = activation.Encode();
+    Check(DesktopActivation.TryDecode(bytes, out var decoded) && decoded == activation, "activation roundtrip");
+    Check(!DesktopActivation.TryDecode(bytes.AsSpan(1), out _), "truncated");
+    Check(!DesktopActivation.TryDecode([.. bytes, 1], out _), "trailing byte");
+    bytes[0]++;
+    Check(!DesktopActivation.TryDecode(bytes, out _), "unsupported protocol");
+    bytes[0] = 1;
+    bytes[1] = 255;
+    Check(!DesktopActivation.TryDecode(bytes, out _), "unknown intent");
 }
-
-var responses = new Queue<StartupRouting.Answer>([No, No, Yes]);
-reads = 0;
-Check(StartupRouting.TryResolveDefault(() => { reads++; throw new InvalidDataException(); }, () => [workspace, batch],
-    prompt =>
-    {
-        if (responses.Count == 2) Check(prompt.Contains(id), "first stored entry");
-        if (responses.Count == 1) Check(prompt.Contains(run), "second stored entry");
-        return responses.Dequeue();
-    }, out parsed) && reads == 1 && parsed == batch && responses.Count == 0, "choose for this launch only");
-foreach (Func<IReadOnlyList<Guid>> list in new Func<IReadOnlyList<Guid>>[]
-    { () => throw new IOException("hidden"), () => [], () => [Guid.Empty], () => [workspace] })
+foreach (var activation in new DesktopActivation[] { new(Batch: batch), new(Guid.Empty), new(workspace, Guid.Empty),
+    new(workspace, Legacy: true) })
 {
-    responses = new([No, Cancel]);
-    Check(!StartupRouting.TryResolveDefault(() => Guid.Empty, list, prompt =>
-    {
-        Check(!prompt.Contains("hidden"), "sanitized list failure");
-        return responses.Dequeue();
-    }, out parsed) && parsed == Guid.Empty && responses.Count == 0, "no implicit selection");
+    bool rejected = false;
+    try { activation.Encode(); } catch (ArgumentException) { rejected = true; }
+    Check(rejected, "invalid activation");
 }
+var hidden = new DesktopActivation(workspace, batch).Encode();
+hidden[1] = 0;
+Check(!DesktopActivation.TryDecode(hidden, out _), "hidden target in plain wake-up");
+var missing = new DesktopActivation(workspace).Encode();
+missing[1] = 3;
+Check(!DesktopActivation.TryDecode(missing, out _), "missing run in notification");
+var wizard = new StartupWizard();
+var epoch = Guid.NewGuid();
+int offers = 0;
+Task Cancel(Action _) { offers++; return Task.CompletedTask; }
+Task Finish(Action complete) { offers++; complete(); return Task.CompletedTask; }
+Check(await wizard.OfferAsync(epoch, false, Cancel) == false, "wizard cancelled before completion");
+Check(await wizard.OfferAsync(epoch, false, Finish) == null && offers == 1, "no auto-repeat on snapshot");
+try
+{
+    await wizard.OfferAsync(epoch, true, _ => throw new IOException());
+    throw new InvalidOperationException("expected failed presentation");
+}
+catch (IOException) { }
+var closing = new TaskCompletionSource();
+var open = wizard.OfferAsync(epoch, true, _ => closing.Task);
+Check(await wizard.OfferAsync(epoch, true, Finish) == null && offers == 1, "one in-flight wizard");
+closing.SetResult();
+Check(await open == false, "retry available after failed display");
+Check(await wizard.OfferAsync(epoch, true, Finish) == true && offers == 2, "explicit retry accepts completion only");
+Check(await wizard.OfferAsync(Guid.NewGuid(), false, Finish) == true && offers == 3, "new Host epoch rechecked");
 Console.WriteLine($"StartupRoutingChecks PASS ({checks} checks)");

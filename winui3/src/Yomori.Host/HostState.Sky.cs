@@ -16,6 +16,7 @@ internal sealed partial class HostState
         string? ControlMode = null)
     {
         internal bool Desktop => Viewer?.Scope == "desktop";
+        internal McpVideoPreference? Video { get; init; }
         internal long LiveAdapter { get; init; }
         internal LiveProgress Control { get; } = new();
         // Keep the review identity stable while a write awaits an agent response.
@@ -44,6 +45,8 @@ internal sealed partial class HostState
                 EndLiveReview(active, phase);
                 return;
             }
+            // Stop authorizing frame production before draining a pipe or a late open.
+            if (active.Tool == "workspace_video") Volatile.Write(ref _skyReview, null);
             var drain = active.ReaderPid != 0 ? StopVideoPipe() : null;
             RememberNavigation(active, phase);
             _skyReceipts.Add(new(active.Caller, request, active.Code, phase, 5 - active.Remaining, Environment.TickCount64, active.Preview, active.Navigation, active.Tool, active.ReaderPid, drain));
@@ -88,6 +91,11 @@ internal sealed partial class HostState
     {
         _delegation.Expire();
         if (_skyReview is not { } review) return;
+        if (review.Tool == "workspace_video" && !McpVideoCurrent(review))
+        {
+            EndSkyReview("revoked");
+            return;
+        }
         if (review.Delegated && (!MayDelegate || review.Approved && _delegation.ActivePhase != "running"))
         {
             EndSkyReview("revoked");
@@ -245,14 +253,17 @@ internal sealed partial class HostState
                 if (_skyReceipts.Count >= 64) return Denied();
                 _config.CheckCurrent();
                 long readerStarted = 0;
+                McpVideoPreference? video = null;
                 if (readerPid != 0)
                 {
-                    if (!VideoAvailable()) return Denied();
+                    if (route != "workspace_video" || !VideoAvailable()) return Denied();
+                    video = ReadMcpVideoPreference();
+                    if (video == null) return Denied();
                     try { readerStarted = WorkspaceAgent.CheckVideoReader(readerPid); }
                     catch (Exception) { return Denied(); }
                 }
                 _skyReview = new(caller, Guid.NewGuid(), Environment.TickCount64, true, ReaderPid: readerPid, ReaderStarted: readerStarted, Request: request, Preview: preview, Navigation: navigation, Tool: route,
-                    Sequence: navigation?.Contains(',') == true ? new(navigation, 0, Guid.Empty) : null);
+                    Sequence: navigation?.Contains(',') == true ? new(navigation, 0, Guid.Empty) : null) { Video = video };
                 return (SkyStatus(_skyReview), false);
             }
             // A delayed poll or cancellation must never open or consume another review.
@@ -403,7 +414,12 @@ internal sealed partial class HostState
             result = new("", 0, 0);
         }
         finally { await _gate.WaitAsync(); _inspecting.Remove(c.Instance); }
-        if (result.Width == 0 || Environment.TickCount64 - started >= 6000 || !Current()) return Denied();
+        if (result.Width == 0 || Environment.TickCount64 - started >= 6000 || !Current())
+        {
+            if (pending is { Tool: "workspace_video", Viewer: null } && ReferenceEquals(pending, _skyReview))
+                EndSkyReview("rejected");
+            return Denied();
+        }
         ExpireSkyReview();
         if (delivery != null)
         {
@@ -430,13 +446,22 @@ internal sealed partial class HostState
         }
         else if (pending is { Viewer: null } && ReferenceEquals(pending, _skyReview))
         {
+            if (pending.Tool == "workspace_video" && (c.Method != "sky-inspect" || c.Scope != null || !IsTaskEditorPeer(peer) ||
+                adapter == 0 || _gpu.GetValueOrDefault(session.Target.Channel)?.ActiveAdapter != adapter ||
+                string.IsNullOrWhiteSpace(reference) || result.Width <= 0 || result.Height <= 0 ||
+                string.IsNullOrWhiteSpace(result.Program) || string.Equals(result.Program.Trim(), "Yomori.SessionDesktop", StringComparison.OrdinalIgnoreCase)))
+            {
+                EndSkyReview("rejected");
+                return Denied();
+            }
             if (ReviewedPointer.TryRead(pending.Navigation, out var point) &&
                 (point.Width != result.Width || point.Height != result.Height))
             {
                 EndSkyReview("rejected");
                 return Failure(id, "stale", "sky", "鼠标申请的客户区尺寸与当前窗口不一致。", "请重新核对尺寸和坐标后申请。");
             }
-            _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result };
+            _skyReview = pending with { Viewer = c, Peer = peer, Generation = generation, Reference = reference, View = result,
+                LiveAdapter = pending.Tool == "workspace_video" ? adapter : 0 };
             result = result with { Review = pending.Code, Observe = pending.Observe, Preview = pending.Preview, Navigation = pending.Navigation, Frames = pending.Frames, ReaderPid = pending.ReaderPid };
         }
         return new(id, Position, Sky: result);

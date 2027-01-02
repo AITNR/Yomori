@@ -130,38 +130,97 @@ internal static class TaskLogModelPackage
 
     internal static async Task<Manifest> ImportAsync(string archivePath)
     {
-        await Imports.WaitAsync().ConfigureAwait(false);
+        using var prepared = await PrepareImportAsync(archivePath, CancellationToken.None).ConfigureAwait(false);
+        await prepared.SuspendAsync().ConfigureAwait(false);
+        return prepared.Commit(CancellationToken.None);
+    }
+
+    internal static async Task<PreparedImport> PrepareImportAsync(string archivePath, CancellationToken cancellationToken)
+    {
         var correlation = Guid.NewGuid().ToString("N");
         var startedAt = Stopwatch.GetTimestamp();
         var parent = Path.GetDirectoryName(DirectoryPath)!;
         var temporary = Path.Combine(parent, ".task-log-model-import-" + correlation);
         var previous = Path.Combine(parent, ".task-log-model-previous-" + correlation);
-        var stage = "log-model.import-verify-archive";
+        await Imports.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var manifest = await Task.Run(() => ExtractVerified(archivePath, temporary)).ConfigureAwait(false);
-            try
-            {
-                stage = "log-model.import-stop-worker";
-                await TaskLogModel.SuspendForImportAsync().ConfigureAwait(false);
-                stage = "log-model.import-lock";
-                using var exclusive = new FileStream(ImportLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-                stage = "log-model.import-replace";
-                ReplaceDirectory(DirectoryPath, temporary, previous, correlation);
-                Volatile.Write(ref _installed, new InstalledSnapshot(Environment.TickCount64, manifest));
-                DeleteTemporary(previous, "log-model.import-remove-previous", correlation);
-                return manifest;
-            }
-            finally { TaskLogModel.ResumeAfterImport(); }
+            // Once extraction starts, join it before cleaning its directory, even on cancellation.
+            var manifest = await Task.Run(() => ExtractVerified(archivePath, temporary), cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return new PreparedImport(manifest, temporary, previous, correlation, startedAt);
         }
         catch (Exception ex)
         {
-            FailureLog.Write(stage, ex, correlation, elapsedMs: (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
+            try
+            {
+                FailureLog.Write("log-model.import-verify-archive", ex, correlation,
+                    elapsedMs: (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
+                DeleteTemporary(temporary, "log-model.import-remove-staging", correlation);
+            }
+            finally { Imports.Release(); }
             throw;
         }
-        finally
+    }
+
+    // Single owner, from verified staging through publication or rollback. No live change during preparation.
+    internal sealed class PreparedImport(Manifest manifest, string temporary, string previous, string correlation,
+        long startedAt) : IDisposable
+    {
+        private Task? _stopping;
+        private bool _suspended, _attempted, _published, _disposed;
+
+        internal async Task SuspendAsync()
         {
-            try { DeleteTemporary(temporary, "log-model.import-remove-staging", correlation); }
+            if (_disposed || _suspended) throw new InvalidOperationException();
+            _suspended = true;
+            try
+            {
+                _stopping = TaskLogModel.SuspendForImportAsync();
+                await _stopping.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                FailureLog.Write("log-model.import-stop-worker", ex, correlation,
+                    elapsedMs: (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
+                throw;
+            }
+        }
+
+        internal Manifest Commit(CancellationToken cancellationToken)
+        {
+            if (_disposed || _attempted || _stopping?.IsCompletedSuccessfully != true)
+                throw new InvalidOperationException();
+            _attempted = true;
+            var stage = "log-model.import-lock";
+            try
+            {
+                using var exclusive = new FileStream(ImportLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                cancellationToken.ThrowIfCancellationRequested();
+                stage = "log-model.import-replace";
+                ReplaceDirectory(DirectoryPath, temporary, previous, correlation);
+                Volatile.Write(ref _installed, new InstalledSnapshot(Environment.TickCount64, manifest));
+                _published = true;
+                return manifest;
+            }
+            catch (Exception ex)
+            {
+                FailureLog.Write(stage, ex, correlation, elapsedMs: (long)Stopwatch.GetElapsedTime(startedAt).TotalMilliseconds);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            try
+            {
+                if (_suspended) TaskLogModel.ResumeAfterImport();
+                // Failed restoration leaves previous in place for recovery. Never remove it on a failed commit.
+                if (_published) DeleteTemporary(previous, "log-model.import-remove-previous", correlation);
+                else DeleteTemporary(temporary, "log-model.import-remove-staging", correlation);
+            }
             finally { Imports.Release(); }
         }
     }

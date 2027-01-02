@@ -7,5 +7,6 @@
   <ItemGroup>
     <ProjectReference Include="../Yomori.Contracts/Yomori.Contracts.csproj" />
     <ProjectReference Include="../Yomori.Transport/Yomori.Transport.csproj" />
+    <InternalsVisibleTo Include="WebBridgeChecks" />
   </ItemGroup>
 </Project>

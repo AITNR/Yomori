@@ -57,7 +57,8 @@ struct Encoder {
     ComPtr<IMFMediaEventGenerator> events;
     UINT width{}, height{}, credits{};
     LONGLONG origin{}, previous{};
-    Encoder() { check(MFStartup(MF_VERSION)); }
+    const bool window;
+    explicit Encoder(bool dedicatedWindow) : window(dedicatedWindow) { check(MFStartup(MF_VERSION)); }
     ~Encoder() {
         if (mft) mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         if (activation) activation->ShutdownObject();
@@ -91,7 +92,7 @@ struct Encoder {
         stage = Arguments;
         if (d.Format != DXGI_FORMAT_B8G8R8A8_UNORM || d.Width < 64 || d.Height < 64 || d.ArraySize != 1 ||
             d.MipLevels != 1 || d.SampleDesc.Count != 1 || d.SampleDesc.Quality != 0) throw E_INVALIDARG;
-        const double scale = std::min(1., 1280. / std::max(d.Width, d.Height));
+        const double scale = window ? 1. : std::min(1., 1280. / std::max(d.Width, d.Height));
         width = UINT(d.Width * scale + 1) & ~1u;
         height = UINT(d.Height * scale + 1) & ~1u;
         require(width >= 64 && height >= 64);
@@ -237,9 +238,10 @@ struct Encoder {
         check(surface->SetCurrentLength(width * height * 3 / 2));
         ComPtr<IMFSample> sample;
         check(MFCreateSample(&sample)); check(sample->AddBuffer(surface.Get()));
-        auto time = (stamp - origin) * 10000;
+        const LONGLONG units = window ? 10 : 10000; // MF uses 100 ns. Window input is us, legacy input is ms.
+        auto time = (stamp - origin) * units;
         check(sample->SetSampleTime(time));
-        check(sample->SetSampleDuration(previous ? (stamp - previous) * 10000 : 1250000));
+        check(sample->SetSampleDuration(previous ? (stamp - previous) * units : 1250000));
         previous = stamp;
         wait(false);
         check(mft->ProcessInput(0, sample.Get(), 0));
@@ -278,15 +280,31 @@ struct Encoder {
 }
 
 static HRESULT encode_frame(bool live, Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
-    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma, UINT* stage) noexcept try {
+    BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT code, BYTE* luma, UINT* stage,
+    bool window = false, UINT expectedWidth = 0, UINT expectedHeight = 0) noexcept try {
     if (!stage) return E_POINTER;
     *stage = Arguments;
     if (!size || !width || !height) return E_POINTER;
     *size = *width = *height = 0;
     if (!state || !texture || !dst || (!live && !luma) || capacity < 5 || stamp <= 0) return E_INVALIDARG;
+    if (*state && (*state)->window != window) return E_INVALIDARG;
+    if (window) {
+        // CopyResource is void. Reject incompatible or foreign surfaces before a stale copy can be encoded.
+        D3D11_TEXTURE2D_DESC d{};
+        texture->GetDesc(&d);
+        if (d.Width != expectedWidth || d.Height != expectedHeight || d.Width < 64 || d.Width > 8192 ||
+            d.Height < 64 || d.Height > 8192 || ((d.Width | d.Height) & 1) || d.Format != DXGI_FORMAT_B8G8R8A8_UNORM ||
+            d.ArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1 || d.SampleDesc.Quality != 0 ||
+            d.Usage != D3D11_USAGE_DEFAULT || d.CPUAccessFlags || d.MiscFlags) return E_INVALIDARG;
+        ComPtr<ID3D11Device> owner;
+        texture->GetDevice(&owner);
+        if (!owner || (owner->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) ||
+            (*state && ((*state)->device.Get() != owner.Get() || (*state)->width != d.Width || (*state)->height != d.Height)))
+            return E_INVALIDARG;
+    }
     if (!*state) {
         *stage = Device;
-        auto encoder = std::make_unique<Encoder>();
+        auto encoder = std::make_unique<Encoder>(window);
         encoder->init(texture, *stage);
         *state = encoder.release();
     }
@@ -304,6 +322,16 @@ extern "C" __declspec(dllexport) HRESULT sky_encode_v3(Encoder** state, ID3D11Te
 extern "C" __declspec(dllexport) HRESULT sky_encode_live_v1(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,
     BYTE* dst, DWORD capacity, DWORD* size, UINT* width, UINT* height, UINT, BYTE*, UINT* stage) noexcept {
     return encode_frame(true, state, texture, stamp, dst, capacity, size, width, height, 0, nullptr, stage);
+}
+
+// Dedicated window input is borrowed only for this call. Never rescale, probe or annotate it.
+// Bias zero-based capture microseconds by one for the native encoder's uninitialized sentinel.
+extern "C" __declspec(dllexport) HRESULT sky_encode_window_v1(Encoder** state, ID3D11Texture2D* texture,
+    LONGLONG captureUs, UINT expectedWidth, UINT expectedHeight, BYTE* dst, DWORD capacity, DWORD* size,
+    UINT* width, UINT* height, UINT* stage) noexcept {
+    const LONGLONG stamp = captureUs >= 0 && captureUs <= INT64_MAX / 10 ? captureUs + 1 : 0;
+    return encode_frame(true, state, texture, stamp, dst, capacity, size, width, height, 0, nullptr, stage,
+        true, expectedWidth, expectedHeight);
 }
 
 extern "C" __declspec(dllexport) HRESULT sky_encode_v2(Encoder** state, ID3D11Texture2D* texture, LONGLONG stamp,

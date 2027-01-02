@@ -54,12 +54,18 @@ def backend(app, workspace, epochs):
 
 
 def check(previous, candidate, worker):
-    import _winapi
-
     assert previous != candidate
     for app in previous, candidate:
         for name in ('Yomori.exe', 'server/Yomori.Host.exe', 'client/Yomori.Control.exe'):
             assert (app / name).is_file(), name
+    _exercise(previous, candidate, worker, backend)
+
+
+def _exercise(previous, candidate, worker, launch):
+    """The hosted backend-only driver supplies a scoped launcher after verifying both builds."""
+    import _winapi
+
+    assert previous != candidate
     workspace = uuid.uuid4().hex
     parent = Path(os.environ['LOCALAPPDATA']) / 'Yomori' / 'HostWorkspaces'
     for folder in (parent.parent, parent):
@@ -90,7 +96,7 @@ def check(previous, candidate, worker):
         for suffix in ('.exe', '.dll', '.runtimeconfig.json', '.deps.json'):
             shutil.copyfile(worker / ('HostWorker' + suffix), scripts / ('HostWorker' + suffix))
         (scripts / 'fixture.flag').touch()
-        with backend(candidate, workspace, epochs) as (host, call, state):
+        with launch(candidate, workspace, epochs) as (host, call, state):
             assert not state['Unresolved'] and not state['Maintenance'] and not state['Tasks']
             call('complete-wizard', Revision=state['Revision'], Operation=str(uuid.uuid4()), Enabled=True,
                  Name='manual', Version=state['Profile']['Version'])
@@ -119,7 +125,7 @@ def check(previous, candidate, worker):
         original = ledger.read_bytes()
         assert json.loads(original)['State'] == 'running' and not hold.exists()
 
-        with backend(candidate, workspace, epochs) as (host, call, _):
+        with launch(candidate, workspace, epochs) as (host, call, _):
             # Without delete sharing, only the second atomic replacement is refused.
             with ledger.open('rb'):
                 error = call('acknowledge-interruption', error='storage', **proof)['Error']
@@ -130,13 +136,13 @@ def check(previous, candidate, worker):
                 host.wait(timeout=12)
         print('PASS hold persisted, journal replacement refused, operation still unresolved', flush=True)
 
-        with backend(previous, workspace, epochs) as (_, call, state):
+        with launch(previous, workspace, epochs) as (_, call, state):
             assert state['Maintenance']
             still_blocked(call)
             ack = call('acknowledge-interruption', **proof)['Run']
             assert ack['State'] == 'acknowledged' and ack['Finished'] is None and ack['ExitCode'] is None
             assert (ack['Batch'], ack['Claim']) == (running['Batch'], running['Claim'])
-        with backend(candidate, workspace, epochs) as (_, call, state):
+        with launch(candidate, workspace, epochs) as (_, call, state):
             assert state['Maintenance'] and not state['Unresolved']
             assert call('acknowledge-interruption', **proof)['Run'] == ack
             assert call('history')['History'] == [ack] and not call('notices')['Notices']
@@ -144,8 +150,11 @@ def check(previous, candidate, worker):
             call('resume')
             call('start', error='interrupted', **intent)
         assert not hold.exists() and starts.read_text().splitlines() == [pid]
+        assert len(epochs) == 4
         passed = True
         print('PASS rollback retry and candidate restart, four epochs, one launch, no synthetic result', flush=True)
+        return dict(epochs=len(epochs), launches=len(starts.read_text().splitlines()), holdPersisted=True,
+                    replacementRejected=True, ancestorAcknowledged=True, duplicateIdempotent=True, falseNotices=0)
     finally:
         # A timeout or a missing handle is not proof of exit. Leave the private
         # fixture intact on every failure, including a failure during cleanup.

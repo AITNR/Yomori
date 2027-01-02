@@ -1,0 +1,12 @@
+<Project>
+  <!-- Share TestHost, production routes and fixture-only staging. Keep the existing
+       friend identity in a separate artifacts directory, without a new product grant. -->
+  <PropertyGroup>
+    <AssemblyName>WebInputEndToEndChecks</AssemblyName>
+    <StartupObject>BrowserProgram</StartupObject>
+  </PropertyGroup>
+  <Import Project="../WebInputEndToEndChecks/WebInputEndToEndChecks.csproj" />
+  <ItemGroup>
+    <Compile Include="../WebInputEndToEndChecks/Program.cs;../WebInputEndToEndChecks/Bridge.cs;../WebInputEndToEndChecks/Host.cs;../WebInputEndToEndChecks/Media.cs" Link="Shared/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

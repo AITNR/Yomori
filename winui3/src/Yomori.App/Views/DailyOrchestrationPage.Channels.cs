@@ -52,6 +52,7 @@ public sealed class PlanChannelRow : ObservableObject
     public bool Enabled { get; }
     public bool Editable { get; }
     public bool CanAdd { get; }
+    public bool CanOpenPicker => CanConfigure;
     public bool Expanded { get; private set; }
     public Visibility AddVisibility { get; }
     public List<PlanScriptRow> Scripts { get; }
@@ -232,7 +233,7 @@ public sealed partial class DailyOrchestrationPage
         string Summary(bool isExpanded)
         {
             var summary = !known ? "此通道已删除，无法运行" :
-                scripts.Count == 0 ? History ? "未安排脚本" : available > 0 ? $"{available} 个脚本可添加" : "请先在「任务设置」中添加脚本" :
+                scripts.Count == 0 ? History ? "未安排脚本" : available > 0 ? $"{available} 个脚本可添加" : "可在「添加脚本」中手动新建" :
                 isExpanded ? rowCount : string.Join(" → ", scripts.Select(s => s.Name)) +
                     (suspendedRows > 0 ? $"（{suspendedRows} 停用）" : string.Empty);
             if (enabled && !History && known)
@@ -282,9 +283,20 @@ public sealed partial class DailyOrchestrationPage
         }, createIfMissing: createQueue);
     }
 
-    private void Undo()
+    private async Task UndoAsync()
     {
-        if (!Editable || _editor is null || !_editor.CanUndo) return;
+        if (!Editable || _editor is null) return;
+        if (!_editor.CanUndo)
+        {
+            if (Dirty || VM.SavedUndoTarget(_editor) is not { } operation) return;
+            var editor = _editor;
+            var confirm = Dialog("撤销上次保存的调整？", "将恢复上次编辑前的任务和排期，运行记录和画面布局保持不变。", "撤销");
+            if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded) return;
+            if (!ReferenceEquals(editor, _editor) || !Editable || Dirty) return;
+            await VM.UndoSavedAsync(editor, operation);
+            if (IsLoaded) ReadCurrent(preserveSlot: true);
+            return;
+        }
         var key = _editor.Undo();
         _document = _editor.Document;
         if (!string.IsNullOrEmpty(key))
@@ -308,7 +320,7 @@ public sealed partial class DailyOrchestrationPage
         Render();
     }
 
-    private void OnUndo(object sender, RoutedEventArgs e) => Undo();
+    private async void OnUndo(object sender, RoutedEventArgs e) => await WithDialog(UndoAsync);
 
     private void OnExpand(object sender, RoutedEventArgs e)
     {
@@ -407,6 +419,9 @@ public sealed partial class DailyOrchestrationPage
     private async void OnAdd(object sender, RoutedEventArgs e)
     {
         if (!Editable || sender is not Button { Tag: string id } || !_channels.TryGetValue(id, out var channel)) return;
+        var generation = _loadGeneration;
+        ManualTarget? target = null;
+        var openManual = false;
         await WithDialog(async () =>
         {
             IndexScripts();
@@ -422,13 +437,16 @@ public sealed partial class DailyOrchestrationPage
             };
             var body = new StackPanel { Spacing = 12, Width = Math.Min(408, Math.Max(240, XamlRoot.Size.Width - 120)) };
             body.Children.Add(new TextBlock { Text = Target + "   ·   " + channel, TextWrapping = TextWrapping.Wrap });
-            body.Children.Add(search);
+            var dialog = Dialog("添加脚本", body, "添加");
+            target = CaptureManualTarget(id);
+            var manual = false;
+            body.Children.Add(ManualSearchRow(search, () => { manual = true; dialog.Hide(); }));
+            dialog.Closed += (_, args) => openManual = manual && args.Result == ContentDialogResult.None;
             body.Children.Add(new ScrollViewer
             {
                 Content = options, MaxHeight = Math.Clamp(XamlRoot.Size.Height - 342, 100, 340),
                 HorizontalScrollMode = ScrollMode.Disabled,
             });
-            var dialog = Dialog("添加脚本", body, "添加");
             dialog.IsPrimaryButtonEnabled = false;
             var boxes = new Dictionary<string, CheckBox>(Ids);
             foreach (var definition in candidates)
@@ -479,6 +497,7 @@ public sealed partial class DailyOrchestrationPage
             };
             dialog.Opened += (_, _) => search.Focus(FocusState.Programmatic);
             if (await DialogHelper.ShowAsync(dialog) != ContentDialogResult.Primary || !IsLoaded || !Editable) return;
+            if (manual || generation != _loadGeneration) return;
 
             IndexScripts();
             var allowed = CandidateDefinitions(id).Select(definition => definition.Id.Trim()).ToHashSet(Ids);
@@ -522,6 +541,11 @@ public sealed partial class DailyOrchestrationPage
             RefreshStrip();
             UpdateFooter();
         });
+        if (!openManual || !IsLoaded || generation != _loadGeneration) return;
+        var manualResult = ManualResult.None;
+        await WithDialog(async () => { manualResult = await AddManualTaskAsync(target, channel); });
+        // WithDialog drains pending Host refreshes, which can clear the previous notice.
+        if (IsLoaded && generation == _loadGeneration) ReportManualResult(manualResult);
     }
 
     private void OnRemove(object sender, RoutedEventArgs e)
@@ -590,7 +614,7 @@ public sealed partial class DailyOrchestrationPage
                         CalendarEntryRules.TryMoveAcross(slot, from.Channel, from.EntryIndex, target);
                 }, createIfMissing: false);
                 if (moved) { Render(); return; }
-                Inform("未移动", "队列已改变，或移动后连接前等待不再位于首项。");
+                Inform("未移动", "目标通道已有该任务、队列已改变，或移动后连接前等待不再位于首项。");
             };
             menu.Items.Add(item);
         }

@@ -1,0 +1,8 @@
+{
+  "profiles": {
+    "WebApiChecks": {
+      "commandName": "Project",
+      "commandLineArgs": "--workspace ab120001-0000-4000-8000-000000000001 --epoch ad120001-0000-4000-8000-000000000001 --server . --bridge-pipe fixture --bridge-pid 12345 --address 192.168.3.130 --port 8443 --prefix 25 --adapter ab120002-0000-4000-8000-000000000001 --network ab120003-0000-4000-8000-000000000001 --certificate fixture"
+    }
+  }
+}

@@ -57,9 +57,9 @@ public sealed partial class WorkspaceAgent
 
     // The reader never names a texture, adapter, account, executable or window binding.
     public async Task<VideoPipe> OpenVideoAsync(int pid, long started, string generation, long adapter,
-        SkyInspection target, string reference, Func<bool> authorized, int milliseconds, CancellationToken wait)
+        SkyInspection target, string reference, Func<bool> authorized, int milliseconds, int fps, CancellationToken wait)
     {
-        if (milliseconds <= 0 || adapter == 0 || !SeparateSession || !_server.SupportsVideoActivation ||
+        if (fps is < 1 or > 60 || milliseconds <= 0 || adapter == 0 || !SeparateSession || !_server.SupportsVideoActivation ||
             !GpuCurrent(generation) || _server.CaptureEpoch(generation) is not int epoch || !authorized() ||
             CheckVideoReader(pid) != started) throw new InvalidOperationException();
         var serverStarted = CheckVideoReader(Environment.ProcessId);
@@ -98,8 +98,8 @@ public sealed partial class WorkspaceAgent
             pair = slot.CreatePair();
             var first = pair.Resource(0);
             var second = pair.Resource(1);
-            var counters = new VideoCounters(() => 30);
-            var video = new WindowVideoRun(_server, source, target.Program, slot, sid, () => 30, () => !Valid(), counters);
+            var counters = new VideoCounters(() => fps);
+            var video = new WindowVideoRun(_server, source, target.Program, slot, sid, () => fps, () => !Valid(), counters);
             async Task<ReadOnlyFrameBuffer.Frame> Capture(CancellationToken ct)
             {
                 var frame = await video.NextAsync(ct);

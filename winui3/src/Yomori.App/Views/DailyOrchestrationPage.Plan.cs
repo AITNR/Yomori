@@ -17,7 +17,8 @@ namespace Yomori.Views;
 
 public sealed partial class DailyOrchestrationPage
 {
-    internal bool HeaderStartAvailable => IsLoaded && _ready && !_busy && !_conflict && _editor is not null;
+    internal bool HeaderStartAvailable => IsLoaded && _ready && !_busy && !_conflict && _editor is not null &&
+        VM.CanEdit && VM.IsCurrentEditor(_editor);
     internal bool ExternalExecutionClean => HeaderStartAvailable && _editor is { IsDirty: false };
     internal long HeaderRevision => _document.Revision;
     internal (string Rule, DateOnly Day, string? Slot) HeaderSelection(DateOnly today) =>
@@ -122,7 +123,8 @@ public sealed partial class DailyOrchestrationPage
         }
         AddSlotButton.IsEnabled = Editable;
         EditSlotButton.IsEnabled = Editable && slots.Count > 0;
-        CalendarModeSwitch.IsEnabled = _ready && !_conflict && !History && _editor is not null;
+        RenderSlotActions(slots);
+        CalendarModeSwitch.IsEnabled = Editable && !Dirty;
         ToolTipService.SetToolTip(CalendarModeSwitch, _editor?.Document.CalendarMode == true
             ? "日历模式已开启：定时时段由主控按本地时间自动触发，需保持程序运行"
             : "日历模式已关闭：定时时段不会自动触发，仍可手动确认启动");
@@ -256,7 +258,7 @@ public sealed partial class DailyOrchestrationPage
             return;
         }
         if (active == _editor.Document.CalendarMode) return;
-        if (_busy || VM.IsRunning || _editor.IsDirty)
+        if (_busy || !Editable || _editor.IsDirty)
         {
             ResetCalendarModeSwitch();
             if (_busy) return;
@@ -264,21 +266,23 @@ public sealed partial class DailyOrchestrationPage
                 VM.IsRunning ? "请等待当前任务结束后再切换。" : "请先保存或放弃当前排期修改，再切换日历模式。");
             return;
         }
-        var title = active ? "启用日历模式？" : "切回旧版启动方式？";
+        var title = active ? "启用日历模式？" : "关闭日历自动运行？";
         var message = active
-            ? "定时时段会在主控运行期间按本地时间自动触发，程序启动后不再自动运行旧队列。已保存的手动时段仍需手动确认。"
+            ? "后台运行期间会按本地时间触发已授权的定时时段。已保存的手动时段仍需手动确认。"
             : "停止后续定时自动触发；手动启动、日历安排与任务库不变。";
         var confirm = Dialog(title, new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap }, "确认切换", "取消");
-        if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded)
+        var editor = _editor;
+        if (await DialogHelper.ShowAsync(confirm) != ContentDialogResult.Primary || !IsLoaded ||
+            !ReferenceEquals(editor, _editor) || !Editable || Dirty)
         {
             ResetCalendarModeSwitch();
             return;
         }
         try
         {
-            _editor.SetMode(active);
+            await VM.SetCalendarModeAsync(editor, active);
+            if (!IsLoaded || !ReferenceEquals(editor, _editor)) return;
             _document = _editor.Document;
-            VM.RefreshCalendarClock();
             Notice.IsOpen = false;
             Render();
         }
@@ -571,7 +575,7 @@ public sealed partial class DailyOrchestrationPage
         if (result != ContentDialogResult.Secondary) return false;
         try
         {
-            _editor.Reload();
+            _editor = VM.CreateCalendarEditor();
             _document = _editor.Document;
             _conflict = false;
             Notice.IsOpen = false;

@@ -159,6 +159,27 @@ public sealed partial class WorkspaceAgent : IDisposable
             throw new InvalidOperationException("目标代理离线、忙碌或会话和能力不匹配，请核对独立通道。");
         return generation;
     }
+    // W4 only checks identity. An input lock grants no input and need not disable viewing.
+    // The pinned manifest narrows the selection pipe ACL before a peer can connect.
+    // The live agent and graphics target must still match at handshake and every check.
+    public (string Account, int Session, string Generation)? ObservationPeer
+    {
+        get
+        {
+            var generation = _server.CurrentGeneration;
+            return generation != null && SeparateSession && GpuCurrent(generation) && Readiness(generation) is "ready" or "busy"
+                ? (_target.Account, _target.Session, generation) : null;
+        }
+    }
+
+    public (string Generation, int Session)? ObservationIdentity(GraphicsTarget target)
+    {
+        var generation = _server.CurrentGeneration;
+        if (generation == null || !SeparateSession || target.Mode != ClientModes.DirectGpu || target.Channel != Channel ||
+            !RdpTargets.IsLocal(target.Host) || !string.Equals(target.User, _target.Account, StringComparison.OrdinalIgnoreCase) ||
+            !GpuCurrent(generation) || Readiness(generation) is not ("ready" or "busy")) return null;
+        return (generation, _target.Session);
+    }
     public string? InspectionGeneration(GraphicsTarget target)
     {
         var generation = _server.CurrentGeneration;

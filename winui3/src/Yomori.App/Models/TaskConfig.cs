@@ -7,6 +7,18 @@ using Yomori.Helpers;
 
 namespace Yomori.Models;
 
+// The form, the undo stack and a pending save share this local asset. Only the
+// generated name goes into the task, even while the editor retains the preview.
+internal sealed class ReplayDraft(Guid id, byte[] profile, IReadOnlyDictionary<Guid, byte[]> templates, byte[]? preview)
+{
+    internal Guid Id { get; } = id;
+    internal string Leaf => Id.ToString("N") + ".json";
+    internal byte[] Profile { get; } = profile;
+    internal IReadOnlyDictionary<Guid, byte[]> Templates { get; } = templates;
+    internal byte[]? Preview { get; } = preview;
+    internal bool Published { get; set; }
+}
+
 /// <summary>父任务启动后按独立延迟安排的操作。列表顺序用于同一时刻到期的子任务。</summary>
 public sealed class SubtaskConfig : ObservableObject
 {
@@ -39,7 +51,17 @@ public sealed class SubtaskConfig : ObservableObject
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? WorkspaceReplayDigest { get; set; }
     [JsonPropertyName("profile_path")]
-    public string ProfilePath { get => _profilePath; set => SetProperty(ref _profilePath, value); }
+    public string ProfilePath
+    {
+        get => _profilePath;
+        set
+        {
+            if (ReplayAsset != null && value != ReplayAsset.Leaf) ReplayAsset = null;
+            SetProperty(ref _profilePath, value);
+        }
+    }
+    [JsonIgnore]
+    internal ReplayDraft? ReplayAsset { get; set; }
     [JsonPropertyName("script_path")]
     public string ScriptPath { get => _scriptPath; set => SetProperty(ref _scriptPath, value); }
     [JsonPropertyName("args")]
@@ -71,7 +93,7 @@ public sealed class SubtaskConfig : ObservableObject
     public SubtaskConfig Clone() => new()
     {
         Id = Id, Name = Name, Enabled = Enabled, Kind = Kind, DelaySeconds = DelaySeconds,
-        Locator = Locator, ProfilePath = ProfilePath, ScriptPath = ScriptPath, Args = Args,
+        Locator = Locator, ProfilePath = ProfilePath, ReplayAsset = ReplayAsset, ScriptPath = ScriptPath, Args = Args,
     };
 }
 

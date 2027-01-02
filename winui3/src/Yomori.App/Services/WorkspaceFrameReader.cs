@@ -144,11 +144,15 @@ internal sealed class WorkspaceFrameReader : IDisposable
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.frame-reader.handshake-timeout.9b27c6e8", handledRoute: true);
             Dispose();
             throw new TimeoutException("Video handshake timed out.");
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.frame-reader.handshake.8873eff7", handledRoute: true);
             Dispose();
             throw;
         }
@@ -203,11 +207,15 @@ internal sealed class WorkspaceFrameReader : IDisposable
         catch (OperationCanceledException) when (io.IsCancellationRequested &&
             !cancellationToken.IsCancellationRequested && !_stopped.IsCancellationRequested)
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.frame-reader.read-timeout.d695c49f", handledRoute: true);
             Dispose();
             throw new TimeoutException("Video frame timed out.");
         }
         catch
         {
+            if (FailureLog.HandledRouteTraceEnabled)
+                FailureLog.Write("catch-route.forwarded.frame-reader.read.9b188213", handledRoute: true);
             Dispose();
             throw;
         }

@@ -10,7 +10,7 @@ internal sealed partial class HostState
     // authenticated listener reports readiness. Only this host can bind it, once.
     private async Task<string> AdmitAgentAsync(Work work, CancellationToken stop)
     {
-        var endpoint = _agent?.Require(work.Channel) ?? throw new InvalidOperationException("代理监听未启用。");
+        var endpoint = (_agent ?? _planAgents)?.Require(work.Channel) ?? throw new InvalidOperationException("代理监听未启用。");
         var elapsed = Stopwatch.StartNew();
         GraphicsSession? owned = null;
         bool requested = false, admitted = false;
@@ -56,7 +56,7 @@ internal sealed partial class HostState
                                 string.Equals(s.Target.User, target.User, StringComparison.OrdinalIgnoreCase)))
                                 throw new InvalidOperationException("该账户已有画面或图形宿主已达上限。");
                             stop.ThrowIfCancellationRequested();
-                            owned = new GraphicsSession(Guid.NewGuid(), target);
+                            owned = new GraphicsSession(Guid.NewGuid(), target, _config.WorkingSetTrimCancellation);
                             _surfaces.Add(owned.Instance, owned);
                             Changed("surface-prepare", work.Channel);
                         }

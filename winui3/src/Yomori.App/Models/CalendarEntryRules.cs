@@ -51,6 +51,9 @@ internal static class CalendarEntryRules
         var destination = destinations.FirstOrDefault() ?? new CalendarQueue { ChannelId = targetId };
         var left = source.Entries.ToList();
         var right = destination.Entries.ToList();
+        // Normalizing duplicates after a move would silently delete the original.
+        var taskId = left[index].TaskId;
+        if (!string.IsNullOrWhiteSpace(taskId) && right.Any(entry => Same(entry.TaskId, taskId))) return false;
         right.Add(left[index]);
         left.RemoveAt(index);
         if (InvalidBeforeConnectWaitCount(left) != 0 || InvalidBeforeConnectWaitCount(right) != 0) return false;

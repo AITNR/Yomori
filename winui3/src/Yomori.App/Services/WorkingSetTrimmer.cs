@@ -25,13 +25,15 @@ namespace Yomori.Services
         ///
         /// <para>⚠️ 只影响常驻页，**不改变提交量** —— 提交量要降只能减少分配。</para>
         /// </summary>
-        public static (long Before, long? After)? TryTrim(string? channelId = null)
+        public static (long Before, long? After)? TryTrim(string? channelId = null, Func<bool>? tryClaim = null)
         {
             var stage = "memory.sample-before-trim";
             try
             {
                 using var process = System.Diagnostics.Process.GetCurrentProcess();
                 var before = process.WorkingSet64 / 1048576;
+                // Recheck the connection and consume its permission after sampling, adjacent to the native call.
+                if (tryClaim != null && !tryClaim()) return null;
                 stage = "memory.empty-working-set";
                 if (!EmptyWorkingSet(process.Handle))
                 {

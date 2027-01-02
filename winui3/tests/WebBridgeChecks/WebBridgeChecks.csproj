@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../fixtures/remote-web-overview.json" Link="remote-web-overview.json" CopyToOutputDirectory="PreserveNewest" />
+    <ProjectReference Include="../../src/Yomori.Contracts/Yomori.Contracts.csproj" />
+    <ProjectReference Include="../../src/Yomori.Host/Yomori.Host.csproj" />
+    <ProjectReference Include="../../src/Yomori.Lan/Yomori.Lan.csproj" />
+    <ProjectReference Include="../../src/Yomori.WebBridge/Yomori.WebBridge.csproj" />
+  </ItemGroup>
+</Project>

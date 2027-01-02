@@ -779,7 +779,7 @@ public sealed partial class MainViewModel
     internal McpUiSnapshot CaptureMcpUiSnapshot()
     {
         EnsureSettingsNumericWatch();
-        var server = App.McpServer;
+        var server = _mcpServer;
         var port = Config.McpPort;
         return new(
             server?.IsEnabled ?? Config.McpEnabled,
@@ -858,7 +858,7 @@ public sealed partial class MainViewModel
             return new(true, false, false, false, CaptureMcpUiSnapshot(), "连续视频流开关未能保存。");
         }
 
-        App.McpServer?.ApplyWindowVideo(Config.McpWindowVideoEnabled, Config.McpWindowVideoFps);
+        _mcpServer?.ApplyWindowVideo(Config.McpWindowVideoEnabled, Config.McpWindowVideoFps);
         return new(true, true, true, false, CaptureMcpUiSnapshot(), "");
     }
 
@@ -875,7 +875,7 @@ public sealed partial class MainViewModel
             return new(true, false, false, false, CaptureMcpUiSnapshot(), "连续视频流帧率未能保存。");
         }
 
-        App.McpServer?.ApplyWindowVideo(Config.McpWindowVideoEnabled, Config.McpWindowVideoFps);
+        _mcpServer?.ApplyWindowVideo(Config.McpWindowVideoEnabled, Config.McpWindowVideoFps);
         return new(true, true, true, false, CaptureMcpUiSnapshot(), "");
     }
 
@@ -925,7 +925,7 @@ public sealed partial class MainViewModel
 
     private bool TryApplyMcpRuntime(bool enabled, int port, out string error)
     {
-        var server = App.McpServer;
+        var server = _mcpServer;
         if (server is null)
         {
             error = "";

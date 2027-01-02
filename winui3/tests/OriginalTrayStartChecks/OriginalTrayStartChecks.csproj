@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Contracts/Yomori.Contracts.csproj" />
+    <Compile Include="../../src/Yomori.Host/HostState.TrayStart.cs" Link="Production/HostState.TrayStart.cs" />
+    <Compile Include="../../src/Yomori.App/StartupRouting.cs" Link="Production/StartupRouting.cs" />
+    <Compile Include="../../src/Yomori.App/Views/MainWindow.TrayStart.cs" Link="Production/MainWindow.TrayStart.cs" />
+    <Compile Include="../../src/Yomori.App/ViewModels/HostPageModels.ShellProjection.cs" Link="Production/HostPageModels.ShellProjection.cs" />
+  </ItemGroup>
+</Project>

@@ -1793,6 +1793,7 @@ var claimedAt = new DateTimeOffset(2026, 12, 28, 8, 0, 0, TimeSpan.FromHours(8))
     finally { DeleteTempDir(directory); }
 }
 
+HostEditorDraftChecks.Run(Check);
 CalendarDomainRulesChecks.Run(Check);
 CalendarClockCoordinatorChecks.Run(Check);
 await CalendarPreparationCoordinatorChecks.RunAsync(Check);

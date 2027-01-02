@@ -10,26 +10,10 @@ using Yomori.Services;
 
 namespace Yomori;
 
-/// <summary>
-/// 自定义入口点（配 DISABLE_XAML_GENERATED_MAIN 使用）。
-///
-/// 为什么要自己写 Main：
-///   WinUI 3 的自动生成 Main 只做「启动 XAML 运行时」一件事，
-///   一旦 XAML 初始化失败（例如运行在非交互式窗口站、缺少桌面会话），
-///   进程就直接退出，App 的异常处理根本没机会执行，连日志都留不下。
-///   实测表现就是「代理被拉起后进程秒退、什么线索都没有」。
-///
-///   自己接管 Main 之后，可以在 XAML 之前先把「谁在启动、在什么环境启动」落到日志，
-///   这样即使后面崩了，也能从日志里看出原因。
-/// </summary>
 public static class Program
 {
-    internal static Guid? HostWorkspace { get; private set; }
-    internal static string? WorkspaceRun { get; private set; }
-
-    /// <summary>M5/M6 自检：--embed-vm host user password 走正式 VM 连接路径（client_mode=embedded）。</summary>
+    // Only the isolated probe process exposes these arguments. WinUI never handles them.
     public static string[]? EmbedVmArgs { get; private set; }
-    public static bool EmbedNoKeys { get; private set; }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
@@ -48,13 +32,7 @@ public static class Program
     private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
 
     private const uint MB_OK = 0x00000000;
-    private const uint MB_YESNOCANCEL = 0x00000003;
-    private const uint MB_YESNO = 0x00000004;
     private const uint MB_ICONWARNING = 0x00000030;
-    private const uint MB_DEFBUTTON2 = 0x00000100;
-    private const uint MB_DEFBUTTON3 = 0x00000200;
-    private const int IDYES = 6;
-    private const int IDNO = 7;
 
     /// <summary>
     /// 任务栏 / 任务栏分组 / 通知归属用的 AppUserModelID。
@@ -99,26 +77,20 @@ public static class Program
     {
         var stage = "app.parse-startup";
         try { Run(args, ref stage); }
-        catch (Exception) when (stage is "app.parse-startup" or "app.workspace-launch" or "app.workspace-xaml")
+        catch (Exception error) when (stage is "app.parse-startup" or "app.probe" or "app.desktop" or "app.activate")
         {
-            // 此时还未进入旧主控。不要记录参数、异常中的路径或写入旧主控的退出标记。
+            // No raw arguments, configuration paths, legacy crash markers or task notifications.
             Environment.ExitCode = 1;
-            MessageBoxW(IntPtr.Zero, stage == "app.workspace-xaml"
-                ? "独立工作区界面启动失败。请检查应用组件是否完整，修复后重试。"
-                : "无法完成启动检查。请检查工作区目录权限和应用组件后重试。",
-                "Yomori — 启动失败", MB_OK | MB_ICONWARNING);
+            FailureLog.Write(stage, code: error.HResult, localOnly: true);
+            if (stage != "app.probe")
+                MessageBoxW(IntPtr.Zero, stage == "app.activate"
+                    ? "无法唤醒已打开的 Yomori。请检查是否从其他目录或以不同权限启动了程序。"
+                    : "界面启动失败。请检查应用组件和目录权限后重试。",
+                    "Yomori — 启动失败", MB_OK | MB_ICONWARNING);
         }
         catch (Exception error)
         {
             FailureLog.Write(stage, error);
-            try { CrashLog.MarkStartupFailure(); }
-            catch (Exception markerError) { FailureLog.Write("app.mark-startup-failure", markerError); }
-            if (stage == "app.start-xaml")
-            {
-                try { DiagnosticRun.Finish(startupFailure: true); }
-                catch (Exception finishError) { FailureLog.Write("app.finish-failed-run", finishError); }
-                AppPaths.WriteStartupError(error);
-            }
             ExitWithDiagnostics(1);
         }
         finally { FailureLog.FlushPending(force: true, waitForWriter: false); }
@@ -134,52 +106,57 @@ public static class Program
 
     private static void Run(string[] args, ref string stage)
     {
-        if (args.Length == 0 || args is ["--host-workspace", ..])
-        {
-            stage = "app.workspace-launch";
-            Guid workspace;
-            string? run = null;
-            if (args.Length == 0)
-            {
-                if (!StartupRouting.TryResolveDefault(WorkspaceLaunchStore.GetOrCreate, WorkspaceLaunchStore.List,
-                    AskWorkspaceRecovery, out workspace))
-                {
-                    Environment.ExitCode = 1;
-                    return;
-                }
-            }
-            else if (!StartupRouting.TryParseWorkspace(args, out workspace, out run))
-            {
-                Environment.ExitCode = 2;
-                return;
-            }
-            HostWorkspace = workspace;
-            WorkspaceRun = run;
-            stage = "app.workspace-xaml";
-            Application.Start(_ =>
-            {
-                var queue = DispatcherQueue.GetForCurrentThread();
-                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
-                new App();
-            });
-            return;
-        }
-        // 部署和诊断工具原本会在整组参数中查找开关。只允许独立、完整的调用进入原处理程序。
-        var worker = args is [TaskLogModelWire.WorkerArgument, ..];
+        // Special processes never compete with the desktop instance. Validate the whole call
+        // before touching logging, configuration, the launch binding or XAML.
+        var worker = StartupRouting.IsModelWorker(args, TaskLogModelWire.WorkerArgument);
         var installMcp = args is ["--install-mcp-defaults"];
         var deploy = args.Length == 1 && AgentAutoDeploy.IsInvocation(args);
         var diagnose = args.Length == 1 && RdpDiagnoseCli.IsInvocation(args);
         var agent = StartupRouting.IsLegacyAgent(args);
         var host = StartupRouting.IsRdpHost(args);
-        if (args is ["--legacy-ui"])
-        {
-            if (MessageBoxW(IntPtr.Zero,
-                "旧主控使用原有配置，已启用的日历计划可能自动执行任务。确定要打开旧主控吗？",
-                "Yomori — 打开旧主控", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
-        }
-        else if (!worker && !installMcp && !deploy && !diagnose && !agent && !host && !StartupRouting.IsGraphicsProbe(args))
+        var graphics = StartupRouting.IsGraphicsProbe(args);
+        var desktop = StartupRouting.TryParseDesktop(args, out var activation);
+        if (!worker && !installMcp && !deploy && !diagnose && !agent && !host && !graphics && !desktop)
         {
             Environment.ExitCode = 2;
+            return;
+        }
+
+        if (desktop || graphics)
+        {
+            stage = "app.desktop";
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            if (!RdpSessionService.IsElevated)
+            {
+                Environment.ExitCode = 3;
+                MessageBoxW(IntPtr.Zero, "请以管理员身份启动 Yomori。", "Yomori — 需要管理员权限", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            var probe = Array.IndexOf(args, "--embed-vm");
+            if (graphics && probe >= 0)
+            {
+                stage = "app.probe";
+                EmbedVmArgs = args[(probe + 1)..(probe + 4)];
+                try { Environment.ExitCode = CheckEmbeddedFrame(EmbedVmArgs); }
+                finally { EmbedVmArgs = null; }
+                return;
+            }
+            // Rendering switches without a target retain the same window and grant no privileges.
+            using var instance = new SingleInstance();
+            if (!instance.TryClaim())
+            {
+                stage = "app.activate";
+                if (!instance.SignalExistingAsync(activation).GetAwaiter().GetResult())
+                    throw new InvalidOperationException();
+                return;
+            }
+            ApplyAppUserModelId();
+            Application.Start(_ =>
+            {
+                var queue = DispatcherQueue.GetForCurrentThread();
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
+                new App(instance, activation);
+            });
             return;
         }
 
@@ -238,14 +215,6 @@ public static class Program
             return;
         }
 
-        // M5/M6 自检：--embed-vm host user password [--embed-nokeys]
-        var probe = Array.IndexOf(args, "--embed-vm");
-        if (probe >= 0)
-        {
-            EmbedVmArgs = args[(probe + 1)..(probe + 4)];
-            EmbedNoKeys = Array.Exists(args, a => a == "--embed-nokeys");
-        }
-
         // 通道宿主（<c>--rdp-host</c>）：一个通道一个进程，承载该通道的 mstscax。
         //
         // 与代理同样在 Application.Start 之前分流、不进 WinUI —— 宿主只做「建窗口 +
@@ -281,35 +250,25 @@ public static class Program
             stage = "app.rdp-diagnose";
             ExitWithDiagnostics(RdpDiagnoseCli.Run(), stage);
         }
+    }
 
-        ApplyAppUserModelId();
-
-        // 单实例：窗口能收进状态栏之后，程序"看不见但还在跑"，用户很容易再双击一次 exe。
-        // 没有这道闸门就是两个进程、两个托盘图标、两套任务（两条脚本可能抢同一个存档）。
-        // 必须放在创建窗口之前：已有实例时把它的窗口叫出来，本进程立刻退出。
-        stage = "app.claim-main-instance";
-        if (!SingleInstance.TryClaim())
+    // Standalone, display-only diagnostic. No channel edits, saved credentials, input or VM.
+    private static int CheckEmbeddedFrame(string[] target)
+    {
+        using var client = new RdpEmbeddedClient();
+        var first = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.FrameArrived += (_, frame) =>
         {
-            SingleInstance.SignalExisting();
-            return;
-        }
-
-        stage = "app.begin-main-run";
-        if (SingleInstance.IsOwner)
+            if (frame.Width > 0 && frame.Height > 0) first.TrySetResult(true);
+        };
+        client.ErrorOccurred += (_, _) => first.TrySetResult(false);
+        client.Disconnected += (_, _) => first.TrySetResult(false);
+        if (!client.Connect(new RdpConnectInfo
         {
-            DiagnosticRun.StartForPrimary(AppPaths.LogDir);
-            CrashLog.BeginPrimaryRun();
-        }
-
-        stage = "app.start-xaml";
-        Application.Start(_ =>
-        {
-            var queue = DispatcherQueue.GetForCurrentThread();
-            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
-            new App();
-        });
-        stage = "app.finish-main-run";
-        DiagnosticRun.Finish();
+            Host = target[0], Username = target[1], Password = target[2], UseGfx = true, EnableAudio = false
+        })) return 1;
+        if (!first.Task.Wait(TimeSpan.FromSeconds(20)) || !first.Task.Result) return 1;
+        return client.TryGetFrameInfo(out _, out _, out _) ? 0 : 1;
     }
 
     /// <summary>
@@ -355,16 +314,5 @@ public static class Program
         }
 
         ExitWithDiagnostics(3, "app.elevation-refused");
-    }
-
-    private static StartupRouting.Answer AskWorkspaceRecovery(string prompt)
-    {
-        return MessageBoxW(IntPtr.Zero, prompt, "Yomori — 默认工作区不可用",
-            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3) switch
-        {
-            IDYES => StartupRouting.Answer.Yes,
-            IDNO => StartupRouting.Answer.No,
-            _ => StartupRouting.Answer.Cancel
-        };
     }
 }
