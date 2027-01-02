@@ -46,7 +46,7 @@ internal sealed class SingleInstance : IDisposable
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
         timeout.CancelAfter(TimeSpan.FromSeconds(8)); // the winner may still be loading WinUI
         using var pipe = new NamedPipeClientStream(".", _name, PipeDirection.InOut,
-            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, TokenImpersonationLevel.Identification);
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
         await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
         LocalPipe.Verify(pipe, _image);
         await pipe.WriteAsync(bytes, timeout.Token).ConfigureAwait(false);
