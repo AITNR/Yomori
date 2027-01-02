@@ -15,6 +15,7 @@
     <Compile Include="..\..\src\Yomori.App\Services\DiagnosticBuild.cs" Link="Production\DiagnosticBuild.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FileLogger.cs" Link="Production\FileLogger.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\FailureLog.cs" Link="Production\FailureLog.cs" />
+    <Compile Include="..\HostSessionChecks\IsolatedFailureLog.cs" Link="IsolatedFailureLog.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\NativeMethods.cs" Link="Production\NativeMethods.cs" />
     <Compile Include="..\..\src\Yomori.App\Services\ControllerSessionReturnService.cs" Link="Production\ControllerSessionReturnService.cs" />
     <Compile Include="..\..\src\Yomori.App\Models\ControllerSessionReturnModels.cs" Link="Production\ControllerSessionReturnModels.cs" />

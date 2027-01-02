@@ -91,9 +91,9 @@ internal static class SkydiveLive
 
     // A connection check never
     // acquires a capture slot, sends a prompt or grants control.
-    internal sealed record Drive(WindowGpuCapture Capture, FreeRdpChannelInput? Input, string TaskText, SkyRunControl Control,
+    internal sealed record Drive(SkyLiveSource Capture, FreeRdpChannelInput? Input, string TaskText, SkyRunControl Control,
         Func<CancellationToken, Task<(CodexFrame Frame, string Proof)>> Observe,
-        Func<SkyStep, CodexFrame, CancellationToken, Task> Execute, BoundControlExecutor? Bound, SkyStopTrace StopTrace)
+        Func<SkyStep, CodexFrame, CancellationToken, Task> Execute, ISkyLiveControl? Bound, SkyStopTrace StopTrace)
     {
         internal int Confirmed => Bound?.Confirmed ?? Input!.Confirmed;
     }
@@ -172,8 +172,7 @@ internal static class SkydiveLive
                                 // The peer cannot process an incomplete packet. A muted PCM frame
                                 // commits with a zero tombstone and is discarded before encoding.
                                 send.Write(data.Span[..^1]);
-                                var target = drive.Capture.Window.Target;
-                                target.Server.CommitObservation(target.Generation, target.Epoch, () =>
+                                drive.Capture.CommitAsync(() =>
                                 {
                                     token.ThrowIfCancellationRequested();
                                     if (pcm == null) send.WriteByte(data.Span[^1]);
@@ -306,7 +305,7 @@ internal static class SkydiveLive
                     try { await requireAccount(cancellation); }
                     finally { stages!.End("account-rpc", began); }
                 }, token);
-                bool canPoll = Version.TryParse(capture.Window.Target.Server.AgentVersion, out var agentVersion) &&
+                bool canPoll = Version.TryParse(capture.AgentVersion, out var agentVersion) &&
                     agentVersion >= new Version(3, 2, 27);
                 status("会话已创建，正在核验首帧…");
                 var round = new SkyConsoleRound(() => Environment.TickCount64);
@@ -495,13 +494,11 @@ internal static class SkydiveLive
                     {
                         check();
                         token.ThrowIfCancellationRequested();
-                        var target = capture.Window.Target;
                         // One framed write on the existing pipe, initiated under the generation
                         // gate. Do not await I/O under that gate or hold the writer for the ACK.
                         var write = textStart.TryWrite(drive.Control, flow, Environment.TickCount64,
                             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), packet =>
-                                target.Server.CommitObservation(target.Generation, target.Epoch,
-                                    () => send.WriteAsync(packet, token)));
+                                capture.CommitAsync(() => send.WriteAsync(packet, token)));
                         if (write is not { } started) return null;
                         drive.Control.InstructionStatus?.Invoke(started.Id, "sending");
                         await started.Write;
@@ -640,7 +637,8 @@ internal static class SkydiveLive
                         publishedBinding = capture.ConfirmedBinding;
                         drive.Bound?.Sent(width, height);
                         if (drive.Bound?.ObserveOnly == true && (count == 0 || capture.ForegroundChanged))
-                            drive.Control.Hint("当前前台归属或焦点尚未核实，仅查看，不投递操作。", false);
+                            drive.Control.Hint(drive.Bound is WorkspaceLiveObserver ? "本轮仅观察，未授权键鼠。" :
+                                "当前前台归属或焦点尚未核实，仅查看，不投递操作。", false);
                         previous = stamp;
                         lastVideo = Environment.TickCount64;
                         textStart.Published(lastVideo, stamp);
@@ -904,7 +902,8 @@ internal static class SkydiveLive
                                     {
                                         if (!Authorized(command.Received)) throw new SkyRefusal(SkyDeny.Superseded,
                                             command.Received < firstVideoAt ? 4 : !drive.Control.MediaReady ? 5 : 6);
-                                        if (command.Received > Environment.TickCount64 || (!console || batch.TargetBinding == null) && Environment.TickCount64 - command.Received >= 5000) throw new SkyRefusal(SkyDeny.Stale);
+                                        if (command.Received > Environment.TickCount64 || (!console || capture is WorkspaceLiveSource || batch.TargetBinding == null) &&
+                                            Environment.TickCount64 - command.Received >= 5000) throw new SkyRefusal(SkyDeny.Stale);
                                         if (!finish) drive.Control.ShowProgress("收到操作");
                                         if (finish)
                                         {
@@ -973,7 +972,9 @@ internal static class SkydiveLive
                                     if (Replaced(batch)) batch.ReplaceQueued();
                                     else batch.Deny(refusal.Reason);
                                     rejectedGroups++;
-                                    drive.Control.Hint(executor.ObserveOnly ? "仅可查看，等待目标就绪。" : refusal.Reason switch
+                                    drive.Control.Hint(executor is WorkspaceLiveControl live && live.PartiallyExecuted(batch) ? "本组已有操作投递，剩余操作已中止，不会重发。" :
+                                        executor is WorkspaceLiveObserver ? "本轮仅观察，未授权键鼠。" :
+                                        executor.ObserveOnly ? "仅可查看，等待目标就绪。" : refusal.Reason switch
                                     {
                                         SkyDeny.Policy => "当前桌面或控件不支持此操作，未执行。",
                                         SkyDeny.Cursor or SkyDeny.Position => "未确认指针位置或落点，未执行本步。",

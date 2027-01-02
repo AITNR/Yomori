@@ -15,7 +15,8 @@ public sealed class CalendarEditor
     private static readonly JsonSerializerOptions CompareJson = new() { WriteIndented = false };
     private static readonly string[] WeekNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
 
-    private readonly CalendarStore _store;
+    private readonly CalendarStore? _store;
+    private readonly Func<CalendarDocument>? _snapshot;
     private readonly List<UndoEntry> _undo = new();
     private CalendarDocument _saved;
     private CalendarDocument _document;
@@ -23,6 +24,13 @@ public sealed class CalendarEditor
     public CalendarDocument Document => _document;
     public bool IsDirty => !SameDraft(_saved, _document);
     public bool CanUndo => _undo.Count > 0;
+
+    internal CalendarEditor(Func<CalendarDocument> snapshot)
+    {
+        _snapshot = snapshot;
+        _document = snapshot();
+        _saved = _document.Copy();
+    }
 
     public CalendarEditor(CalendarStore store)
     {
@@ -134,12 +142,20 @@ public sealed class CalendarEditor
         var restored = entry.Snapshot.Copy();
         restored.Revision = _saved.Revision;
         restored.Runs = current.Runs;
+        if (_snapshot != null)
+        {
+            // A desktop rule edit never owns task definitions or global switches.
+            restored.Library = current.Library;
+            restored.CalendarMode = current.CalendarMode;
+            restored.Migrated = current.Migrated;
+        }
         _document = restored;
         return entry.Key;
     }
 
     public void Save()
     {
+        if (_store is null) throw new InvalidOperationException("请由后台确认排期保存。");
         for (var attempt = 0; attempt < SaveAttempts; attempt++)
         {
             var latest = ReadStore();
@@ -154,6 +170,23 @@ public sealed class CalendarEditor
     }
 
     public void Reload() => AdoptSynced(ReadStore());
+
+    internal void AcceptSaved(CalendarDocument submitted, long revision)
+    {
+        var saved = ReadStore();
+        if (saved.Revision != revision || revision != submitted.Revision + 1 ||
+            _saved.Revision != submitted.Revision || !SameRules(saved, submitted))
+            throw new InvalidOperationException("保存冲突，后台排期已变化。当前草稿已保留。");
+        if (SameRules(_document, submitted))
+        {
+            AdoptSynced(saved);
+            return;
+        }
+        // Changes made after the request was packed still belong to this editor.
+        _saved = saved.Copy();
+        _document.Revision = saved.Revision;
+        _document.Runs = CloneRuns(saved.Runs);
+    }
 
     public void RefreshLibrary()
     {
@@ -181,6 +214,7 @@ public sealed class CalendarEditor
 
     public void SetMode(bool active)
     {
+        if (_store is null) throw new InvalidOperationException("请由后台确认日历模式。");
         if (IsDirty)
             throw new InvalidOperationException("存在未保存的日历草稿，不能切换日历模式；请先保存或放弃草稿。");
         for (var attempt = 0; attempt < SaveAttempts; attempt++)
@@ -211,7 +245,7 @@ public sealed class CalendarEditor
 
     private CalendarDocument ReadStore()
     {
-        var document = _store.Read();
+        var document = _snapshot is null ? _store!.Read() : _snapshot();
         return document ?? throw new InvalidDataException("无法读取日历配置。");
     }
 
@@ -453,7 +487,7 @@ public sealed class CalendarEditor
             ? slots ?? new()
             : _document.Daily ?? new();
 
-    private static void NormalizeDraft(CalendarDocument document)
+    private void NormalizeDraft(CalendarDocument document)
     {
         document.Daily = NormalizeSlots(document.Daily, "daily");
         var week = new Dictionary<int, List<CalendarSlot>>();
@@ -480,7 +514,7 @@ public sealed class CalendarEditor
         document.Days = days;
     }
 
-    private static List<CalendarSlot> NormalizeSlots(IEnumerable<CalendarSlot>? slots, string key)
+    private List<CalendarSlot> NormalizeSlots(IEnumerable<CalendarSlot>? slots, string key)
     {
         var result = new List<CalendarSlot>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -509,7 +543,7 @@ public sealed class CalendarEditor
         return text;
     }
 
-    private static List<CalendarQueue> NormalizeQueues(
+    private List<CalendarQueue> NormalizeQueues(
         IEnumerable<CalendarQueue>? queues,
         string key,
         string slotId)
@@ -536,7 +570,7 @@ public sealed class CalendarEditor
         return result;
     }
 
-    private static List<CalendarEntry> NormalizeEntries(IEnumerable<CalendarEntry>? entries)
+    private List<CalendarEntry> NormalizeEntries(IEnumerable<CalendarEntry>? entries)
     {
         var result = new List<CalendarEntry>();
         var taskIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -544,7 +578,9 @@ public sealed class CalendarEditor
         {
             if (source is null) continue;
             var taskId = (source.TaskId ?? "").Trim();
-            if (taskId.Length > 0 && !taskIds.Add(taskId)) continue;
+            // Older schedules may already contain repeated references. Keep every
+            // existing row in Host snapshots when editing another channel or rule.
+            if (_snapshot == null && taskId.Length > 0 && !taskIds.Add(taskId)) continue;
             result.Add(new CalendarEntry
             {
                 TaskId = taskId,
@@ -657,7 +693,10 @@ public sealed class CalendarEditor
         left.CalendarMode == right.CalendarMode
         && left.Migrated == right.Migrated
         && LibraryEqual(left.Library, right.Library)
-        && SlotsEqual(left.Daily, right.Daily)
+        && SameRules(left, right);
+
+    private static bool SameRules(CalendarDocument left, CalendarDocument right) =>
+        SlotsEqual(left.Daily, right.Daily)
         && MapEqual(left.Week, right.Week)
         && MapEqual(left.Days, right.Days)
         && BindingsEqual(left.Bindings, right.Bindings);

@@ -1,7 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Threading.Tasks;
-using Microsoft.UI.Dispatching;
+using Yomori.Contracts;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -13,42 +13,21 @@ using Yomori.Services;
 
 namespace Yomori.Views;
 
-/// <summary>
-/// 首次启动初始化向导弹窗（程序内 ContentDialog）。步骤切换与按钮状态都在这里；异步编排在 <see cref="InitWizardController"/>。
-/// </summary>
-/// <remarks>
-/// <para>两种模式：<b>首次启动</b>（不可跳过，关闭弹窗 = 退出程序，完成才写 completed）；
-/// <b>重新观看</b>（设置页进入，每一步都能「跳过」进下一步，不写 completed，关弹窗回设置页）。
-/// 重看模式第三步照常跑真实检测 / 解锁（用户确认）。</para>
-/// <para>控制器事件经 <see cref="DispatcherQueue.TryEnqueue(Action)"/> 回到 UI 线程，
-/// 所以这里的事件处理器可以直接写控件 —— 不需要再自己切线程。</para>
-/// </remarks>
 public sealed partial class InitWizardDialog : ContentDialog
 {
     private InitWizardController? _controller;
-    private AppConfig? _config;
-    private RdpUnlockSnapshot? _iniSnapshot;
-    private bool _completing;
-    private bool _replay;
-    private bool _privacyPolicyLoaded;
+    private bool _busy, _saving, _replay, _privacyPolicyLoaded;
+    private readonly string _diagnosticId = Guid.NewGuid().ToString("N")[..12];
     private readonly ViewMotion _stepMotion = new();
     private string? _visibleStep;
 
     private readonly Ellipse[] _stepDots;
     private readonly FontIcon[] _stepChecks;
     private readonly Rectangle[] _stepLines;
-    private readonly InitWizardState _state;
-
-    /// <summary>只有点「完成」才触发（关闭弹窗走 Exit，不触发），App 据此回主窗口。重看模式不触发。</summary>
     public event Action? Completed;
 
-    public InitWizardDialog() : this(new InitWizardState(System.IO.Path.Combine(AppPaths.BaseDir, "init-wizard.json")))
+    public InitWizardDialog()
     {
-    }
-
-    internal InitWizardDialog(InitWizardState state)
-    {
-        _state = state;
         InitializeComponent();
         Unloaded += (_, _) => _stepMotion.Stop();
 
@@ -60,7 +39,7 @@ public sealed partial class InitWizardDialog : ContentDialog
         // 必须像 MainWindow 标题栏那样走绝对路径。缺图不阻止启动。
         try
         {
-            var logoPath = System.IO.Path.Combine(AppPaths.AssetsDir, "logo.png");
+            var logoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "logo.png");
             if (System.IO.File.Exists(logoPath))
             {
                 WelcomeLogo.Source = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(
@@ -69,82 +48,27 @@ public sealed partial class InitWizardDialog : ContentDialog
         }
         catch (Exception error)
         {
-            FailureLog.Write("init-wizard.load-logo", error, _state.DiagnosticId, level: FailureLog.Level.Warning);
+            FailureLog.Write("init-wizard.load-logo", error, _diagnosticId, level: FailureLog.Level.Warning);
         }
 
-        // 退出按钮和 Esc 都走 Closing；首次启动退出程序，重看模式返回设置页。
         Closing += (_, args) =>
         {
-            if (_completing)
-            {
-                return;
-            }
-
-            _controller?.Cancel();
-            if (!_replay)
-            {
-                // 留住弹窗避免一闪而过，然后退出整个进程
-                args.Cancel = true;
-                Application.Current.Exit();
-            }
+            // Once a settings write has been issued, wait for the authoritative reply.
+            if (_saving) { args.Cancel = true; return; }
+            _controller?.Dispose();
         };
+        Unloaded += (_, _) => _controller?.Dispose();
     }
 
-    /// <summary>
-    /// 由 App（首次启动）或设置页（重新观看）在配置读完后调用。
-    /// </summary>
-    /// <param name="config">当前配置，交给控制器。</param>
-    /// <param name="replay">true = 设置页「重新观看引导」：不写 completed、每步可跳过、关窗回设置页。</param>
-    public void Start(AppConfig config, bool replay = false)
+    public void Start(bool replay = false)
     {
-        _config = config;
+        if (_controller != null) return;
         _replay = replay;
-        ExitButton.Content = replay ? "关闭引导" : "退出 Yomori";
+        _controller = new InitWizardController(App.Wizard);
         CloseHintText.Visibility = replay ? Visibility.Collapsed : Visibility.Visible;
-        ApplyBackdropPreference();
-        PrivacyPolicyExpander.Content = PrivacyPolicyView.CreateContent(out _privacyPolicyLoaded, _state.DiagnosticId);
+        PrivacyPolicyExpander.Content = PrivacyPolicyView.CreateContent(out _privacyPolicyLoaded, _diagnosticId);
         PrivacyPolicyExpander.IsExpanded = !_privacyPolicyLoaded;
-        // ContentDialog 用 GetForCurrentThread（与 CloseConfirmDialog 一致）；Start 由 UI 线程调用
-        var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread()
-                    ?? throw new InvalidOperationException("初始化向导必须在 UI 线程 Start。");
-        _controller = new InitWizardController(queue, config, _state.DiagnosticId);
-        _controller.StatusChanged += text => StatusText.Text = text;
-        _controller.ProgressChanged += (step, total, text) =>
-            ProgressText.Text = $"第 {step}/{total} 步 —— {text}";
-        _controller.Succeeded += _ => ShowDone();
-        _controller.NeedIni += snapshot =>
-        {
-            _iniSnapshot = snapshot;
-            IniVersionText.Text = InitWizardPlan.IniVersionLabel
-                + (string.IsNullOrEmpty(snapshot.TermsrvVersion)
-                    ? "（读取失败）"
-                    : snapshot.TermsrvVersion)
-                + (string.IsNullOrEmpty(snapshot.TermsrvVersionText)
-                    ? ""
-                    : "；版本字符串：" + snapshot.TermsrvVersionText);
-            IniErrorText.Text = "";
-            IniErrorRow.Visibility = Visibility.Collapsed;
-            ShowStep(InitWizardPlan.IniId);
-        };
-        _controller.Failed += ShowFailure;
-        _controller.IniRejected += message =>
-        {
-            IniErrorText.Text = message;
-            IniErrorRow.Visibility = string.IsNullOrWhiteSpace(message) ? Visibility.Collapsed : Visibility.Visible;
-        };
-
         ShowStep(InitWizardPlan.WelcomeId);
-        // 检测链只在用户真正走到第三页时才启动（欢迎页不能提前跑）
-    }
-
-    // ---- 进度条与背景 ----
-
-    private void ApplyBackdropPreference()
-    {
-        if (_config?.Backdrop == WindowBackdrops.Solid)
-        {
-            Root.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0xFF, 0x1C, 0x1C, 0x1E));
-        }
     }
 
     private void UpdateStepBar(string step)
@@ -240,6 +164,15 @@ public sealed partial class InitWizardDialog : ContentDialog
 
     private void ShowDone()
     {
+        var view = _controller!.Basis;
+        var policy = view.Profile!.Policy!;
+        static string Flag(bool enabled) => enabled ? "已开启" : "已关闭";
+        HostRightsText.Text = $"本机执行{Flag(view.CanRunLocal)}，通道代理{Flag(policy.AgentEnabled)}，" +
+            $"图形{Flag(view.AllowGraphics)}，手动输入{Flag(view.AllowInput)}。完成引导不会增加这些权限。";
+        ScheduleText.Text = view.Automatic
+            ? "日历自动运行已开启。已授权的后台可按计划执行任务。仅退出界面不会停止后台。"
+            : "日历自动运行已关闭。完成引导不会启动脚本。";
+        FinishButton.Content = _replay ? "关闭引导" : view.Automatic ? "完成并允许按日历运行" : "完成引导";
         ShowStep(InitWizardPlan.DoneId);
     }
 
@@ -268,45 +201,18 @@ public sealed partial class InitWizardDialog : ContentDialog
         SkipButton.Visibility = _replay ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    /// <summary>
-    /// 重新观看模式：跳过当前步，进入下一步。
-    /// 顺序与状态机一致：欢迎 → 安全软件 → 检测 → INI → 完成；
-    /// 完成页与原因页的「跳过」= 关窗回设置页（不再往下走）。
-    /// </summary>
     private void OnSkipClick(object sender, RoutedEventArgs e)
     {
-        if (!_replay)
-        {
-            return;
-        }
-
-        if (PageWelcome.Visibility == Visibility.Visible)
-        {
-            if (PrivacyConsentCheckBox.IsChecked != true) return;
+        if (!_replay || _saving) return;
+        if (PageWelcome.Visibility == Visibility.Visible && PrivacyConsentCheckBox.IsChecked == true)
             ShowStep(InitWizardPlan.RdpConfirmId);
-        }
-        else if (PageRdpConfirm.Visibility == Visibility.Visible)
-        {
-            CloseReplay();
-        }
-        else if (PageDetect.Visibility == Visibility.Visible)
-        {
-            // 检测还在跑就先取消，避免跳过之后它在后台继续改系统
-            _controller?.Cancel();
-            ShowStep(InitWizardPlan.DoneId);
-        }
-        else
-        {
-            // INI 页 / 原因页 / 完成页的跳过都直接关窗回设置页
-            CloseReplay();
-        }
+        else Hide();
     }
 
-    // ---- 事件 ----
     private void RestoreWelcomeUploadChoice()
     {
-        PrivacyConsentCheckBox.IsChecked = _privacyPolicyLoaded;
-        TelemetrySwitch.IsOn = _privacyPolicyLoaded && (_config?.TelemetryUploadChoice ?? !_replay);
+        PrivacyConsentCheckBox.IsChecked = false;
+        TelemetrySwitch.IsOn = _privacyPolicyLoaded && _controller?.Basis.Profile?.Policy?.UploadChoice == true;
     }
 
     private void OnPrivacyConsentChanged(object sender, RoutedEventArgs e)
@@ -316,11 +222,11 @@ public sealed partial class InitWizardDialog : ContentDialog
 
     private void UpdateWelcomeConsent()
     {
-        var agreed = PrivacyConsentCheckBox.IsChecked == true;
+        var agreed = _privacyPolicyLoaded && PrivacyConsentCheckBox.IsChecked == true;
         NextButton.IsEnabled = agreed;
         SkipButton.IsEnabled = agreed;
         TelemetrySwitch.IsEnabled = _privacyPolicyLoaded && agreed;
-        if (!TelemetrySwitch.IsEnabled) TelemetrySwitch.IsOn = false;
+        if (!_privacyPolicyLoaded) TelemetrySwitch.IsOn = false;
     }
 
     private void OnRdpChangeToggled(object sender, RoutedEventArgs e)
@@ -331,107 +237,129 @@ public sealed partial class InitWizardDialog : ContentDialog
         }
     }
 
-    private void OnNextClick(object sender, RoutedEventArgs e)
+    private async void OnNextClick(object sender, RoutedEventArgs e)
     {
+        if (_busy || _controller is not { Closed: false } controller) return;
         if (PageWelcome.Visibility == Visibility.Visible)
         {
-            if (PrivacyConsentCheckBox.IsChecked != true) return;
-            var upload = _privacyPolicyLoaded && TelemetrySwitch.IsOn;
-            if (App.Wizard?.TrySetTelemetryUpload(upload, uploadOnStartup: !_replay,
-                    correlation: _state.DiagnosticId) != true)
+            if (PrivacyConsentCheckBox.IsChecked != true || !_privacyPolicyLoaded) return;
+            _saving = _busy = true;
+            NextButton.IsEnabled = PrivacyConsentCheckBox.IsEnabled = TelemetrySwitch.IsEnabled = false;
+            try
             {
-                TelemetrySwitch.IsOn = _privacyPolicyLoaded && (_config?.TelemetryUploadChoice ?? !_replay);
-                TelemetrySaveErrorText.Text = $"保存上报设置失败，请重试。诊断编号 {_state.DiagnosticId}";
-                TelemetrySaveErrorText.Visibility = Visibility.Visible;
-                return;
+                if (!await controller.ChooseAsync(TelemetrySwitch.IsOn)) throw new InvalidOperationException();
+                if (!controller.Closed) ShowStep(InitWizardPlan.RdpConfirmId);
             }
-            ShowStep(InitWizardPlan.RdpConfirmId);
-            return;
+            catch (Exception error)
+            {
+                if (controller.Closed) return;
+                if (error is not OperationCanceledException { CancellationToken.IsCancellationRequested: true })
+                    FailureLog.Write("init-wizard.save-choice", code: error.HResult, localOnly: true, coalesce: true);
+                TelemetrySwitch.IsOn = App.Wizard.WizardSnapshot?.Profile?.Policy?.UploadChoice == true;
+                TelemetrySaveErrorText.Text = "未能确认上报选择，请检查后台状态后重新打开引导。";
+                TelemetrySaveErrorText.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                _saving = _busy = false;
+                if (!controller.Closed && PageWelcome.Visibility == Visibility.Visible)
+                {
+                    PrivacyConsentCheckBox.IsEnabled = true;
+                    UpdateWelcomeConsent();
+                }
+            }
         }
+        else if (PageRdpConfirm.Visibility == Visibility.Visible && RdpChangeConfirm.IsOn)
+            await RunSetupAsync(null);
+    }
 
-        if (PageRdpConfirm.Visibility == Visibility.Visible && RdpChangeConfirm.IsOn)
+    private async Task RunSetupAsync(string? text)
+    {
+        if (_busy || !RdpChangeConfirm.IsOn || _controller is not { Closed: false } controller) return;
+        _busy = true;
+        ShowStep(InitWizardPlan.DetectId);
+        StatusText.Text = "正在核对本机配置…";
+        ProgressText.Text = "";
+        try
         {
-            // 第二页勾选 = RdpChangeConfirmed=true 的人工确认门禁
-            ShowStep(InitWizardPlan.DetectId);
-            _ = _controller!.RunAsync();
+            var progress = new Progress<WizardProgress>(status =>
+            {
+                if (controller.Closed || _visibleStep != InitWizardPlan.DetectId) return;
+                StatusText.Text = status.Message;
+                ProgressText.Text = status.Total > 0 ? $"第 {status.Step}/{status.Total} 步" : "";
+            });
+            var result = await controller.RunAsync(text, progress);
+            if (controller.Closed) return;
+            if (result.State == "ready") ShowDone();
+            else if (controller.CanSubmitIni)
+            {
+                IniVersionText.Text = InitWizardPlan.IniVersionLabel + result.Version;
+                IniErrorText.Text = result.Message;
+                IniErrorRow.Visibility = Visibility.Visible;
+                ShowStep(InitWizardPlan.IniId);
+            }
+            else ShowFailure(new("本机检查", result.Message, "核对系统状态后重新确认。"));
         }
+        catch (Exception error)
+        {
+            if (!controller.Closed)
+            {
+                if (error is not OperationCanceledException { CancellationToken.IsCancellationRequested: true })
+                    FailureLog.Write("init-wizard.run-setup", code: error.HResult, localOnly: true, coalesce: true);
+                ShowFailure(new("核对后台结果", "初始化结果尚未确认。", "请重新接入并核对原操作，勿重复提交。"));
+            }
+        }
+        finally { _busy = false; }
     }
 
     private void OnGetIniClick(object sender, RoutedEventArgs e) =>
         _ = Launcher.LaunchUriAsync(new Uri(InitWizardPlan.GetIniUrl));
 
-    private void OnSubmitIniClick(object sender, RoutedEventArgs e)
+    private async void OnSubmitIniClick(object sender, RoutedEventArgs e)
     {
-        if (_iniSnapshot is null)
+        if (_controller?.CanSubmitIni != true || _busy) return;
+        if (string.IsNullOrWhiteSpace(IniBox.Text) || IniBox.Text.Length > 65536)
         {
+            IniErrorText.Text = "请粘贴对应版本的配置，最多 65536 个字符。";
+            IniErrorRow.Visibility = Visibility.Visible;
             return;
         }
-
-        IniSubmitButton.IsEnabled = false;
-        IniErrorText.Text = "";
-        IniErrorRow.Visibility = Visibility.Collapsed;
-        _ = SubmitIniThenRestoreAsync();
-    }
-
-    private async Task SubmitIniThenRestoreAsync()
-    {
-        try
-        {
-            await _controller!.SubmitIniAsync(IniBox.Text, _iniSnapshot!, default);
-        }
-        finally
-        {
-            IniSubmitButton.IsEnabled = true;
-        }
+        await RunSetupAsync(IniBox.Text);
     }
 
     private void OnRetryClick(object sender, RoutedEventArgs e)
     {
-        ShowStep(InitWizardPlan.DetectId);
-        _ = _controller!.RunAsync();
+        if (_busy || _controller is not { Closed: false }) return;
+        RdpChangeConfirm.IsOn = false;
+        ShowStep(InitWizardPlan.RdpConfirmId);
     }
 
-    private void OnExitClick(object sender, RoutedEventArgs e) => Hide();
-
-    private void OnFinishClick(object sender, RoutedEventArgs e) => Complete();
-
-    /// <summary>首次启动时写 completed 标记、关窗并触发 Completed。重看模式只关窗。</summary>
-    private void Complete()
+    private void OnExitClick(object sender, RoutedEventArgs e)
     {
-        if (_completing)
+        if (!_saving) Hide();
+    }
+
+    private async void OnFinishClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy || _controller is not { Closed: false } controller) return;
+        if (_replay) { Hide(); return; }
+        _busy = _saving = true;
+        bool confirmed = false;
+        try { confirmed = await controller.CompleteAsync(); }
+        catch (Exception error)
         {
+            if (!controller.Closed && error is not OperationCanceledException { CancellationToken.IsCancellationRequested: true })
+                FailureLog.Write("init-wizard.complete", code: error.HResult, localOnly: true, coalesce: true);
+            confirmed = false;
+        }
+        finally { _busy = _saving = false; }
+        if (controller.Closed) return;
+        if (!confirmed)
+        {
+            ShowFailure(new("保存初始化结果", "后台未确认引导已完成。", "请核对后台、隐私选择和日历状态后重新打开引导。"));
             return;
         }
-
-        if (_replay)
-        {
-            CloseReplay();
-            return;
-        }
-
-        _completing = true;
-        _controller?.Cancel();
-
-        if (!_state.MarkCompleted(DateTimeOffset.Now))
-        {
-            // 写失败不阻塞导航 —— 下次启动会再弹，但用户这次能用
-            App.Wizard.AppendLog($"[初始化向导] 未能保存完成标记，下次启动会再次显示向导。诊断编号 {_state.DiagnosticId}。");
-        }
-
-        Hide();
         Completed?.Invoke();
-    }
-
-    /// <summary>重看模式关弹窗：不写 completed、不触发 Completed（回设置页即可）。</summary>
-    private void CloseReplay()
-    {
-        if (_completing)
-        {
-            return;
-        }
-
-        _completing = true;
-        _controller?.Cancel();
         Hide();
     }
 }

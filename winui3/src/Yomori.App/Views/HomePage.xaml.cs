@@ -79,7 +79,15 @@ public sealed partial class HomePage : Page
 
     protected override void OnNavigatedFrom(NavigationEventArgs e)
     {
+        DeactivateHome();
+        base.OnNavigatedFrom(e);
+    }
+
+    internal void DeactivateHome()
+    {
+        if (!_isPageActive) return;
         _isPageActive = false;
+        _hudMotion.Stop();
         _drawerNavigationGeneration++;
         _drawerDisplayedSettings = null;
         _drawerPendingSettings.Clear();
@@ -95,8 +103,6 @@ public sealed partial class HomePage : Page
         {
             App.MainWindow.WallpaperStateChanged -= OnWindowWallpaperStateChanged;
         }
-
-        base.OnNavigatedFrom(e);
     }
 
     // ---------------- 状态监听与刷新 ----------------
@@ -131,6 +137,9 @@ public sealed partial class HomePage : Page
         if (e.PropertyName is nameof(HomePageModel.StatsAverageText)
             or nameof(HomePageModel.IsRunning)
             or nameof(HomePageModel.CanPause)
+            or nameof(HomePageModel.CanResume)
+            or nameof(HomePageModel.CanStop)
+            or nameof(HostPageModels.ShellWritable)
             or nameof(HomePageModel.PanelCurrentTask)
             or nameof(HomePageModel.PanelProgressText))
         {
@@ -408,6 +417,11 @@ public sealed partial class HomePage : Page
         ToolTipService.SetToolTip(HeroLaunchButton, "按今天所选编排执行；只启动通过预检的通道");
         try
         {
+            if (App.Session.Current == null)
+            {
+                HeroTaskCountText.Text = DrawerScopeCountText.Text = App.Session.Status;
+                return;
+            }
             var today = VM.CaptureHomeCalendar();
             var count = today.Count;
             foreach (var caption in today.Rows) AddRow(caption);
@@ -469,7 +483,9 @@ public sealed partial class HomePage : Page
 
         HeroRunningProgressBar.Value = VM.ProgressFraction;
 
-        var paused = !VM.CanPause;
+        HeroPauseResumeBtn.IsEnabled = VM.CanPause || VM.CanResume;
+        HeroStopButton.IsEnabled = VM.CanStop;
+        var paused = VM.CanResume;
         HeroPauseResumeGlyph.Glyph = paused ? "\uE768" : "\uE769";
         HeroPauseResumeText.Text = paused ? "继续" : "暂停";
     }
@@ -494,7 +510,7 @@ public sealed partial class HomePage : Page
         {
             VM.Pause();
         }
-        else
+        else if (VM.CanResume)
         {
             VM.Resume();
         }
@@ -585,6 +601,9 @@ public sealed partial class HomePage : Page
     private void SyncDrawerSwitches()
     {
         if (!_isPageActive) return;
+        var writable = App.PageModels.ShellWritable;
+        DrawerShutdownSwitch.IsEnabled = writable && !_drawerPendingSettings.ContainsKey(SettingKey.ShutdownAfterDone);
+        DrawerTrimRamSwitch.IsEnabled = writable && !_drawerPendingSettings.ContainsKey(SettingKey.TrimWorkingSetOnIdle);
         var snapshot = VM.SettingsSnapshot;
         var wasSyncing = _syncingDrawerSwitches;
         _syncingDrawerSwitches = true;
@@ -641,18 +660,21 @@ public sealed partial class HomePage : Page
         }
     }
 
-    private void SubmitDrawerSetting(SetSettingsBooleanCommand command, long generation)
+    private async void SubmitDrawerSetting(SetSettingsBooleanCommand command, long generation)
     {
         if (!_isPageActive || generation != _drawerNavigationGeneration) return;
         try
         {
-            var result = VM.SetSettingsBoolean(command);
+            SyncDrawerSwitches();
+            var result = await VM.SetSettingsBooleanAsync(command);
             if (!result.Saved && _isPageActive && generation == _drawerNavigationGeneration)
                 ShowWallpaperToast(DispatcherQueue, result.Error);
         }
         catch (Exception error)
         {
             FailureLog.Write("home.drawer-settings", error, command.RequestId);
+            if (_isPageActive && generation == _drawerNavigationGeneration)
+                ShowWallpaperToast(DispatcherQueue, "保存设置失败，已恢复后台记录的选项。");
         }
         finally
         {

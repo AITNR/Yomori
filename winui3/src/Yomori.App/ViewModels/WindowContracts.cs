@@ -13,7 +13,7 @@ internal interface IWindowRunPanel
 {
     event Action? CalendarStartRequested;
     event EventHandler? SessionsChanged;
-    event EventHandler<int>? ShutdownPromptRequested;
+    bool CanResume { get; }
     bool CanPause { get; }
     bool CanStart { get; }
     bool CanStop { get; }
@@ -37,7 +37,7 @@ internal interface IWindowRunPanel
     void Pause();
     void Resume();
     void ToggleScopePause(string id);
-    void Stop(bool stopScriptOnly = false);
+    Task<bool> StopAsync(Yomori.Contracts.Snapshot? expected = null);
     void StopScope(string id, bool stopScriptOnly = false);
     void NotifyStopFallback();
     void NotifyStopNotice(string message);
@@ -59,54 +59,20 @@ internal interface IWindowShell : INotifyPropertyChanged, IWindowRunPanel, ISkyd
     List<(string Id, string Name, string Tooltip)> CaptureChannelMenuEntries();
     WindowAppearance CaptureAppearance();
     WindowPlacementSnapshot CaptureWindowPlacement();
+    bool SidebarCollapsed { get; }
     string WindowCloseAction { get; }
     string WindowWallpaperPath { get; }
     SettingsReadOnlySnapshot SettingsSnapshot { get; }
     bool HasUnreadNotifications { get; }
     NotificationCenter Notifications { get; }
-    Task ConfirmClearNotificationsAsync();
+    Task ClearNotificationsAsync();
+    Task RemoveNotificationAsync(AppNotification item);
+    Task ReadAllNotificationsAsync();
     void AppendLog(string message);
     void OpenDirectory(string path);
-    void BeginStartupUpdateCheck();
-    (Task<string> Result, string Correlation) CheckScriptAdaptations(string correlation);
-    bool SaveCloseAction(string action);
-    bool SaveConfig();
-    bool SaveHomeBanner(string path, string correlation);
     void SaveSidebarCollapsed(bool collapsed);
     void SaveWindowPlacement(WindowPlacement.Placement? bounds, bool maximized);
-    void FlushAutoSave();
-    void FlushWindowPreferences();
-    void SuppressControllerSessionReturn();
-    void DisposeAgentSessions();
-    void DisposeAllMstscaxSurfaces();
-    void DisposeEmbedClient();
-    void DisposeWorkingSetTrim();
-}
-
-public sealed partial class MainViewModel : IWindowShell
-{
-    WindowAppearance IWindowShell.CaptureAppearance() => new(Config.Theme, Config.Backdrop, Config.BackdropOpacity);
-    WindowPlacementSnapshot IWindowShell.CaptureWindowPlacement() => CaptureWindowPlacement();
-    string IWindowShell.WindowCloseAction => WindowCloseAction;
-    string IWindowShell.WindowWallpaperPath => WindowWallpaperPath;
-    IDisposable IWindowShell.WatchWindowChannels(Action changed) => WatchWindowChannels(changed);
-    List<(string Id, string Name, string Tooltip)> IWindowShell.CaptureChannelMenuEntries() => CaptureChannelMenuEntries();
-    (Task<string> Result, string Correlation) IWindowShell.CheckScriptAdaptations(string correlation) => CheckScriptAdaptations(correlation);
-    bool IWindowShell.SaveHomeBanner(string path, string correlation) => SaveHomeBanner(path, correlation);
-    void IWindowShell.FlushWindowPreferences() => FlushWindowPreferences();
-    void IWindowShell.DisposeWorkingSetTrim() => DisposeWorkingSetTrim();
-    event Action? IWindowRunPanel.CalendarStartRequested
-    {
-        add => CalendarStartRequested += value;
-        remove => CalendarStartRequested -= value;
-    }
-    IReadOnlyList<WindowSessionRow> IWindowRunPanel.CaptureSessions() => Sessions.Select(s => new WindowSessionRow(
-        s.DisplayName, s.Progress, s.Total, s.StatusText, s.IsActive, s.IsStale, s.TaskDisplay, s.Phase, s.CompletionReported)).ToArray();
-    IReadOnlyList<ChannelScope> IWindowRunPanel.ChannelScopes => _scopeRows ??= new(ChannelScopes);
-    CalendarDocument IWindowRunPanel.ReadCalendar() => CalendarPlans.Read();
-    CalendarSlotPreview IWindowRunPanel.PreviewCalendarSlotStart(CalendarDocument doc, CalendarSlot slot, DateOnly day,
-        ChannelLaunchPolicy policy) => _calendar.PreviewCalendarSlotStart(doc, slot, day, policy);
-    Task<string> IWindowRunPanel.StartCalendarSlotAsync(DateOnly day, string slotId, long expectedRevision,
-        string? channelId, bool automatic, Func<bool> stillCurrent, ChannelLaunchPolicy policy, CalendarExecutionScope executionScope) =>
-        _calendar.StartCalendarSlotAsync(day, slotId, expectedRevision, channelId, automatic, stillCurrent, policy, executionScope);
+    Task<bool> SaveCloseActionAsync(string action);
+    Task<bool> SaveHomeBannerAsync(string path);
+    Task FlushWindowPreferencesAsync();
 }

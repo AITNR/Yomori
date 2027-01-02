@@ -9,7 +9,7 @@
    也只在 build 输出里。缺了它们，程序要么起不来、要么页面打不开 ——
    所以打包 = publish 输出（自包含时，带 .NET 运行时）+ build 输出（补齐运行期文件）。
 2. **绝不能把仓库根的 `config.json` 打进包**：那是使用者本机的真实配置
-   （目标账户名、桥目录等）。程序首次运行会自己生成默认配置。
+   （目标账户名、桥目录等）。升级时由配套后台核对旧数据，用户确认后再切换。
 3. 应用图标等资源在**仓库根** `assets/`，必须与 exe 同级落地 ——
    `AppPaths.ResolveBaseDir()` 就是靠"同级有 assets/ 或 config.json"回溯定位程序根目录的。
 4. **第三方组件的许可证副本必须随包发**。包里实际分发着 FreeRDP / WinPR / OpenSSL 的
@@ -22,10 +22,11 @@
 
     # 框架依赖（体积小，需要目标机器装 .NET 8 运行时）
     python winui3/tools/package_release.py --build-dir <build 输出> \
-        --assets assets --out dist --name Yomori-winui3-2.1.0-x64 ...
+        --backend-dir ci-backend --web-dist web/remote-client/dist \
+        --assets assets --agent-rust-dir winui3/agent-rs/target/release --out dist --name Yomori-winui3-2.1.0-x64 ...
 
     # 自包含（解压即用）
-    python winui3/tools/package_release.py --build-dir <build 输出> --publish-dir <publish 输出> ...
+    python winui3/tools/package_release.py --build-dir <build 输出> --publish-dir <publish 输出> --backend-dir ci-backend --web-dist web/remote-client/dist ...
 
 打包完成后会做**自检**：关键文件缺任何一个就非零退出（宁可 CI 红，也别发出一个跑不起来的包）。
 """
@@ -33,9 +34,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -156,6 +159,7 @@ def _copy_tree(
     skip_junk: bool,
     keep_pdb: bool = False,
     skip_names: set[str] | None = None,
+    skip_workspace: bool = False,
 ) -> int:
     """把 src 目录内容拷进 dst（合并覆盖），返回拷贝的文件数。
 
@@ -169,6 +173,8 @@ def _copy_tree(
         rel = item.relative_to(src)
         if item.is_dir():
             continue
+        if skip_workspace and (rel.parts[0].lower() in _WORKSPACE_DIRS or item.name.lower() in _MEDIA_NAMES):
+            continue  # Backend files come exclusively from the verified workspace stage.
         if skip_names and item.name.lower() in skip_names:
             continue
         if rel.suffix.lower() == ".pdb":
@@ -382,6 +388,15 @@ def _verify(
         problems.append("Yomori.deps.json（缺少 Yomori.Core.dll 依赖记录）")
     if not _deps_project_depends_on(app_dir, "Yomori", "Yomori.Core"):
         problems.append("Yomori.deps.json（Yomori 主项目未依赖 Yomori.Core）")
+    deps = _read_deps(app_dir)
+    for name in _WORKSPACE_LIBRARIES:
+        assets = _deps_root_asset_names(deps, library_prefix=f"{Path(name).stem}/", sections=("runtime",))
+        if name.lower() not in assets:
+            problems.append(f"Yomori.deps.json（当前目标缺少 {name} 运行依赖记录）")
+    for name in (*_WORKSPACE_LIBRARIES, *_WORKSPACE_IMAGES):
+        path = app_dir / name
+        if not path.is_file() or not path.stat().st_size:
+            problems.append(f"{name}（配套组件缺失或为空）")
     need("Yomori.pri", "XAML 资源索引 —— 缺了界面打不开")
     need("Yomori.runtimeconfig.json", ".NET 运行时配置")
     need("ycn_rdp.dll", "内嵌 RDP 原生层")
@@ -510,11 +525,16 @@ Yomori · WinUI 3 版
 ────────────────────────────────────────
 怎么用
 ────────────────────────────────────────
-1. 解压到一个**固定目录**（不要放在临时目录里，日志与统计会写在它旁边）；
-2. 双击 Yomori.exe —— 首次运行会自动生成 config.json（默认配置）；
-3. 要接远程会话，先在左侧菜单「会话通道 → 通道管理…」里配置通道：
-   目标主机 / 目标账户 / 保存凭据 / 部署会话代理 / 重新预检。
-   详细步骤见仓库里的 winui3/USER_GUIDE.md。
+1. 绿色版请先完整解压到固定目录。双击 Yomori.exe 打开原版 WinUI 主窗口。
+   程序先尝试接入配套后台，确认未运行后再启动。请保留同一版本的整套文件。
+2. 升级时如出现「找回原数据」，请核对原目录、通道、任务和下一计划。
+   没找到原数据时选「选择原目录」，不要直接初始化。切换后先保持暂停，
+   核对凭据、脚本路径、计划和执行权限。请勿同时运行旧版。
+3. 在设置中选择「管理本次后台授权」。只勾选所需权限，空闲时重启并核对。
+   已接入的后台不会因重开窗口而增加权限。断线后先「重试接入」，再「核对操作」。
+4. 「仅退出界面」保留后台，任务和已授权的计划可以继续。重开可查看进度。
+   升级或切换版本前选「退出全部」，确认后台已退出后再更换整套程序。
+   退出未获确认时，请勿覆盖文件或重复启动任务。
 
 ────────────────────────────────────────
 这个包是什么
@@ -522,12 +542,13 @@ Yomori · WinUI 3 版
 {package_kind}
 
 目录约定：
-  Yomori.exe       主控端（界面）
+  Yomori.exe       原版 WinUI 主窗口
+  server/          配套后端 Yomori.Host.exe
+  client/          配套控制工具 Yomori.Control.exe
+  webbridge/、web/ 远程 Web 配套程序和网页资源（使用前需另行授权）
   agent-rust/      Rust 会话代理（目标账户登录后启动）
   assets/          应用图标等资源（删掉会导致程序找不到自己的根目录）
-  logs/            运行日志（首次运行后生成）
-  runtime_stats/   耗时统计（首次运行后生成）
-  config.json      你的配置，**不随包发布**（首次运行自动生成）
+  后台数据保存在当前用户的 %LOCALAPPDATA%/Yomori/HostWorkspaces/ 下。
 
 ────────────────────────────────────────
 注意
@@ -689,11 +710,156 @@ def _write_archive(app_dir: Path, zip_path: Path, root_name: str) -> None:
 
 # ---------------------------------------------------------------- 主流程
 
+def _check_workspace_versions(versions: dict[str, str]) -> None:
+    expected = versions.get("Yomori.dll")
+    if not expected:
+        raise SystemExit("无法读取WinUI 前端产品版本")
+    for name, value in versions.items():
+        if value != expected:
+            raise SystemExit(f"配套组件版本不一致：{name} 为 {value!r}，前端为 {expected!r}，请在独立目录重新构建。")
+
+
+_WORKSPACE_IMAGES = ("server/Yomori.Host.exe", "client/Yomori.Control.exe",
+                     "webbridge/Yomori.WebBridge.exe", "web/Yomori.Web.exe")
+_WORKSPACE_LIBRARIES = ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll",
+                        "Yomori.Shared.Windows.dll", "Yomori.Lan.dll")
+_WORKSPACE_DIRS = {name.split('/')[0] for name in _WORKSPACE_IMAGES} | {"webcapture"}
+_PICKER = "Yomori.WebCapture.Windows.dll"
+_PICKER_DEPS = ("WinRT.Runtime", "Microsoft.Windows.SDK.NET", "SharpGen.Runtime", "SharpGen.Runtime.COM",
+                "Vortice.Mathematics", "Vortice.DirectX", "Vortice.DXGI", "Vortice.Direct3D11")
+_WORKER = "Yomori.WebMedia.Pion.exe"
+_NOTICES = "Yomori.WebMedia.NOTICES.txt"
+_MEDIA_NAMES = {name.lower() for name in (_PICKER, _WORKER, _NOTICES, _WORKER + ".sha256")}
+
+
+def _workspace_media_manifest(app: Path) -> dict:
+    # Inspect the staged images, never a build-directory JSON file or a runtime flag.
+    script = Path(__file__).resolve().with_name("read_workspace_media.ps1")
+    try:
+        result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)], cwd=app,
+                                stdout=subprocess.PIPE, check=True, timeout=60)
+        return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise SystemExit(f"无法核实 Host 和 WebBridge 的单文件构建记录：{exc}") from exc
+
+
+def _check_media_file(path: Path, expected: str | None) -> None:
+    if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
+        raise SystemExit(f"构建记录缺少有效的 SHA-256：{path.name}")
+    if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+        raise SystemExit(f"远程 Web 媒体文件缺失、为空或指向其他位置：{path}")
+    with path.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != expected.lower():
+            raise SystemExit(f"远程 Web 媒体文件与构建记录不一致：{path}")
+
+
+def _stage_workspace_media(app: Path, backend: Path) -> int:
+    manifest = _workspace_media_manifest(app)
+    flags, server, embedded = manifest["bridge"], manifest["server"], manifest["embedded"]
+
+    def enabled(pins: dict, key: str) -> bool:
+        value = pins.get(key)
+        if not isinstance(value, str) or value.lower() not in ("true", "false"):
+            raise SystemExit(f"桌面或 WebBridge 缺少明确的编译开关：{key}")
+        return value.lower() == "true"
+
+    desktop = manifest["desktop"]
+    gates = ("YomoriWebObservationVerified", "YomoriWebInputVerified")
+    observe, control = (enabled(flags, key) for key in gates)
+    if (observe, control) != tuple(enabled(desktop, key) for key in gates):
+        raise SystemExit("桌面与 WebBridge 的观察或输入编译开关不一致。")
+    if (control and not observe) or observe != enabled(flags, "YomoriBuildWebMedia"):
+        raise SystemExit("输入需要观察，观察与媒体构建必须同时开启或关闭。")
+    if not observe:
+        if embedded or "WebCaptureWindowsHash" in server:
+            raise SystemExit("普通 WebBridge 不能搭配内含窗口采集组件的专项 Host，请重新发布普通 Host。")
+        return 0
+
+    # The target-session encoder resolves only the suite DLL one level above server/.
+    _check_media_file(app / "YomoriSkydive.dll", server.get("SkydiveNativeHash"))
+    _check_media_file(app / "YomoriSkydive.dll", desktop.get("SkydiveNativeHash"))
+    deps = {f"webcapture/{name}.dll": f"WebCaptureDependency.{name}" for name in _PICKER_DEPS}
+    if {k for k in server if k.startswith("WebCaptureDependency.")} != set(deps.values()):
+        raise SystemExit("Host 的窗口采集依赖哈希清单与固定的 8 项不一致。")
+    picker = {_PICKER: "WebCaptureWindowsHash", **deps}
+    if embedded and set(embedded) != set(picker):
+        raise SystemExit("Host 单文件内的窗口采集组件清单不完整或有多余文件。")
+
+    # The SDK normally bundles the managed picker, while the Host's private load
+    # context requires real files. Only fixed names can become output paths.
+    with (app / "server/Yomori.Host.exe").open("rb") as image:
+        for name, key in picker.items():
+            source, target = backend / "server" / name, app / "server" / name
+            digest = server.get(key)
+            target.parent.mkdir(exist_ok=True)
+            if embedded:
+                entry = embedded[name]
+                if entry["type"] != 1 or not 0 < entry["size"] <= 64 * 1024 * 1024:
+                    raise SystemExit(f"Host 单文件中的窗口采集组件无效：{name}")
+                if source.exists():
+                    _check_media_file(source, digest)  # Reject conflicting loose copies.
+                image.seek(entry["offset"])
+                target.write_bytes(image.read(entry["size"]))
+            else:
+                _check_media_file(source, digest)
+                shutil.copyfile(source, target)
+            _check_media_file(target, digest)
+
+    for name, digest in ((_WORKER, manifest["media"].get("PionHash")), (_NOTICES, flags.get("WebMediaNoticesHash"))):
+        source, target = backend / "webbridge" / name, app / "webbridge" / name
+        _check_media_file(source, digest)
+        shutil.copyfile(source, target)
+        _check_media_file(target, digest)
+    return len(picker) + 2
+
+
+def _stage_workspace(app: Path, backend: Path, web_dist: Path) -> int:
+    from stage_remote_web import stage_web_client
+
+    if any((app / name).exists() for name in _WORKSPACE_DIRS):
+        raise SystemExit("配套组件暂存目录已有文件，请使用干净的构建输出。")
+    for name in (*_WORKSPACE_LIBRARIES, "QRCoder.dll"):
+        if not (app / name).is_file() or not (app / name).stat().st_size:
+            raise SystemExit(f"前端缺少配套客户端依赖：{name}")
+    for name in _WORKSPACE_IMAGES:
+        source = backend / name
+        if source.resolve() != source or not source.is_file() or source.stat().st_size < 1024:
+            raise SystemExit(f"配套组件缺失或无效：{name}")
+        target = app / name
+        target.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, target)
+    copied = _stage_workspace_media(app, backend)
+    copied += stage_web_client(web_dist, app / "web/wwwroot")
+    _verify_workspace_versions(app)
+    return len(_WORKSPACE_IMAGES) + copied
+
+
+def _verify_workspace_versions(app: Path) -> None:
+    # A concurrent build can replace a DLL without changing its deps.json entry.
+    # Read version resources from staged files without loading any assemblies.
+    names = ("Yomori.exe", "Yomori.dll", "Yomori.Core.dll", *_WORKSPACE_LIBRARIES, *_WORKSPACE_IMAGES)
+    if (app / "server" / _PICKER).is_file():
+        names += (f"server/{_PICKER}",)
+    script = ("$ErrorActionPreference='Stop'; $versions=@{}; foreach($name in @('" + "','".join(names) +
+              "')) { $info=(Get-Item -LiteralPath $name).VersionInfo; "
+              "if ($info.OriginalFilename -cne ([IO.Path]::GetFileNameWithoutExtension($name) + '.dll')) "
+              "{ throw ('Wrong workspace image: ' + $name) }; "
+              "$versions[$name]=$info.ProductVersion }; $versions | ConvertTo-Json -Compress")
+    result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], cwd=app,
+                            stdout=subprocess.PIPE, check=True, timeout=30)
+    versions = json.loads(result.stdout)
+    if set(versions) != set(names):
+        raise SystemExit("配套组件版本记录不完整")
+    _check_workspace_versions(versions)
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
 
     parser = argparse.ArgumentParser(description="收拢 WinUI 3 发布包")
     parser.add_argument("--build-dir", required=True, help="dotnet build 的输出目录")
+    parser.add_argument("--backend-dir", type=Path, required=True, help="与 WinUI 前端同一构建的 server、client、webbridge 和 web 发布目录")
+    parser.add_argument("--web-dist", type=Path, required=True, help="与 --backend-dir 配套的 web/remote-client/dist 生产构建目录")
     parser.add_argument("--publish-dir", help="dotnet publish 的输出目录（自包含时给）")
     parser.add_argument("--vc-redist", type=Path, help="离线提供发布锁指定的微软 x64 CRT VSIX，默认从微软下载")
     parser.add_argument("--assets", required=True, help="仓库根的 assets 目录")
@@ -730,6 +896,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    backend_dir = args.backend_dir.resolve()
+    web_dist = args.web_dist.resolve()
     build_dir = Path(args.build_dir).resolve()
     publish_dir = Path(args.publish_dir).resolve() if args.publish_dir else None
     agent_rust_dir = Path(args.agent_rust_dir).resolve() if args.agent_rust_dir else None
@@ -746,7 +914,7 @@ def main(argv: list[str] | None = None) -> int:
         else Path(__file__).resolve().parents[2] / "LICENSE"
     )
 
-    for path, label in ((build_dir, "build 输出"), (assets_dir, "assets")):
+    for path, label in ((build_dir, "build 输出"), (assets_dir, "assets"), (backend_dir, "配套后台及控制工具"), (web_dist, "远程网页")):
         if not path.is_dir():
             raise SystemExit(f"{label}目录不存在：{path}")
 
@@ -775,7 +943,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if app_dir.resolve() != app_dir:
         raise SystemExit(f"打包输出 app 目录解析到其他位置：{app_dir} → {app_dir.resolve()}")
-    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir):
+    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir, backend_dir, web_dist):
         if input_dir is not None and (input_dir.is_relative_to(app_dir) or app_dir.is_relative_to(input_dir)):
             raise SystemExit(f"打包输入与输出 app 目录重叠：{input_dir}，{app_dir}")
     if app_dir.exists():
@@ -802,10 +970,10 @@ def main(argv: list[str] | None = None) -> int:
     #    框架依赖模式（没给 --publish-dir）时不存在"publish 说了算"，那三个文件照常从 build 取。
     authoritative = _PUBLISH_AUTHORITATIVE if publish_dir is not None else None
     copied += _copy_tree(
-        build_dir, app_dir, skip_junk=True, keep_pdb=args.keep_pdb, skip_names=authoritative
+        build_dir, app_dir, skip_junk=True, keep_pdb=args.keep_pdb, skip_names=authoritative, skip_workspace=True
     )
     if publish_dir is not None:
-        copied += _copy_tree(publish_dir, app_dir, skip_junk=False, keep_pdb=args.keep_pdb)
+        copied += _copy_tree(publish_dir, app_dir, skip_junk=False, keep_pdb=args.keep_pdb, skip_workspace=True)
 
     # 资源目录：必须在 exe 同级（AppPaths 靠它认定程序根目录）
     copied += _copy_tree(assets_dir, app_dir / "assets", skip_junk=False)
@@ -847,6 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
+    copied += _stage_workspace(app_dir, backend_dir, web_dist)
     # 两份输出合并完再铺 CRT，防止构建环境中的旧版 DLL 覆盖锁定版本。
     import vc_runtime
     crt_version = vc_runtime.stage(app_dir, args.vc_redist)
@@ -858,6 +1027,8 @@ def main(argv: list[str] | None = None) -> int:
         if publish_dir is not None
         else "框架依赖包 —— 需要目标机器已安装 .NET 8 运行时（Desktop Runtime 或 SDK 均可）。"
     )
+    if publish_dir is None:
+        package_kind += "使用远程网页还需 ASP.NET Core 8 运行时。"
     _write_help(app_dir, args.version, package_kind, built_at)
     _write_license(app_dir, license_src)
     _write_third_party_notices(app_dir, args.version, args.vcpkg_inst)

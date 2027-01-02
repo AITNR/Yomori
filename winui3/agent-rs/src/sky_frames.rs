@@ -32,6 +32,8 @@ impl SamplePacer {
 
 #[derive(Default)]
 pub(super) struct LiveFrames {
+    // This short-lived window source cannot follow an A -> B -> A switch, even while idle.
+    pub(super) bound_generation: Option<u64>,
     // A screen may span an authorized foreground transition. Its separate
     // confirmation gate never grants input from a mixed-generation frame.
     pub(super) independent_scene: bool,
@@ -80,7 +82,7 @@ impl LiveFrames {
     }
     fn floor(&self, now: i64, cold: bool, fence: i64) -> i64 {
         // Only use a queued candidate from the same scene and at most 350ms of backlog.
-        let begin = if cold || self.confirmed == 0 {
+        let begin = if cold || self.confirmed == 0 || self.bound_generation.is_some() {
             now
         } else {
             now.saturating_sub(3_500_000)
@@ -124,6 +126,9 @@ impl LiveFrames {
         }
         self.stale = false;
         let generation = selection::foreground_generation();
+        if self.bound_generation.is_some_and(|n| n != generation) {
+            return Err("SKY_FOREGROUND_CHANGED".into());
+        }
         if !self.follow && self.confirmed_generation.is_some_and(|n| n != generation) && reopen {
             return Err("SKY_FOREGROUND_CHANGED".into());
         }
@@ -337,6 +342,40 @@ mod tests {
         assert_eq!(live.data(300), "300");
         live.pending_generation = Some(selection::foreground_generation().wrapping_add(1));
         assert!(!live.valid_pending(1, ""));
+    }
+    #[test]
+    fn bound_window_never_reuses_backlog_or_a_different_generation() {
+        let generation = selection::foreground_generation();
+        let mut live = LiveFrames { bound_generation: Some(generation), pending_generation: Some(generation), ..Default::default() };
+        live.confirmed(100);
+        assert!(live.same_generation());
+        assert_eq!(live.floor(10_000_000, false, 0), 10_000_000);
+        selection::foreground_clock().fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+        assert!(!live.same_generation());
+        live.pending_generation = Some(generation);
+        assert!(!live.valid_pending(1, ""));
+    }
+    #[test]
+    fn bound_clock_requires_the_confirmed_private_source() {
+        let generation = selection::foreground_generation();
+        let mut frames = WindowFrames::default();
+        frames.sources.push(GpuWindow {
+            live: LiveFrames { bound_generation: Some(generation), pending_generation: Some(generation), ..Default::default() },
+            target: BoundWindow::fixture(), scope: Some(sky_scope::Scope::window_fixture()), pinned: None, token: "bound".into(),
+            source: None, pending: None, observe: false, sky_frame: None, last_use: Instant::now(),
+        });
+        assert!(frames.pinned_clock("bound").is_err());
+        frames.sources[0].live.confirmed(10);
+        assert!(frames.pinned_clock("other").is_err());
+        frames.sources[0].observe = true;
+        assert!(frames.pinned_clock("bound").is_err());
+        frames.sources[0].observe = false;
+        let (clock, epoch) = frames.pinned_clock("bound").unwrap();
+        assert_eq!(epoch, generation);
+        clock.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+        assert!(frames.pinned_clock("bound").is_err());
+        frames.close_sky_capture("bound");
+        assert!(!frames.bound_window("bound"));
     }
     #[test]
     fn follow_keeps_video_but_not_input_across_foreground_changes() {

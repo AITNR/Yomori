@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="../../src/Yomori.App/Views/WorkspaceLayout.cs" />
     <Compile Include="LegacyQueueRetirementChecks.cs" />
     <Compile Include="SkydiveConfigChecks.cs" />
     <Compile Include="SkyAgentLoopbackChecks.cs" />

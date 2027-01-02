@@ -101,7 +101,19 @@ fn main() {
         "代理启动：rust {version}，账户 {user}，完整性 {integrity}（{}），程序目录 {base_dir}，主控 {host}:{port}，诊断编号 {startup_id}。",
         integrity::describe_elevation(elevated)));
 
-    let key_path = secret::key_path(&user);
+    // An isolated installation must never fall back to the product account key.
+    let key_path = if args.iter().any(|a| a == "--workspace-agent") {
+        if host != "127.0.0.1" || port < 1024 {
+            write_startup_error("独立工作区代理仅允许回连本机工作区端口。");
+            std::process::exit(2);
+        }
+        match env::current_exe().ok().and_then(|path| path.parent().map(|p| p.join("agent.key"))) {
+            Some(path) => path,
+            None => std::process::exit(3),
+        }
+    } else {
+        secret::key_path(&user)
+    };
     // 缺失与空文件分开报：前者是"没部署/没配密码"，后者是"写了一半"，
     // 排查方向不同。两者都必须**拒绝连接** —— 绝不允许退化成无密码直连。
     let key_error = match std::fs::read_to_string(&key_path) {

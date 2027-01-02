@@ -54,7 +54,7 @@ public sealed partial class StatsPage
         _dayRuns = _trend.Runs.Where(run => run.CompletedAt >= _timelineDay && run.StartedAt < tomorrow)
             .OrderBy(run => run.StartedAt).ThenBy(run => run.CompletedAt).ToArray();
         var source = SourcePicker.SelectedIndex > 0 ? SourcePicker.SelectedItem as string : null;
-        var events = _modelFindingsEnabled == TaskLogModel.ErrorsEnabled ? _findings : Array.Empty<TimelineEvent>();
+        var events = _findings;
         var attached = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         _dayEvents = events.Where(item => item.Error.Time.Date == _timelineDay && (source is null || item.Source == source))
             .Where(item => item.Error.ScreenshotPath is not { } path || attached.Add(path))
@@ -64,6 +64,7 @@ public sealed partial class StatsPage
         _focusedEvent = dateChanged || _focusedEvent is not { } oldEvent ? null : _dayEvents.FirstOrDefault(item =>
             item.Error.AnalysisId == oldEvent.Error.AnalysisId);
         _focusedRun = _focusedEvent?.Run ?? (dateChanged || _focusedRun is not { } oldRun ? null : _dayRuns.FirstOrDefault(run =>
+            run.Record.SessionId == oldRun.Record.SessionId && run.Record.TaskIndex == oldRun.Record.TaskIndex &&
             run.Source == oldRun.Source && run.TaskName == oldRun.TaskName && run.StartedAt == oldRun.StartedAt &&
             run.CompletedAt == oldRun.CompletedAt && run.Status == oldRun.Status));
 
@@ -382,13 +383,24 @@ public sealed partial class StatsPage
         TimelineSelectionText.Text = run is not null
             ? $"{run.Source} · {run.Status} · {run.DurationText}\n开始  {run.StartedAt:MM/dd HH:mm:ss}\n结束  {run.CompletedAt:MM/dd HH:mm:ss}"
             : $"{item!.Source}\n{item.Error.TimeText} · {item.Error.Label}\n等待执行记录归档";
+        if (run != null && !Guid.TryParseExact(run.Record.SessionId, "N", out _))
+        {
+            TimelineSelectionText.Text += "\n旧版只读记录，未关联后台批次。";
+            return;
+        }
+        if (run != null && VM is Yomori.ViewModels.HostPageModels)
+        {
+            var details = new Button { Content = "批次异常与日志", HorizontalAlignment = HorizontalAlignment.Stretch };
+            details.Click += async (_, _) => await ShowRunHistoryAsync(run);
+            TimelineEvents.Children.Add(details);
+        }
         var events = run is not null ? _dayEvents.Where(entry => ReferenceEquals(entry.Run, run)) : new[] { item! };
         foreach (var entry in events)
         {
             var button = new Button
             {
                 HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left,
-                Content = new TextBlock { Text = $"{(ReferenceEquals(entry, item) ? "●" : "•")}  {entry.Error.PreviewLabel}", TextWrapping = TextWrapping.Wrap },
+                Content = new TextBlock { Text = $"{(ReferenceEquals(entry, item) ? "●" : "•")}  {entry.Error.TimeText} · {entry.Error.Label}", TextWrapping = TextWrapping.Wrap },
             };
             button.Click += async (_, _) => await SelectTimelineEventAsync(entry, true);
             TimelineEvents.Children.Add(button);

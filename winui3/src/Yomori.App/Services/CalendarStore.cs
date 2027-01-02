@@ -52,13 +52,18 @@ public sealed class CalendarStore
     public bool Save(CalendarDocument doc, long expectedRevision)
         => SaveCore(doc, expectedRevision, allowLegacyRunImport: false);
 
+    internal bool SaveGuarded(CalendarDocument doc, long expectedRevision, Func<bool> stillCurrent)
+        => SaveCore(doc, expectedRevision, allowLegacyRunImport: false, sourceStillCurrent: stillCurrent,
+            beforeReplace: stillCurrent);
+
     public bool SaveImport(CalendarDocument doc, long expectedRevision)
         => SaveCore(doc, expectedRevision, allowLegacyRunImport: true);
 
     internal bool SaveGuardedImport(CalendarDocument doc, long expectedRevision, Func<bool> sourceStillCurrent) =>
         SaveCore(doc, expectedRevision, allowLegacyRunImport: true, sourceStillCurrent: sourceStillCurrent);
 
-    private bool SaveCore(CalendarDocument doc, long expectedRevision, bool allowLegacyRunImport, Func<bool>? sourceStillCurrent = null)
+    private bool SaveCore(CalendarDocument doc, long expectedRevision, bool allowLegacyRunImport,
+        Func<bool>? sourceStillCurrent = null, Func<bool>? beforeReplace = null)
     {
         if (doc is null) throw new ArgumentNullException(nameof(doc));
         var incoming = doc.Copy();
@@ -97,7 +102,7 @@ public sealed class CalendarStore
         next.Runs = runs;
 
         if (sourceStillCurrent?.Invoke() == false) return false;
-        Write(next);
+        if (!Write(next, beforeReplace)) return false;
         doc.Revision = next.Revision;
         doc.Migrated = next.Migrated;
         doc.Runs = next.Runs;
@@ -111,7 +116,7 @@ public sealed class CalendarStore
     }
 
     public List<CalendarRun> TryClaimMany(IReadOnlyList<CalendarRun> runs, long expectedRevision,
-        bool allowHistoricalRepeat = false)
+        bool allowHistoricalRepeat = false, bool requireAll = false, Action<CalendarDocument>? validateCurrent = null)
     {
         if (runs is null) throw new ArgumentNullException(nameof(runs));
         if (runs.Count == 0) return new List<CalendarRun>();
@@ -133,11 +138,13 @@ public sealed class CalendarStore
         using var held = AcquireLock();
         var data = Read();
         if (data.Revision != expectedRevision) return new List<CalendarRun>();
+        validateCurrent?.Invoke(data);
 
         // The file lock/revision is the host transaction. The Core planner receives only
         // identity copies; return the original accepted requests, not normalized file objects.
         var decisions = CalendarRunRules.PlanStoredClaims(data.Runs.Select(ToStoredRun).ToArray(),
             pending.Select(item => ToStoredRun(item.Candidate)).ToArray(), allowHistoricalRepeat);
+        if (requireAll && (pending.Count != runs.Count || decisions.Any(d => !d.Accepted))) return [];
         var claimed = new List<CalendarRun>();
         for (var index = 0; index < pending.Count; index++)
         {
@@ -150,6 +157,28 @@ public sealed class CalendarStore
 
         if (claimed.Count > 0) Write(data);
         return claimed;
+    }
+
+    // Only the owner of a launch rejected synchronously before dispatch may undo its exact claims.
+    // Never infer ownership by date or queue, and never change a partial or ambiguous set.
+    internal bool ReleaseBeforeDispatch(long revision, string day, string slot, string batch,
+        IReadOnlyDictionary<string, string> claims, bool bound)
+    {
+        if (claims.Count == 0 || !TryParseDay(day) || string.IsNullOrEmpty(slot) ||
+            !Guid.TryParseExact(batch, "N", out var id) || id == Guid.Empty ||
+            claims.Any(c => !Guid.TryParseExact(c.Key, "N", out var token) || token == Guid.Empty) ||
+            claims.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count() != claims.Count) return false;
+        using var held = AcquireLock();
+        var doc = Read();
+        if (doc.Revision != revision) return false;
+        var matches = doc.Runs.Where(r => claims.ContainsKey(r.Token) || r.BatchId == batch).ToList();
+        if (matches.Count != claims.Count || matches.Select(r => r.Token).Distinct(StringComparer.Ordinal).Count() != claims.Count ||
+            matches.Any(r => r.Day != day || r.SlotId != slot || !claims.TryGetValue(r.Token, out var channel) ||
+                r.ChannelId != channel || r.BatchId != (bound ? batch : null) || r.Status != (bound ? "dispatched" : "claimed")))
+            return false;
+        doc.Runs.RemoveAll(r => claims.ContainsKey(r.Token));
+        Write(doc);
+        return true;
     }
 
     public bool NoteBatch(string token, string batchId, string status, bool preserveDispatchFailure = false)
@@ -221,7 +250,7 @@ public sealed class CalendarStore
         }
     }
 
-    private void Write(CalendarDocument data)
+    private bool Write(CalendarDocument data, Func<bool>? beforeReplace = null)
     {
         var directory = Path.GetDirectoryName(_path);
         if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
@@ -233,7 +262,9 @@ public sealed class CalendarStore
                 JsonSerializer.Serialize(stream, data, WriteOptions);
                 stream.Flush(flushToDisk: true);
             }
+            if (beforeReplace?.Invoke() == false) return false;
             File.Move(temp, _path, overwrite: true);
+            return true;
         }
         finally
         {

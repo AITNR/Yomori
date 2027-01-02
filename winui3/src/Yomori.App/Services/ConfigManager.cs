@@ -48,6 +48,22 @@ public sealed class ConfigManager
         return result;
     }
 
+    internal AppConfig LoadForWorkspace()
+    {
+        ChannelRemovalFiles.Recover(ConfigPath);
+        StartupQueueUpgrade = LegacyQueueRetirement.Upgrade(ConfigPath, DailyCalendar.Today(DateTimeOffset.Now, TimeZoneInfo.Local));
+        if (!StartupQueueUpgrade.Complete) throw new InvalidDataException("旧队列迁移未完成，已保留备份并停止工作区启动。");
+        if (!File.Exists(ConfigPath))
+        {
+            var defaults = CreateDefaultConfig();
+            defaults.LocalExecutionEnabled = true;
+            defaults.Rdp.NotifyOnTaskDone = false;
+            defaults.Rdp.NotifyOnChannelDone = false;
+            SaveCore(defaults, null, overwrite: false);
+        }
+        return LoadExisting();
+    }
+
     internal AppConfig LoadForStartup(bool initializationCompleted)
     {
         // Only the actual controller startup upgrades. Installer/RDP helper loads remain read-only.
@@ -190,6 +206,7 @@ public sealed class ConfigManager
         },
         Window = new WindowConfig
         {
+            CloseAction = WindowConfig.CloseActionUi,
             ChannelEventsWidth = 311,
         },
     };
@@ -215,6 +232,63 @@ public sealed class ConfigManager
     }
 
     public void Save(AppConfig config, string? correlation = null) => SaveCore(config, correlation);
+
+    // An isolated UI edits only these preferences. Keep unknown fields from newer versions intact.
+    internal void SaveWorkspacePreference(string version, string preference, AppConfig value)
+    {
+        using var held = ChannelRemovalFiles.LockSettings(ConfigPath);
+        var source = LegacyQueueSource.Capture(ConfigPath);
+        if (source.Digest != version || ChannelRemovalFiles.Pending(ConfigPath)) throw new IOException("工作区设置已改变。");
+        var root = source.ParseObject();
+        if (LegacyQueueRetirement.HasLegacy(root)) throw new IOException("旧队列尚未迁移。");
+        switch (preference)
+        {
+            case "revoke-upload":
+                foreach (var key in root.Select(p => p.Key).Where(k => k.Equals("telemetry_upload_enabled", StringComparison.OrdinalIgnoreCase) ||
+                    k.Equals("telemetry_enabled", StringComparison.OrdinalIgnoreCase) || k.Equals("telemetry_script_logs", StringComparison.OrdinalIgnoreCase) ||
+                    k.Equals("telemetry_consented", StringComparison.OrdinalIgnoreCase)).ToArray()) root.Remove(key);
+                root["telemetry_upload_enabled"] = false;
+                break;
+            case "theme": root["theme"] = value.Theme; break;
+            case "local": root["local_execution_enabled"] = value.LocalExecutionEnabled; break;
+            case "auto-exit": root["auto_exit_after_done"] = value.AutoExitAfterDone; break;
+            case "sky-enabled": case "sky-control": case "sky-external": case "sky-voice": case "sky-device": case "sky-engine":
+                // Preserve unknown fields and the original device when changing unrelated switches.
+                var section = root["skydive"] ?? root["skydrive"]?.DeepClone() ?? new JsonObject();
+                if (section is not JsonObject sky) throw new IOException("Skydive 配置格式错误。");
+                if (root["skydive"] == null) root["skydive"] = sky;
+                root.Remove("skydrive");
+                var settings = value.Skydive;
+                if (preference == "sky-engine")
+                {
+                    sky["realtime_model"] = settings.RealtimeModel;
+                    sky["reasoning_effort"] = settings.ReasoningEffort;
+                }
+                else if (preference == "sky-device") sky["microphone_id"] = settings.MicrophoneId;
+                else
+                {
+                    sky["enabled"] = settings.Enabled;
+                    sky["control_enabled"] = settings.ControlEnabled;
+                    sky["external_enabled"] = settings.ExternalEnabled;
+                    sky["voice_enabled"] = settings.VoiceEnabled;
+                }
+                break;
+            case "script-mirror": root["prefer_mirrorchyan_for_scripts"] = value.PreferMirrorChyanForScripts; break;
+            case "update-channel": root["update_channel"] = value.UpdateChannel; break;
+            case "history-model": root["use_task_log_model_for_errors"] = value.UseTaskLogModelForErrors; break;
+            case "log-model": root["use_imported_task_log_model"] = value.UseTaskLogModel; break;
+            case "task-notices":
+                root["rdp"] ??= new JsonObject();
+                root["rdp"]!["notify_on_task_done"] = value.Rdp.NotifyOnTaskDone;
+                break;
+            case "channel-notices":
+                root["rdp"] ??= new JsonObject();
+                root["rdp"]!["notify_on_channel_done"] = value.Rdp.NotifyOnChannelDone;
+                break;
+            default: throw new ArgumentException(nameof(preference));
+        }
+        LegacyQueueSource.AtomicWrite(ConfigPath, JsonSerializer.SerializeToUtf8Bytes(root, SerializeOptions), source.IsCurrent);
+    }
 
     // Sanitize rewrites nested collections. Isolate it from live editing references until publish.
     internal static AppConfig SnapshotForSave(AppConfig config) =>

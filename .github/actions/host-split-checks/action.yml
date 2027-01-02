@@ -1,0 +1,45 @@
+name: Host split checks
+description: Publish isolated test executables, exercise the calendar and reconnect, and retain the exact test outputs.
+runs:
+  using: composite
+  steps:
+    - name: 验证无界面日历调度和跨进程重新接入
+      id: probe
+      shell: pwsh
+      run: |
+        $probe = Join-Path $env:RUNNER_TEMP "host-split-$([guid]::NewGuid())"
+        dotnet publish winui3/tests/HostSplitClient/HostSplitClient.csproj -c Release --no-self-contained -o "$probe/client"
+        if ($LASTEXITCODE -ne 0) { throw '独立测试客户端构建失败' }
+        dotnet publish winui3/tests/HostSplitChecks/HostSplitChecks.csproj -c Release --no-self-contained -o "$probe/host"
+        if ($LASTEXITCODE -ne 0) { throw '隔离测试宿主构建失败' }
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if ($LASTEXITCODE -ne 0 -or !$vs) { throw '找不到测试用 Visual C++ 工具链' }
+        & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+        $scratch = Join-Path $env:RUNNER_TEMP "texture-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $scratch | Out-Null
+        & cl.exe /nologo /std:c++17 /EHsc /W4 /O2 /MT /LD "/Fo$scratch/texture.obj" "/Fe$probe/host/HostSplitTexture.dll" winui3/tests/host_split_texture.cpp /link "/IMPLIB:$scratch/texture.lib" dxgi.lib d3d11.lib
+        if ($LASTEXITCODE -ne 0) { throw '隔离共享纹理验证库构建失败' }
+        Copy-Item -LiteralPath "$probe/host/HostSplitTexture.dll" -Destination "$probe/client/HostSplitTexture.dll"
+        "directory=$probe" >> $env:GITHUB_OUTPUT
+        "sha=$env:GITHUB_SHA run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT" | Set-Content "$probe/source.txt"
+        & "$probe/host/HostSplitChecks.exe" | Tee-Object -FilePath "$probe/probe.log"
+        if ($LASTEXITCODE -ne 0) { throw '无界面调度和重新接入验证失败' }
+        & cl.exe /nologo /std:c++20 /permissive- /EHsc /W4 /O2 /MT "/Fo$scratch/wgc.obj" "/Fe$probe/HostSplitWgc.exe" winui3/tests/host_split_wgc.cpp /link windowsapp.lib d3d11.lib user32.lib gdi32.lib dwmapi.lib
+        if ($LASTEXITCODE -ne 0) { throw 'WGC 隔离测试构建失败' }
+        & "$probe/HostSplitWgc.exe" | Tee-Object -FilePath "$probe/wgc.log"
+        $wgcExit = $LASTEXITCODE
+        $evidence = Get-Content -LiteralPath "$probe/wgc.log" -Raw
+        if ($wgcExit -eq 2 -and $evidence -match '(?m)^LIMITED WGC ') {
+          Write-Output '::warning::当前环境不支持 WGC 或拒绝捕获，未验收。请核对 wgc.log。'
+          'WGC 受限，本次没有通过窗口捕获验收。' >> $env:GITHUB_STEP_SUMMARY
+          exit 0
+        }
+        if ($wgcExit -ne 0 -or $evidence -notmatch '(?m)^PASS WGC fixture:') { throw 'WGC 隔离窗口验证失败' }
+    - name: 保留本次测试程序和证据
+      if: ${{ !cancelled() && steps.probe.outputs.directory != '' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: host-split-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+        path: ${{ steps.probe.outputs.directory }}
+        if-no-files-found: error

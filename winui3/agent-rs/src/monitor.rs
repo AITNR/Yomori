@@ -350,6 +350,22 @@ pub fn is_window_title_present(keyword: &str) -> bool {
     !text.is_empty() && title_matches(text, &visible_window_titles())
 }
 
+// Never read titles from another process or add a match to cleanup candidates.
+pub(crate) fn workspace_title(pid: u32, keyword: &str, report: &mut impl FnMut(proc::ProcessFailure)) -> (bool, bool) {
+    let needle = keyword.to_lowercase();
+    let mut matched = false;
+    let mut complete = true;
+    let mut record = |failure| { complete = false; report(failure); };
+    let result = enumerate_windows(|hwnd| {
+        if unsafe { IsWindowVisible(hwnd) } == 0 || window_pid(hwnd, &mut record) != Some(pid) { return true; }
+        if window_title(hwnd, &mut record).is_some_and(|title| title.to_lowercase().contains(&needle)) &&
+            window_pid(hwnd, &mut record) == Some(pid) { matched = true; return false; }
+        true
+    });
+    if let Err(code) = result { record(proc::ProcessFailure { event: "agent_window_enum_workspace", pid, code }); }
+    (matched, complete)
+}
+
 fn title_matches(text: &str, titles: &[String]) -> bool {
     let lower = text.to_lowercase();
     titles.iter().any(|title| title.to_lowercase().contains(&lower))

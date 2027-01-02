@@ -95,6 +95,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Stop cancels a delayed subtask before parent completion", TestSubtaskCancellation),
     ("Subtask exit evidence and first cleanup failure determine the local outcome", ScriptCleanupChecks.Run),
     ("Subtask startup errors and exit codes retain their run and process identifiers", TestSubtaskFailureLogs),
+    ("Workspace tile bounds, bottom-right ordering and source aspect ratio", TestWorkspaceTiles),
     ("Concurrent PowerShell stderr is bounded, correlated and redacted", TestGuiReplayErrorCapture),
     ("Screenshot import locates circles without treating solid red as marks", TestRedMarks),
     ("Detect-marks only snaps existing clicks and never drops them", TestSnapMarks),
@@ -359,6 +360,32 @@ static Task TestExternalLogCleanupFailures()
     }
 }
 
+static Task TestWorkspaceTiles()
+{
+    foreach (var (w, h) in new[] { (1120d, 720d), (800d, 1280d), (3440d, 1440d), (673.5, 423.25), (64d, 32d) })
+    {
+        var bottom = h;
+        for (int i = 0; i < Yomori.WorkspaceLayout.Limit; i++)
+        {
+            var tile = Yomori.WorkspaceLayout.Place(w, h, i);
+            if (i == 0) Assert(tile == new Yomori.WorkspaceLayout(0, 0, w, h), "primary covers the canvas");
+            else
+            {
+                Assert(tile.Left > w / 2 && tile.Top >= 0 && tile.Left + tile.Width <= w && tile.Top + tile.Height < bottom,
+                    "thumbnails must be inside the right edge and stack bottom-up without overlap");
+                bottom = tile.Top;
+            }
+            foreach (var ratio in new[] { 16d / 9, 4d / 3, 9d / 16, 32d / 9 })
+            {
+                var frame = Yomori.WorkspaceLayout.Fit(tile.Width, tile.Height, ratio);
+                Assert(frame.Left >= -0.001 && frame.Top >= -0.001 && Math.Abs(frame.Width / frame.Height - ratio) < 0.0001,
+                    "the texture must fit without stretching or cropping");
+            }
+        }
+    }
+    return Task.CompletedTask;
+}
+
 static async Task TestGuiReplayErrorCapture()
 {
     using var fixture = new RunnerFixture();
@@ -368,7 +395,8 @@ static async Task TestGuiReplayErrorCapture()
     const string parserId = "3e0a0c043f96";
     const string permissionId = "719e25f6c588";
     const string marker = "synthetic-private-replay-text";
-    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+    // Both Windows PowerShell cold starts compete with the native build in Actions.
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
     try
     {
         var parser = ObserveAsync(parserId, "if (1 + ) { } # " + marker);

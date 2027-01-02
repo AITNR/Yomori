@@ -34,7 +34,8 @@ internal sealed class GitHubTokenStore(
     Func<string?, bool> delete)
 {
     /// <summary>凭据管理器里的键。带前缀，避免和在存的 RDP 密码条目混在一起。</summary>
-    private const string Target = "Yomori/GitHub/ApiToken";
+    internal static Guid? WorkspaceId { private get; set; }
+    private static string Target => WorkspaceId is Guid id ? $"Yomori/HostWorkspaces/{id:N}/GitHub/ApiToken" : "Yomori/GitHub/ApiToken";
 
     /// <summary>凭据条目里记的账户名（仅用于显示，不参与鉴权）。</summary>
     private const string AccountLabel = "github-token";

@@ -34,10 +34,214 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- 用自己的 Main（Program.cs）：XAML 初始化失败时也能先落日志 -->
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <!-- Enables the local opt-in UI only. Host authorization and Bridge readiness are checked separately. -->
+    <YomoriWebObservationVerified Condition="'$(YomoriWebObservationVerified)' == ''">false</YomoriWebObservationVerified>
+    <YomoriWebInputVerified Condition="'$(YomoriWebInputVerified)' == ''">false</YomoriWebInputVerified>
+    <DefineConstants Condition="'$(YomoriWebObservationVerified)' == 'true'">$(DefineConstants);YOMORI_WEB_OBSERVATION_VERIFIED</DefineConstants>
+    <DefineConstants Condition="'$(YomoriWebObservationVerified)' == 'true' and '$(YomoriWebInputVerified)' == 'true'">$(DefineConstants);YOMORI_WEB_INPUT_VERIFIED</DefineConstants>
   </PropertyGroup>
 
+  <Target Name="ValidateWebVerificationProperties" BeforeTargets="CoreCompile">
+    <Error Condition="'$(YomoriWebObservationVerified)' != 'true' and '$(YomoriWebObservationVerified)' != 'false'"
+           Text="YomoriWebObservationVerified must be explicitly true or false." />
+    <Error Condition="'$(YomoriWebInputVerified)' != 'true' and '$(YomoriWebInputVerified)' != 'false'"
+           Text="YomoriWebInputVerified must be explicitly true or false." />
+    <Error Condition="'$(YomoriWebInputVerified)' == 'true' and '$(YomoriWebObservationVerified)' != 'true'"
+           Text="YomoriWebInputVerified=true requires YomoriWebObservationVerified=true." />
+  </Target>
+
   <ItemGroup>
+    <ProjectReference Include="../Yomori.Shared.Windows/Yomori.Shared.Windows.csproj" />
+    <ProjectReference Include="../Yomori.Lan/Yomori.Lan.csproj" />
+    <Compile Remove="Models/RdpModels.cs" />
+    <!-- 账户和事务类型由 Shared.Windows 统一编译。 -->
+    <Compile Remove="Models/RdpAccountModels.cs" />
+    <Compile Remove="Models/RdpAccelerationSettings.cs" />
+    <Compile Remove="Models/RdpReleaseModels.cs" />
+    <Compile Remove="Models/RdpTransactionModels.cs" />
+    <Compile Remove="Models/RdpUnlockModels.cs" />
+    <Compile Remove="Services/LocalGroupMembershipService.cs" />
+    <Compile Remove="Services/LocalUserAccountService.cs" />
+    <Compile Remove="Services/LocalUserPasswordPolicy.cs" />
+    <Compile Remove="Services/LocalUserVisibility.cs" />
+    <Compile Remove="Services/MonitoredProcess.cs" />
+    <Compile Remove="Services/ProcessHelper.cs" />
+    <Compile Remove="Services/RdpAcceleration.cs" />
+    <Compile Remove="Services/RdpBundledWrapper.cs" />
+    <Compile Remove="Services/RdpReadOnlyDetector.cs" />
+    <Compile Remove="Services/RdpRegistryService.cs" />
+    <Compile Remove="Services/RdpServiceControl.cs" />
+    <Compile Remove="Services/RdpToolProcessTree.cs" />
+    <Compile Remove="Services/RdpToolRunner.cs" />
+    <Compile Remove="Services/RdpTransactionStore.cs" />
+    <!-- 以下操作仅由 Host 执行，节点选择器的探测逻辑仍在 App。 -->
+    <Compile Remove="Services/LocalUserDirectory.cs" />
+    <Compile Remove="Models/RdpIniMerge.cs" />
+    <Compile Remove="Services/RdpOperationLock.cs" />
+    <Compile Remove="Services/RdpReleaseResolver.cs" />
+    <Compile Remove="Services/RdpSystemIntegrity.cs" />
+    <Compile Remove="Services/RdpToolDownloader.cs" />
+    <Compile Remove="Services/RdpToolHashes.cs" />
+    <Compile Remove="Services/RdpUninstallService.cs" />
+    <Compile Remove="Services/RdpUnlockService.cs" />
+    <Compile Remove="Models/RdpChannel.cs" />
+    <Compile Remove="Models/RdpChannelPaths.cs" />
+    <Compile Remove="Services/RuntimeStatsManager.cs" />
+    <Compile Remove="Helpers/FormatHelper.cs" />
+    <Compile Remove="Services/AgentProtocol.cs" />
+    <Compile Remove="Services/AgentPayloadIdentity.cs" />
+    <Compile Remove="Services/AgentTaskInspection.cs" />
+    <Compile Remove="Services/AgentSessionServer.cs" />
+    <Compile Remove="Services/AgentKeyStore.cs" />
+    <Compile Remove="Services/RawLogArchive.cs" />
+    <Compile Remove="Services/FrameTimings.cs" />
+    <Compile Remove="Services/DirectFrameLayout.cs" />
+    <Compile Remove="Services/UnifiedInputSession.cs" />
+    <Compile Remove="Services/FrameReplyValidation.cs" />
+    <Compile Remove="Services/DirectFrameSlot.cs" />
+    <Compile Remove="Services/ReadOnlyFramePump.cs" />
+    <Compile Remove="Services/ReadOnlyFrameBuffer.cs" />
+    <Compile Remove="Services/WindowFrameFanout.cs" />
+    <Compile Remove="Services/LocalFramePipe.cs" />
+    <Compile Remove="Services/WindowVideoRun.cs" />
+    <Compile Remove="Services/WindowVideoControlBlock.cs" />
+    <Compile Remove="Services/WindowVideoLayout.cs" />
+    <Compile Remove="Services/WindowActivation.cs" />
+    <Compile Remove="Services/McpInputBatch.cs" />
+    <Compile Remove="Models/TaskStallGuard.cs" />
+    <Compile Remove="Models/AgentVersionInfo.cs" />
+    <Compile Remove="Services/SkySampleGate.cs" />
+    <Compile Remove="Services/SkyReceipt.cs" />
+    <Compile Remove="Services/CodexRpc.cs" />
+    <Compile Remove="Services/CodexObservationGuard.cs" />
+    <Compile Remove="Models/CalendarPlan.cs" />
+    <Compile Remove="Models/DailyOrchestration.cs" />
+    <Compile Remove="Models/ChannelLaunchPolicy.cs" />
+    <Compile Remove="Models/MonitorSpec.cs" />
+    <Compile Remove="Services/Scripting/ScriptMonitorPolicy.cs" />
+    <Compile Remove="Models/TaskConfig.cs" />
+    <Compile Remove="Models/TaskCompatibilityGuard.cs" />
+    <Compile Remove="Models/Enums.cs" />
+    <Compile Remove="Models/TaskTypeModels.cs" />
+    <Compile Remove="Models/ExternalLogModels.cs" />
+    <Compile Remove="Models/ExternalLogGrammar.cs" />
+    <Compile Remove="Helpers/ObservableObject.cs" />
+    <Compile Remove="Helpers/KeywordHelper.cs" />
+    <Compile Remove="Services/FailureLog.cs" />
+    <Compile Remove="Services/WorkingSetTrimmer.cs" />
+    <Compile Remove="Models/AppNotification.cs" />
+    <Compile Remove="Services/ArtifactFileWriter.cs" />
+    <Compile Remove="Services/NotificationCenter.cs" />
+    <Compile Remove="Services/TrayIcon.cs" />
+    <Compile Remove="Services/TrayNative.cs" />
+    <Compile Remove="Application/Configuration/ConfigSaveCoordinator.cs" />
+    <Compile Remove="Application/Editing/ChannelRemovalPlan.cs" />
+    <Compile Remove="Services/LegacyQueueRetirement.cs" />
+    <Compile Remove="Services/LegacyQueueSource.cs" />
+    <Compile Remove="Services/LegacyQueueIdentity.cs" />
+    <Compile Remove="Services/ChannelRemovalFiles.cs" />
+    <Compile Remove="Services/ConfigManager.cs" />
+    <Compile Remove="Services/ConfigAutoSaver.cs" />
+    <Compile Remove="Services/HistoricalQueue.cs" />
+    <Compile Remove="Services/CalendarImport.cs" />
+    <Compile Remove="Services/DailyPlanStore.cs" />
+    <Compile Remove="Services/RdpCredentialStore.cs" />
+    <Compile Remove="Models/AppConfig.cs" />
+    <Compile Remove="Models/WindowConfig.cs" />
+    <Compile Remove="Models/WindowBackdrops.cs" />
+    <Compile Remove="Models/ExportOptions.cs" />
+    <Compile Remove="Models/SkydiveConfig.cs" />
+    <Compile Remove="Models/TaskScopePlanner.cs" />
+    <Compile Remove="Models/ChannelScope.cs" />
+    <Compile Remove="Models/CalendarEntryRules.cs" />
+    <Compile Remove="Services/IMstscaxSurface.cs" />
+    <Compile Remove="Services/MstscaxInterop.cs" />
+    <Compile Remove="Services/MstscaxSurface.cs" />
+    <Compile Remove="Services/MstscaxFrameProbe.cs" />
+    <Compile Remove="Services/NativeMethods.cs" />
+    <Compile Remove="Services/RdpEmbeddedClient.cs" />
+    <Compile Remove="Services/RdpEmbeddedClient.PreviewStall.cs" />
+    <Compile Remove="Services/RdpNativeInterop.cs" />
+    <Compile Remove="Services/RdpDirtyPathStats.cs" />
+    <Compile Remove="Services/RdpPreviewStallTap.cs" />
+    <Compile Remove="Services/PreviewStallDetector.cs" />
+    <Compile Remove="Services/PreviewStallTextureProbe.cs" />
+    <Compile Remove="Models/KeyboardToggleState.cs" />
+    <Compile Remove="Models/RdpClientStateMachine.cs" />
+    <Compile Remove="Services/DirectGpuControlBlock.cs" />
+    <Compile Remove="Services/DirectGpuReadiness.cs" />
+    <Compile Remove="Services/DirectGpuDesktopWait.cs" />
+    <Compile Remove="Models/BetterGILogAdapter.cs" />
+    <Compile Remove="Models/ExternalLogAdapter.cs" />
+    <Compile Remove="Models/ExternalLogProjector.cs" />
+    <Compile Remove="Models/LaunchPreset.cs" />
+    <Compile Remove="Models/LaunchPresetResolver.cs" />
+    <Compile Remove="Models/LauncherProfile.cs" />
+    <Compile Remove="Models/LogDisplayRule.cs" />
+    <Compile Remove="Models/LogLabelMap.cs" />
+    <Compile Remove="Models/MaaBbbLogAdapter.cs" />
+    <Compile Remove="Models/MaaEndLogAdapter.cs" />
+    <Compile Remove="Models/March7thLogAdapter.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltInCatalog.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/BetterGI/BetterGIAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/MaaBbb/MaaBbbAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/MaaEnd/MaaEndAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/BuiltIns/March7th/March7thAdapterDescriptor.cs" />
+    <Compile Remove="Modules/ScriptAdapters/Contracts/ScriptAdapterContracts.cs" />
+    <Compile Remove="Services/AgentLogProjector.cs" />
+    <Compile Remove="Services/ExternalLogFilter.cs" />
+    <Compile Remove="Services/ExternalLogPipeline.cs" />
+    <Compile Remove="Services/ExternalLogTail.cs" />
+    <Compile Remove="Services/LaunchPresetStore.cs" />
+    <Compile Remove="Services/LogLabelStore.cs" />
+    <Compile Remove="Services/OneDragonInstallation.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniMindTaskLogRuntime.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniYuanYuanTaskLogOutput.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniYuanYuanTaskLogPrompt.cs" />
+    <Compile Remove="Services/TaskLogGpu/MiniYuanYuanTaskLogRuntime.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogInt8Features.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogInt8Patterns.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogModelJudgment.cs" />
+    <Compile Remove="Services/TaskLogGpu/TaskLogModelWorker.cs" />
+    <Compile Remove="Services/TaskLogGpu/VulkanInt8TaskLogRuntime.cs" />
+    <Compile Remove="Services/TaskLogModel.cs" />
+    <Compile Remove="Services/TaskLogModelInput.cs" />
+    <Compile Remove="Services/TaskLogModelPackage.cs" />
+    <Compile Remove="Services/TaskLogModelProcess.cs" />
+    <Compile Remove="Services/TaskLogPanel.cs" />
+    <Compile Remove="Services/TaskLogTokenizer.cs" />
+    <Compile Remove="Services/ScriptPackageService.cs" />
+    <Compile Remove="Services/ScriptPackageInstall.cs" />
+    <Compile Remove="Services/ScriptPackageTransfer.cs" />
+    <Compile Remove="Services/ScriptInstalledVersion.cs" />
+    <Compile Remove="Services/UpdateService.cs" />
+    <Compile Remove="Services/ScriptSetup.cs" />
+    <Compile Remove="Services/GitHubTokenStore.cs" />
+    <Compile Remove="Services/GitHubTokenProbe.cs" />
+    <Compile Remove="Services/UpdateProxySecretStore.cs" />
+    <Compile Remove="Services/MirrorChyanUpdate.cs" />
+    <Compile Remove="Services/ScriptAdaptationPackage.cs" />
+    <Compile Remove="Services/ScriptAdaptationIconPackage.cs" />
+    <Compile Remove="Services/ScriptAdaptationUpdates.cs" />
+    <Compile Remove="Services/GitHubTokenFormat.cs" />
+    <Compile Remove="Services/CommandLine.cs" />
+    <Compile Remove="Services/LocalMcpAccess.cs" />
+    <Compile Remove="Services/InitWizardState.cs" />
+    <Compile Remove="Services/CalendarStore.cs" />
+    <Compile Remove="Services/OrchestrationBackup.cs" />
+    <Compile Remove="Services/ProcessAudioMute.cs" />
+    <Compile Remove="Services/CalendarCoordinator.cs" />
+    <Compile Remove="Application/Scheduling/CalendarSchedule.cs" />
+    <Compile Remove="Application/Scheduling/CalendarScheduler.cs" />
+    <Compile Remove="Services/SurfaceState.cs" />
+    <Compile Remove="Services/SurfaceCoordinator.cs" />
+    <Compile Remove="Services/SurfaceMountLease.cs" />
+    <Compile Remove="Services/SurfaceCapabilities.cs" />
+    <Compile Remove="Services/AppPaths.cs" />
+    <Compile Remove="Services/TaskLibrarySession.cs" />
     <ProjectReference Include="..\Yomori.Core\Yomori.Core.csproj" />
+    <ProjectReference Include="..\Yomori.Client\Yomori.Client.csproj" />
+    <ProjectReference Include="..\Yomori.Contracts\Yomori.Contracts.csproj" />
   </ItemGroup>
 
   <ItemGroup>
@@ -46,7 +250,7 @@
     <PackageReference Include="CommunityToolkit.WinUI.Controls.Segmented" Version="8.2.251219" />
     <PackageReference Include="Markdig" Version="1.6.0" />
     <!-- 仅用于超时现场截图（全屏抓图） -->
-    <PackageReference Include="System.Drawing.Common" Version="8.0.0" />
+    <PackageReference Include="System.Drawing.Common" Version="8.0.34" />
     <!-- .NET 8 默认不含 GBK(936) 等代码页编码，读 netsh / cmdkey 等原生工具的 GBK 输出要靠它提供的 CodePagesEncodingProvider -->
     <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
@@ -68,11 +272,8 @@
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- 构建工作流先验证此组件清单。运行时以程序集内的摘要校验部署源。 -->
+  <!-- 桌面端和整包中的单文件 Host 共用根目录组件。校验清单随 RdpBundledWrapper 嵌入 Shared.Windows。 -->
   <ItemGroup>
-    <EmbeddedResource Include="$(RdpWrapperPackageDir)/manifest.json"
-                      Condition="'$(RdpWrapperPackageDir)' != ''"
-                      LogicalName="Yomori.RdpWrapper.manifest.json" />
     <Content Include="$(RdpWrapperPackageDir)/rdpwrap.dll;$(RdpWrapperPackageDir)/rdpwrap.ini;$(RdpWrapperPackageDir)/LICENSE.txt;$(RdpWrapperPackageDir)/manifest.json"
              Condition="'$(RdpWrapperPackageDir)' != ''"
              Link="rdp-wrapper/%(Filename)%(Extension)"
@@ -86,14 +287,11 @@
                       LogicalName="Yomori.ThirdParty.components.json" />
   </ItemGroup>
 
-  <!-- 启动方式预设库（任务页「启动命令 / 参数」下拉的数据源）。
-       ⚠️ LogicalName 被 Services/LaunchPresetStore.cs 的 ResourceName 常量硬引用 ——
-          改名必须两边一起改，否则会静默退化成空库（界面表现为"什么都没识别出来"）。
-       离线基线由仓库的 script-adaptations/build.py 生成。 -->
+  <!-- Presets and GPU model resources are embedded with their readers in Shared.Windows. -->
   <ItemGroup>
-    <EmbeddedResource Include="Presets\launch_presets.json"
-                      LogicalName="Yomori.Presets.launch_presets.json" />
     <AssemblyMetadata Include="SkydivePeerHash" Value="$(YOMORI_SKY_PEER_SHA256)" />
+    <AssemblyMetadata Include="YomoriWebObservationVerified" Value="$(YomoriWebObservationVerified)" />
+    <AssemblyMetadata Include="YomoriWebInputVerified" Value="$(YomoriWebInputVerified)" />
     <AssemblyMetadata Include="SkydiveNativeHash" Value="$(YOMORI_SKY_NATIVE_SHA256)" />
     <AssemblyMetadata Include="YomoriAdaptationPublicKey" Value="$(YomoriAdaptationPublicKey)"
                       Condition="'$(YomoriAdaptationPublicKey)' != ''" />
@@ -145,8 +343,6 @@
        唯一出口，bin 目录里留着那些文件无害。清单依据：grep 全源码零引用
        Windows.AI / OnnxRuntime / DirectML / Widgets。 -->
   <ItemGroup>
-    <EmbeddedResource Include="..\..\tools\task_log_model_manifest.json" LogicalName="Yomori.TaskLogModelManifest.json" />
-    <EmbeddedResource Include="Services\TaskLogGpu\casefold-15.1.txt" LogicalName="Yomori.TaskLogCasefold15.1" />
     <None Update="Services\TaskLogGpu\LICENSE-Unicode.txt" TargetPath="LICENSE-Unicode.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Update="Services\TaskLogGpu\LICENSE-Silk.NET.txt" TargetPath="LICENSE-Silk.NET.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

@@ -16,6 +16,7 @@ impl WindowFrames {
         c: &desktop::CallParams,
         exe: &str,
         epoch: u64,
+        videos: (&video::Sources, u64),
         leased: bool,
         owns: bool,
         timing: Option<&mut wgc_capture::export::CaptureTimes>,
@@ -24,22 +25,34 @@ impl WindowFrames {
         let _dpi = PhysicalPixels::enter()?;
         let began = Instant::now();
         let info = c.op == "gpu_v2_info";
+        let bound = info && c.button == "sky-bound-window-v1";
+        if bound && leased { return Err("SKY_SOURCE".into()); }
+        let origin = if bound && c.text.len() != 32 {
+            Some(videos.0.live_target(c, exe, epoch, videos.1)?)
+        } else { None };
+        let generation = if let Some((_, generation)) = &origin {
+            Some(*generation)
+        } else if bound {
+            Some(self.selection.track_foreground()?)
+        } else { None };
         if exe == "Yomori.SessionDesktop" && (matches!(c.button.as_str(), "sky-monitor-v1" | "sky-monitor-v2" | "sky-monitor-v3") || !info) {
             return self.monitor_frame(c, epoch, leased, owns, current);
         }
         let index = if info {
             let observe = match c.button.as_str() {
                 "observe" => true,
-                "control" | "sky-window-v1" | "sky-window-v2" | "sky-desktop-v1" => false,
+                "control" | "sky-window-v1" | "sky-bound-window-v1" | "sky-window-v2" | "sky-desktop-v1" => false,
                 _ => return Err("WINDOW_ACCESS_INVALID".into()),
             };
             let luid = parse_adapter(&c.key)?;
             wgc_capture::verify_hardware_adapter(luid)?;
-            let target = if c.button == "sky-window-v2" {
+            let target = if let Some((target, _)) = origin {
+                target
+            } else if c.button == "sky-window-v2" {
                 self.selection.local_window(exe, &c.text)?
             } else { self.selection.select(exe, &c.text)?.refreshed(observe)? };
             let scope = match c.button.as_str() {
-                "sky-window-v1" | "sky-window-v2" | "sky-desktop-v1" if !leased => Some(sky_scope::Scope::checked(
+                "sky-window-v1" | "sky-bound-window-v1" | "sky-window-v2" | "sky-desktop-v1" if !leased => Some(sky_scope::Scope::checked(
                     &target,
                     c.button == "sky-desktop-v1", c.button == "sky-window-v2",
                 )?),
@@ -47,7 +60,7 @@ impl WindowFrames {
                 _ => None,
             };
             if let Some(i) = self.sources.iter().position(|g| {
-                g.scope == scope
+                !bound && g.live.bound_generation.is_none() && g.scope == scope
                     && g.target == target
                     && g.observe == observe
                     && g.pinned == Some(luid)
@@ -91,6 +104,7 @@ impl WindowFrames {
         }
         if info && g.scope.is_some() {
             g.live = Default::default();
+            g.live.bound_generation = generation;
             g.source = None;
             g.pending = None;
             g.token = secret::base64_encode(&secret::random_bytes(24));
@@ -99,6 +113,9 @@ impl WindowFrames {
                 g.live.independent_scene = true;
                 g.live.follow = true;
             }
+        }
+        if !info && g.live.bound_generation.is_some() && (!live || c.button != "sky-frame-v1") {
+            return Err("SKY_SOURCE".into());
         }
         g.sky_frame = None;
         g.last_use = began;

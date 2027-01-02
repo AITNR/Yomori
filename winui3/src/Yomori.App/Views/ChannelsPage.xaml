@@ -8,7 +8,7 @@
     xmlns:views="using:Yomori.Views"
     xmlns:yc="using:Yomori.Views.Controls">
 
-    <!-- 极简通道设置页：所有说明收进 ? 气泡，指令桥折叠进高级选项，保留 EmbedCard 为根 Grid 直接子元素 -->
+    <!-- 极简通道设置页：所有说明收进 ? 气泡，指令桥折叠进高级选项 -->
     <Grid Padding="22,8,22,18" ColumnSpacing="20">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="256" />
@@ -132,13 +132,30 @@
                     </StackPanel>
                 </Grid>
 
+                <TextBlock Text="{x:Bind VM.ChannelStatus, Mode=OneWay}" TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="放弃草稿" Click="OnDiscardChannel" IsEnabled="{x:Bind VM.ChannelDirty, Mode=OneWay}" />
+                    <Button Content="刷新通道" Click="OnRefreshLocalUsers" />
+                    <Button Content="预检并连接" Click="OnConnectChannel" IsEnabled="{x:Bind VM.HasSelectedChannel, Mode=OneWay}" />
+                </StackPanel>
                 <!-- 编辑表单（保持 x:Name="ChannelEditorCard"） -->
+                <ContentControl x:Name="ChannelForm" HorizontalContentAlignment="Stretch">
                 <StackPanel x:Name="ChannelEditorCard" Spacing="16">
+                    <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
+                        <StackPanel Spacing="6">
+                            <ToggleSwitch Header="启用通道" IsOn="{x:Bind VM.SelectedChannel.Enabled, Mode=OneWay}" Toggled="OnChannelEnabledChanged" />
+                            <TextBlock Text="{x:Bind VM.ChannelReadinessText, Mode=OneWay}" TextWrapping="Wrap" FontSize="12" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="检查并部署代理" Command="{x:Bind VM.DeployChannelAgentCommand}" />
+                                <Button Content="卸载代理" Command="{x:Bind VM.RemoveAgentCommand}" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
                     <Border Style="{StaticResource YomoriCardStyle}" Padding="16,12">
                         <StackPanel Spacing="4">
                             <ToggleSwitch Header="禁止本通道全部控制输入" IsOn="{x:Bind VM.SelectedChannel.AllInputLocked, Mode=OneWay}"
                                           IsEnabled="{x:Bind VM.HasSelectedChannel, Mode=OneWay}" Toggled="OnControlLockChanged" />
-                            <TextBlock Text="阻止画面键鼠、F9、MCP、Skydive 和新任务派发；同一副会话的其他通道也会受限。停止、释放与断开仍可用。不会终止已启动的独立脚本。" TextWrapping="Wrap" FontSize="12" />
+                            <TextBlock Text="锁定后禁止向该账户的画面发送控制输入。同一主机上使用该账户的其他通道也会受限。不会终止已启动的脚本。" TextWrapping="Wrap" FontSize="12" />
                         </StackPanel>
                     </Border>
 
@@ -236,7 +253,7 @@
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
                                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                                         <TextBlock Text="登录密码" Style="{StaticResource YomoriBodyStyle}" VerticalAlignment="Center" />
-                                        <yc:HelpTip Title="凭据安全存储" Body="密码仅加密存入 Windows 凭据管理器（绝不写入 config.json）。本机账户保存凭据时会顺带核验 Administrators 组权限。" />
+                                        <yc:HelpTip Title="凭据安全存储" Body="密码仅加密存入 Windows 凭据管理器（绝不写入 config.json）。管理员授权需要单独确认。" />
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
                                         <PasswordBox x:Name="ChannelPasswordInput" Width="160" PlaceholderText="输入密码" PasswordChar="●" />
@@ -274,7 +291,7 @@
                     </StackPanel>
 
                     <!-- 高级：指令桥（默认收起，95% 场景无需关注） -->
-                    <Expander Header="高级选项（远程指令桥目录）" IsExpanded="False"
+                    <Expander Header="高级选项（指令桥目录）" IsExpanded="False"
                               CornerRadius="14" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="8">
                             <Grid ColumnSpacing="8">
@@ -282,7 +299,7 @@
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBox x:Name="ChannelBridgeBox" Grid.Column="0" PlaceholderText="留空自动使用本机 ProgramData 下的分目录"
+                                <TextBox x:Name="ChannelBridgeBox" Grid.Column="0" PlaceholderText="留空使用默认目录，或指定应用桥目录下的绝对路径"
                                          Text="{x:Bind VM.SelectedChannel.BridgePath, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                          LostFocus="OnChannelFieldLostFocus" />
                                 <Button Grid.Column="1" Content="打开目录" Click="OnOpenChannelBridgeFolder" />
@@ -293,28 +310,9 @@
                         </StackPanel>
                     </Expander>
                 </StackPanel>
+                </ContentControl>
             </StackPanel>
         </ScrollViewer>
 
-        <!-- 内嵌画面宿主：自检模式专用，保持为根 Grid 直接子元素 -->
-        <Border x:Name="EmbedCard"
-                Grid.Column="0" Grid.ColumnSpan="2"
-                Visibility="Collapsed"
-                Style="{StaticResource YomoriCardStyle}"
-                Padding="14">
-            <StackPanel Spacing="10">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <TextBlock x:Name="EmbedCardTitle" Text="内嵌画面" FontWeight="SemiBold" VerticalAlignment="Center" />
-                    <Button x:Name="EmbedConnectButton" Content="连接预览" Click="OnEmbedConnect" Style="{StaticResource AccentButtonStyle}" />
-                    <Button x:Name="EmbedDisconnectButton" Content="断开" Click="OnEmbedDisconnect" IsEnabled="False" />
-                    <Button x:Name="EmbedFullScreenButton" Content="全屏" Click="OnEmbedFullScreenToggle" IsEnabled="False" />
-                    <CheckBox x:Name="EmbedAudioCheck" Content="声音" IsChecked="True" VerticalAlignment="Center" />
-                    <TextBlock x:Name="EmbedStatusText" VerticalAlignment="Center" Foreground="{ThemeResource YomoriTextSecondaryBrush}" FontSize="12" />
-                </StackPanel>
-                <Border x:Name="EmbedHostBorder" Height="360">
-                    <views:RdpView x:Name="EmbedView" />
-                </Border>
-            </StackPanel>
-        </Border>
     </Grid>
 </Page>

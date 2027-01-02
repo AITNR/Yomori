@@ -10,11 +10,8 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
-using Microsoft.UI.Xaml.Media.Imaging;
-using Windows.Storage;
 using Windows.UI;
 using Yomori.Helpers;
-using Yomori.Models;
 using Yomori.Services;
 using Yomori.ViewModels;
 
@@ -56,7 +53,7 @@ public sealed partial class StatsPage : Page
         _active = true;
         VM.StatsUpdated += OnStatsUpdated;
         VM.StatsRefreshFailed += OnStatsRefreshFailed;
-        StartTimelineAnalysis();
+        _statsLifetime = new();
         if (VM.HasStatsTimeline) OnStatsUpdated();
         else
         {
@@ -78,7 +75,9 @@ public sealed partial class StatsPage : Page
         VM.ReleaseUnusedTimeline();
         LoadStatusText.Visibility = Visibility.Collapsed;
         _active = false;
-        StopTimelineAnalysis();
+        _statsLifetime?.Cancel();
+        _statsLifetime?.Dispose();
+        _statsLifetime = null;
         StopAllStatsMotion();
         _statsRefreshDeferred = false;
         _manualRefresh = false;
@@ -107,7 +106,6 @@ public sealed partial class StatsPage : Page
     {
         _manualRefresh = true;
         ShowLoading();
-        _analysisRetryAt = default;
         SpinStatsRefreshIcon();
         VM.RefreshStats();
     }
@@ -123,6 +121,8 @@ public sealed partial class StatsPage : Page
         }
 
         var first = VM.StatsThrough.AddDays(1 - RuntimeStatsTimeline.TrendDays);
+        LegacyStatsSummary.Text = App.PageModels.HistoryLegacyText;
+        LegacyStatsSummary.Visibility = LegacyStatsSummary.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         if (_selectedDate < first || _selectedDate > VM.StatsThrough) _selectedDate = VM.StatsThrough;
 
         var selected = SourcePicker.SelectedItem as string;
@@ -136,6 +136,13 @@ public sealed partial class StatsPage : Page
         SourcePicker.SelectedIndex = Math.Max(0, Array.IndexOf(sources, selected));
         _updatingSources = false;
         RenderHistory();
+
+        if (!VM.HasStatsTimeline)
+        {
+            CountText.Text = AverageText.Text = TotalText.Text = "—";
+            ShowLoading();
+            return;
+        }
 
         if (!_manualRefresh) return;
         _manualRefresh = false;
@@ -176,168 +183,6 @@ public sealed partial class StatsPage : Page
         if (sender is not Button { Tag: DateTime date }) return;
         _selectedDate = date;
         UpdateSelectedDate();
-    }
-
-    private async Task ShowTimelineErrorAsync(TimelineEvent item)
-    {
-        if (_showingErrorScreenshot || XamlRoot is not { } root) return;
-
-        _showingErrorScreenshot = true;
-        try
-        {
-            var error = item.Error;
-            var logs = LoadTimelineErrorLogAsync(item);
-            FrameworkElement screenshot = new TextBlock { Text = "这次异常没有保存截图。", TextWrapping = TextWrapping.Wrap };
-            if (error.ScreenshotPath is { } path)
-            {
-                try
-                {
-                    var file = await StorageFile.GetFileFromPathAsync(path);
-                    using var stream = await file.OpenReadAsync();
-                    var bitmap = new BitmapImage();
-                    await bitmap.SetSourceAsync(stream);
-                    screenshot = new Image
-                    {
-                        Source = bitmap,
-                        Stretch = Stretch.Uniform,
-                    };
-                    AutomationProperties.SetName(screenshot, error.PreviewLabel);
-                }
-                catch (Exception ex)
-                {
-                    FailureLog.Write("stats-page.open-error-screenshot", ex, item.Run?.ArchiveCorrelation);
-                    VM.AppendLog($"无法打开错误截图：{ex.Message}");
-                    screenshot = new TextBlock { Text = "无法读取这张错误截图。", TextWrapping = TextWrapping.Wrap };
-                }
-            }
-
-            var log = await logs;
-            var analysis = await Task.Run(() => ReadTimelineLogAnalysis(log, item.Task));
-            if (!_active || !ReferenceEquals(XamlRoot, root)) return;
-
-            using var projectionLifetime = new CancellationTokenSource();
-            var cancellation = projectionLifetime.Token;
-            Task? projectionTask = null;
-            var needsAnalysis = analysis is { Projection: null } && TaskLogModel.Installed;
-            var findingText = $"[{error.TimeText}] ✘ {error.Label}";
-            string WithFinding(string? projection) => string.IsNullOrWhiteSpace(projection) ? findingText
-                : projection.Contains(findingText, StringComparison.Ordinal) ? projection
-                : findingText + Environment.NewLine + projection;
-            var projectedLog = WithFinding(needsAnalysis ? "正在使用 GPU 模型整理日志…" : analysis?.Projection);
-            var canSwitchLog = needsAnalysis || analysis?.Projection is { Length: > 0 };
-            var showOriginal = !canSwitchLog;
-
-            var content = new Grid
-            {
-                Width = Math.Min(1200, Math.Max(1, root.Size.Width - 96)),
-                Height = Math.Min(720, Math.Max(1, root.Size.Height - 176)),
-                ColumnSpacing = 16,
-                RowSpacing = 8,
-            };
-            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(3, GridUnitType.Star) });
-            content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(2, GridUnitType.Star) });
-            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-            var imageHeading = new TextBlock
-            {
-                Text = "错误截图", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center,
-            };
-            var logHeading = new TextBlock
-            {
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
-            var logHeader = new Grid { ColumnSpacing = 8 };
-            logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            logHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var logMode = new Button { Content = "原始日志", Visibility = canSwitchLog ? Visibility.Visible : Visibility.Collapsed };
-            Grid.SetColumn(logMode, 1);
-            logHeader.Children.Add(logHeading);
-            logHeader.Children.Add(logMode);
-            Grid.SetColumn(logHeader, 1);
-            Grid.SetRow(screenshot, 1);
-            var logBody = new TextBlock
-            {
-                IsTextSelectionEnabled = true,
-                TextWrapping = TextWrapping.Wrap,
-                FontFamily = new FontFamily("Consolas"),
-            };
-            var logView = new ScrollViewer
-            {
-                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Content = logBody,
-            };
-            void RefreshLogView(bool resetScroll = false)
-            {
-                logHeading.Text = showOriginal ? "异常附近的原始日志" : "异常附近的脚本日志";
-                var text = showOriginal ? log.Original : projectedLog;
-                if (logBody.Text != text) logBody.Text = text;
-                logMode.Content = showOriginal ? "整理后日志" : "原始日志";
-                if (resetScroll) logView.ChangeView(null, 0, null, true);
-            }
-            logMode.Click += (_, _) =>
-            {
-                showOriginal = !showOriginal;
-                RefreshLogView(resetScroll: true);
-            };
-            RefreshLogView();
-
-            Grid.SetRow(logView, 1);
-            Grid.SetColumn(logView, 1);
-            content.Children.Add(imageHeading);
-            content.Children.Add(logHeader);
-            content.Children.Add(screenshot);
-            content.Children.Add(logView);
-
-            var dialog = new ContentDialog
-            {
-                Title = $"{error.TimeText} · {error.Label}",
-                Content = content,
-                XamlRoot = root,
-                CloseButtonText = "关闭",
-                DefaultButton = ContentDialogButton.Close,
-            };
-            dialog.Resources["ContentDialogMaxWidth"] = Math.Max(240, root.Size.Width - 40);
-            if (screenshot is Image)
-                dialog.Opened += (_, _) => RevealStatsElement(screenshot, TimelineMotionMs, opacity: 0.3, scale: 0.96);
-            if (needsAnalysis && analysis is not null)
-            {
-                dialog.Opened += (_, _) => projectionTask = ProjectAsync(analysis);
-                dialog.Closed += (_, _) => projectionLifetime.Cancel();
-            }
-            try { await DialogHelper.ShowAsync(dialog); }
-            finally
-            {
-                projectionLifetime.Cancel();
-                if (projectionTask is not null) await projectionTask;
-            }
-
-            async Task ProjectAsync(TimelineLogAnalysis request)
-            {
-                try
-                {
-                    projectedLog = WithFinding(await Task.Run(() => FormatTimelineErrorLogAsync(log, item.Task, request, cancellation), cancellation));
-                }
-                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
-                    if (FailureLog.HandledRouteTraceEnabled)
-                        FailureLog.Write("catch-route.normal.stats-page-xaml.project-async.0a51b118", handledRoute: true);
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    FailureLog.Write("stats-page.format-screenshot-log", ex, item.Run?.ArchiveCorrelation);
-                    VM.AppendLog($"无法整理错误截图日志：{ex.Message}");
-                    projectedLog = findingText;
-                }
-                if (cancellation.IsCancellationRequested) return;
-                RefreshLogView();
-            }
-        }
-        finally
-        {
-            _showingErrorScreenshot = false;
-        }
     }
 
     private void RenderHistory(bool animateTimeline = false)
@@ -521,7 +366,13 @@ public sealed partial class StatsPage : Page
         _trendSelectedDate = _selectedDate;
     }
 
-    private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.StatsDir);
+    private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory("history-folder");
 
-    private void OnOpenBridgeFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(RdpChannelPaths.BridgeRoot());
+    private void OnOpenLogs(object sender, RoutedEventArgs e)
+    {
+        if (_focusedRun == null) App.PageModels.Navigate("logs");
+        else if (_statsLifetime != null && Guid.TryParseExact(_focusedRun.Record.SessionId, "N", out var batch))
+            _ = App.PageModels.LocateRunAsync(batch, _statsLifetime.Token);
+        else VM.AppendLog("这是旧版只读统计，没有可跳转的后台批次。");
+    }
 }

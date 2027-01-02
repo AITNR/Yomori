@@ -17,6 +17,7 @@ public sealed partial class NotificationDetailsView : UserControl
     private AppNotification? _item;
     private string? _displayedBody;
     private bool _tracking;
+    private ContentDialog? _dialog;
 
     public NotificationDetailsView() => InitializeComponent();
 
@@ -94,6 +95,7 @@ public sealed partial class NotificationDetailsView : UserControl
         void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => Resize();
 
         Resize();
+        details._dialog = dialog;
         dialog.Opened += (_, _) => App.NotificationDetails.MarkRead(item);
         root.Changed += OnRootChanged;
         try
@@ -105,6 +107,7 @@ public sealed partial class NotificationDetailsView : UserControl
         finally
         {
             var onUi = await DialogHelper.ToUiThreadAsync(window);
+            details._dialog = null;
             details.SetTracking(false);
             if (onUi) root.Changed -= OnRootChanged;
         }
@@ -133,6 +136,8 @@ public sealed partial class NotificationDetailsView : UserControl
               + (update.PublishedAt is { } date ? $" · 发布于 {date.ToLocalTime():yyyy-MM-dd HH:mm}" : string.Empty);
 
         var body = update is null ? _item?.Body ?? string.Empty : update.Notes;
+        if (_item is { ActionKind: "workspace-run" } run && run.Body != run.ActionTarget)
+            body += Environment.NewLine + "批次 · " + run.ActionTarget;
         if (_displayedBody != body)
         {
             _displayedBody = body;
@@ -188,6 +193,7 @@ public sealed partial class NotificationDetailsView : UserControl
 
     private static string GetActionCaption(AppNotification? item)
     {
+        if (item is { ActionKind: "workspace-run" }) return "查看批次日志";
         if (item?.DownloadedFile is { Length: > 0 } file)
         {
             return App.IsInstaller(file) ? "退出并安装" : "打开所在文件夹";
@@ -202,12 +208,13 @@ public sealed partial class NotificationDetailsView : UserControl
         return item?.HasAction == true ? item.ActionText : string.Empty;
     }
 
-    private void OnActionClicked(object sender, RoutedEventArgs e)
+    private async void OnActionClicked(object sender, RoutedEventArgs e)
     {
         if (_item is { HasProgress: false } item)
         {
-            _ = App.NotificationDetails.ExecuteNotificationActionAsync(item);
-            RefreshActions();
+            if (item.ActionKind == "workspace-run") _dialog?.Hide();
+            await App.NotificationDetails.ExecuteNotificationActionAsync(item);
+            if (_tracking) RefreshActions();
         }
     }
 

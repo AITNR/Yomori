@@ -91,6 +91,8 @@ jobs:
         run: python winui3/tests/test_extension_manifest.py
       - name: 模块化离线回归
         run: python -m unittest discover -s winui3/tests -p "test_modular_*.py"
+      - name: 原版 WinUI 唯一入口、升级与整包证据回归
+        run: python -X utf8 -B -m unittest discover -s winui3/tests -p "test_original_*.py"
       # 打包检查使用独立的 main() 执行函数用例，unittest 不会收集这些函数。
       - name: 核心程序集打包离线回归
         run: python winui3/tests/test_modular_package.py
@@ -166,6 +168,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw '任务库与编排页面静态回归未通过' }
           dotnet run --project winui3/tests/RunnerMemoryChecks/RunnerMemoryChecks.csproj --configuration Release -- --calendar-v2
           if ($LASTEXITCODE -ne 0) { throw '任务库 MCP 与备份恢复回归未通过' }
+
+      - name: 验证无界面日历调度和跨进程重新接入（隔离数据）
+        timeout-minutes: 5
+        uses: ./.github/actions/host-split-checks
 
   diagnostics:
     name: 校验远程输入与诊断

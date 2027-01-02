@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Yomori.Host;
 using Yomori.Services;
 
 internal static class UnifiedInputChecks
@@ -11,6 +12,167 @@ internal static class UnifiedInputChecks
             Write(buffer.Span[..1]);
             return ValueTask.FromException(new IOException("partial fixture"));
         }
+    }
+    private static void PreviewTicketChecks()
+    {
+        var ticket = Guid.NewGuid();
+        var seen = new HashSet<Guid>();
+        Require(!PreviewTicket.Accept(false, 5, ticket, ticket));
+        Require(!PreviewTicket.Accept(true, 5, Guid.Empty, Guid.Empty));
+        Require(PreviewTicket.Consume(false, 5) == (4, Guid.Empty));
+        for (int left = 5; left > 0; left--)
+        {
+            Require(seen.Add(ticket) && PreviewTicket.Accept(true, left, ticket, ticket));
+            var next = PreviewTicket.Consume(true, left);
+            Require(next.Remaining == left - 1 && !PreviewTicket.Accept(true, next.Remaining, next.Next, ticket));
+            ticket = next.Next;
+        }
+        Require(ticket == Guid.Empty && !PreviewTicket.Accept(true, 0, ticket, ticket));
+        Require(Yomori.SkyStop.Terminal("images-ended:3/5") && Yomori.SkyStop.Message("images-ended:3/5").Contains("3/5"));
+        Console.WriteLine("PASS one and five frame limits, no ticket reuse or sixth image, partial local receipt");
+    }
+    private static void SequenceChecks()
+    {
+        var keys = new[] { "up", "down", "left", "left", "right" };
+        var order = NavigationSequence.Parse(JsonSerializer.SerializeToElement(keys));
+        var plan = new NavigationSequence(order, 0, Guid.Empty);
+        Require(plan.Resolve(Guid.Empty) == null && plan.Count == 5);
+        plan = plan.Resume();
+        for (var step = 0; step < keys.Length; step++)
+        {
+            var old = plan.Ticket;
+            plan = plan.Resume();
+            Require(plan.Resolve(old) == null && plan.Resolve(Guid.Empty) == null);
+            Require(plan.Delivered == step && plan.Resolve(plan.Ticket) == keys[step]);
+            Require(plan.Advance("unknown", true, true) == null && plan.Advance("rejected", true, true) == null);
+            Require(plan.Advance("delivered", false, true) == null && plan.Advance("delivered", true, false) == null);
+            var next = plan.Advance("delivered", true, true);
+            if (step == keys.Length - 1) Require(next == null);
+            else
+            {
+                Require(next != null && next.Resolve(plan.Ticket) == null && next.Ticket != Guid.Empty);
+                plan = next!;
+            }
+        }
+    }
+    private static async Task NavigationAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
+    {
+        const string binding = "0123456789abcdef0123456789abcdef";
+        foreach (int width in new[] { 640, 1280, 1920, 2560, 3840 })
+        {
+            for (int px = 0; px < width; px++)
+            {
+                var point = new Yomori.Domain.Skydive.ReviewedPointer(px, 1079, width, 1080);
+                if (!point.TryGrid(out var grid)) { Require(width > 1280); continue; }
+                Require(grid.Width is >= 64 and <= 1280 && grid.X >= 0 && grid.X < grid.Width &&
+                    Math.Floor((grid.X + 0.5) * ((double)width / grid.Width)) == px && grid.Y == 1079);
+            }
+        }
+        Require(!new Yomori.Domain.Skydive.ReviewedPointer(0, 0, 3840, 2160).Valid);
+        Require(new Yomori.Domain.Skydive.ReviewedPointer(960, 540, 1920, 1080).Valid);
+        Console.WriteLine("PASS exact client pixel projection and unrepresentable edges");
+        foreach (string scenario in new[] { "revoked", "ok", "click", "right_click", "middle_click", "move", "scroll_up", "scroll_down", "drag", "enter", "a", "ctrl+a", "ctrl+shift+left", "alt+right", "shift+tab", "contradiction", "zero", "lost-release" })
+        {
+            var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
+            bool current = true;
+            Task<string> Send(string key) => session.NavigateOnceAsync(key, binding, 640, 360, () => current);
+            foreach (string key in new[] { "shift+insert", "shift+delete", "ctrl+shift+delete", "alt", "ctrl", "ctrl+v", "alt+tab", "ctrl+alt+left", "shift+shift+a", "win+r", "ctrl+a,b", "ctrl++a" })
+                Require(await Send(key) == "rejected");
+            foreach (var bad in new[] { "click:640:0:640:360", "click:0:360:640:360", "click:-1:0:640:360",
+                "click:0:1:800:600", "click:00:0:640:360", "click:1:1:640:360:right" })
+                Require(await Send(bad) == "rejected");
+            Require(await Send("drag:10:20:640:360:640:3") == "rejected" && await Send("drag:1:1:640:360:1:1") == "rejected");
+            var pending = Send(scenario switch
+            {
+                "drag" => "drag:639:359:640:360:10:20",
+                "click" or "right_click" or "middle_click" or "move" or "scroll_up" or "scroll_down" => scenario + ":639:359:640:360",
+                "a" or "enter" or "ctrl+a" or "ctrl+shift+left" or "alt+right" or "shift+tab" => scenario,
+                _ => "right"
+            });
+            var capability = agent.Expect("window_input_capabilities");
+            agent.Reply(capability, true, capability.Text);
+            var open = agent.Expect("input_open_v1");
+            Require(open.Button == "sky-r2" && open.Text == binding && await Send("left") == "rejected");
+            current = scenario != "revoked";
+            agent.Reply(open, true, "unified_input_v1");
+            if (current)
+            {
+                var batch = agent.Expect("input_batch_v1");
+                Require(batch.Key == open.Key && batch.Button == binding && batch.Delta == 1 && batch.Y == 1 &&
+                    batch.Width == 640 && batch.Height == 360 && batch.EndX == 640 && batch.EndY == 360 &&
+                    batch.Text == (scenario switch
+                    {
+                        "click" => """[{"type":"click","x":639,"y":359,"button":"left","count":1,"modifiers":[],"ms":40}]""",
+                        "right_click" => """[{"type":"click","x":639,"y":359,"button":"right","count":1,"modifiers":[],"ms":40}]""",
+                        "middle_click" => """[{"type":"click","x":639,"y":359,"button":"middle","count":1,"modifiers":[],"ms":40}]""",
+                        "move" => """[{"type":"move","x":639,"y":359}]""",
+                        "scroll_up" => """[{"type":"scroll","x":639,"y":359,"dx":0,"dy":120}]""",
+                        "scroll_down" => """[{"type":"scroll","x":639,"y":359,"dx":0,"dy":-120}]""",
+                        "drag" => """[{"type":"drag","button":"left","ms":300,"points":[{"x":639,"y":359},{"x":10,"y":20}]}]""",
+                        "ctrl+a" => """[{"type":"key","keys":["ctrl","a"],"ms":40}]""",
+                        "ctrl+shift+left" => """[{"type":"key","keys":["ctrl","shift","left"],"ms":40}]""",
+                        "alt+right" => """[{"type":"key","keys":["alt","right"],"ms":40}]""",
+                        "shift+tab" => """[{"type":"key","keys":["shift","tab"],"ms":40}]""",
+                        "enter" => """[{"type":"key","keys":["enter"],"ms":40}]""",
+                        "a" => """[{"type":"key","keys":["a"],"ms":40}]""",
+                        _ => """[{"type":"key","keys":["right"],"ms":40}]"""
+                    }));
+                agent.Reply(batch, true, scenario == "zero" ? "sky_zero_v1:1:2" : JsonSerializer.Serialize(new {
+                    serial = 1, statuses = new[] { "succeeded" }, dispatched = 1, held = 0, ticks = 1,
+                    first_us = 1, elapsed_us = 40000, reason = 0, attempted = scenario == "contradiction" }));
+            }
+            string expected = scenario switch { "revoked" or "zero" => "rejected", "contradiction" => "unknown", _ => "delivered" };
+            Require(await pending == expected && await Send("right") == "rejected");
+            var end = session.EndAsync();
+            var release = agent.Expect("input_end_v1");
+            Require(release.Key == open.Key);
+            if (scenario == "lost-release")
+            {
+                agent.Reply(release, false, "");
+                agent.Reply(agent.Expect("input_idle_v1"), true, "busy");
+                Require(!await end);
+            }
+            else
+            {
+                agent.Reply(release, true, "released");
+                Require(await end);
+            }
+        }
+        var sequence = new NavigationSequence("down,left,left,up,right", 0, Guid.Empty).Resume();
+        var sessions = new HashSet<string>();
+        foreach (var direction in sequence.Order.Split(','))
+        {
+            var ticket = sequence.Ticket;
+            Require(sequence.Resolve(ticket) == direction);
+            var session = new UnifiedInputSession(server, generation, epoch, "sky", binding, ct);
+            var send = session.NavigateOnceAsync(direction, binding, 640, 360, () => true);
+            var capability = agent.Expect("window_input_capabilities");
+            agent.Reply(capability, true, capability.Text);
+            var open = agent.Expect("input_open_v1");
+            Require(sessions.Add(open.Key));
+            agent.Reply(open, true, "unified_input_v1");
+            var batch = agent.Expect("input_batch_v1");
+            Require(batch.Key == open.Key && batch.Text == JsonSerializer.Serialize(new[] { new { type = "key", keys = new[] { direction }, ms = 40 } }));
+            agent.Reply(batch, true, JsonSerializer.Serialize(new {
+                serial = 1, statuses = new[] { "succeeded" }, dispatched = 1, held = 0, ticks = 1,
+                first_us = 1, elapsed_us = 40000, reason = 0, attempted = false }));
+            string delivery = await send;
+            var end = session.EndAsync();
+            var release = agent.Expect("input_end_v1");
+            Require(release.Key == open.Key && !end.IsCompleted && sequence.Advance(delivery, false, true) == null);
+            agent.Reply(release, true, "released");
+            var next = sequence.Advance(delivery, await end, true);
+            if (sessions.Count < 5)
+            {
+                Require(next != null && next.Resolve(ticket) == null);
+                sequence = next!;
+            }
+            else Require(next == null && delivery == "delivered");
+        }
+        Require(sessions.Count == 5 && Yomori.SkyStop.Terminal("ended:2/5") && !Yomori.SkyStop.Terminal("armed:2/5"));
+        Require(Yomori.SkyStop.Message("release_unknown:2/5").Contains("2/5") && Yomori.SkyStop.Message("release_unknown:2/5").Contains("释放未确认"));
+        Console.WriteLine("PASS five ordered directions, unique owners, release between steps, stale ticket and local partial receipt");
+        Console.WriteLine("PASS reviewed navigation, concurrent duplicates, revocation, contradictory receipt, zero and unconfirmed release");
     }
     private static async Task DispatchOrderAsync(AgentSessionServer server, FakeAgent agent, string generation, int epoch, CancellationToken ct)
     {
@@ -300,6 +462,25 @@ internal static class UnifiedInputChecks
         agent.Reply(agent.Expect("input_end_v1"), true, "released");
         Require(await evidenceEnd);
         Console.WriteLine("PASS unified input: canonical array, duplicate fences, ordered TCP batch and release");
+        var folder = Path.Combine(Path.GetTempPath(), "workspace", "scripts");
+        string? SelectFile(string path) => Yomori.WorkspaceProgramSelection.Match(folder, path, ["App.exe", "plan.json"]);
+        Require(SelectFile(Path.Combine(folder, "APP.EXE")) == "App.exe");
+        foreach (var path in new[] { "App.exe", Path.Combine(folder, "..", "App.exe"), Path.Combine(folder, "child", "App.exe"),
+            Path.Combine(folder, "missing.exe"), Path.Combine(folder, "plan.json"), Path.Combine(folder + "2", "App.exe") })
+            Require(SelectFile(path) == null);
+        foreach (var final in new[] { "ended", "partial_released", "delivered_released", "rejected", "unknown", "release_unknown" })
+        {
+            var states = new Queue<string>(new[] { "executing", "releasing", final });
+            Require(await Yomori.SkyStop.WaitAsync(() => Task.FromResult(states.Dequeue()), () => true, () => Task.CompletedTask) == final);
+            Require(Yomori.SkyStop.Message(final).Contains("控制已释放") == (final == "delivered_released"));
+        }
+        int reads = 0;
+        Task<string> Pending() { reads++; return Task.FromResult("releasing"); }
+        Require(await Yomori.SkyStop.WaitAsync(Pending, () => true, () => Task.CompletedTask) == "timeout" && reads == 48);
+        Require(await Yomori.SkyStop.WaitAsync(Pending, () => false, () => Task.CompletedTask) == "timeout" && reads == 48);
+        PreviewTicketChecks();
+        SequenceChecks();
+        await NavigationAsync(server, agent, generation, epoch, ct);
         await DispatchOrderAsync(server, agent, generation, epoch, ct);
     }
 }

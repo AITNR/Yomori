@@ -1,0 +1,151 @@
+name: Remote Web checks
+description: Build the production frontend and check the desktop, Bridge and Web contracts offline.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+      with:
+        node-version: '24'
+    - name: 前端测试与生产构建
+      working-directory: web/remote-client
+      shell: pwsh
+      run: |
+        npm.cmd ci --no-audit --no-fund
+        if ($LASTEXITCODE) { throw '前端依赖还原失败' }
+        npm.cmd test
+        if ($LASTEXITCODE) { throw '前端测试失败' }
+        npm.cmd run build
+        if ($LASTEXITCODE) { throw '前端生产构建失败' }
+    - name: 离线核对双窗口计数、坐标与释放（不创建窗口或投递输入）
+      shell: pwsh
+      run: |
+        pwsh -NoProfile -NonInteractive -File winui3/tests/WebInputWindowChecks/check.ps1 -BuildRoot "$env:RUNNER_TEMP" | Tee-Object -Variable windowChecks
+        if ($LASTEXITCODE) { throw '窗口输入离线自检失败' }
+        foreach ($scenario in '96 DPI', '120 DPI', '144 DPI', '192 DPI', 'W4 geometry') {
+          if (!($windowChecks -cmatch "^PASS $scenario \|")) { throw "缺少窗口自检结果：$scenario" }
+        }
+    - name: 验证启动参数、局域网、任务授权与编排、媒体隔离、模拟输入、HTTP 路由与生产静态资源
+      shell: pwsh
+      run: |
+        python -X utf8 -B winui3/tests/test_remote_web_startup.py
+        if ($LASTEXITCODE) { throw '远程 Web 启动契约检查失败' }
+        python -X utf8 -B winui3/tests/test_modular_package.py
+        if ($LASTEXITCODE) { throw '工作区打包回归失败' }
+        python -X utf8 -B winui3/tests/test_workspace_media_rollback.py -v
+        if ($LASTEXITCODE) { throw '安装版媒体文件清单与回退隔离检查失败' }
+        $env:YOMORI_WEB_DIST = (Resolve-Path -LiteralPath 'web/remote-client/dist').Path
+        $projects = @(
+          'LanChecks', 'WebTaskAccessChecks', 'WebTaskOperationChecks', 'WebArrangementChecks',
+          'WebObservationChecks', 'WebObservationSessionChecks', 'WebSignalingChecks',
+          'WebObservationPipeChecks', 'WebObservationHostChecks', 'WebObservationCompositionChecks',
+          'WebTargetFrameChecks', 'WebCaptureChecks', 'WebCaptureEncoderChecks', 'WebInputChecks',
+          'WebInputSessionChecks', 'WebInputCompositionChecks', 'WebInputHostChecks',
+          'WebTargetInputChecks', 'WebInputEndToEndChecks',
+          'WebBridgeChecks', 'WebIdentityChecks', 'WebApiChecks'
+        )
+        foreach ($project in $projects) {
+          # Hosted administrators need not have a linked ordinary UAC token. Keep
+          # the build under the runner and run the complete IPC fixture as a user.
+          if ($project -in 'WebObservationPipeChecks', 'WebInputEndToEndChecks', 'WebIdentityChecks') {
+            $bin = Join-Path $env:RUNNER_TEMP "$project-$([guid]::NewGuid())"
+            dotnet build "winui3/tests/$project" -c Release -o $bin
+            if ($LASTEXITCODE) { throw "$project 构建失败" }
+            if ($project -eq 'WebIdentityChecks') {
+              & "$bin/$project.exe" --check-runner
+              if ($LASTEXITCODE) { throw 'Web 管理员权限拒绝测试失败' }
+            }
+            & ./.github/actions/remote-web-checks/Invoke-WebFixture.ps1 -Image "$bin/$project.exe"
+            continue
+          }
+          dotnet run --project "winui3/tests/$project" -c Release
+          if ($LASTEXITCODE) { throw "$project 失败" }
+          if ($project -eq 'LanChecks') {
+            dotnet run --project winui3/tests/LanChecks -c Release --no-build -- --observation-only
+            if ($LASTEXITCODE) { throw '局域网单路观察审批专项失败' }
+            dotnet run --project winui3/tests/LanChecks -c Release --no-build -- --input-only
+            if ($LASTEXITCODE) { throw '局域网输入审批专项失败' }
+          }
+        }
+    - name: 准备 Playwright 并离线检查媒体诊断与脱敏
+      shell: pwsh
+      env:
+        YOMORI_BUILD_TEST_ROOT: ${{ runner.temp }}
+      run: |
+        python -m pip install --disable-pip-version-check playwright==1.56.0
+        if ($LASTEXITCODE) { throw 'Playwright 安装失败' }
+        # 观察夹具在导入时引用 Playwright。诊断用例模拟网卡和子进程，无需启动浏览器或 Pion。
+        python -X utf8 -B winui3/tests/WebMediaChecks/test_check_browser_diagnostics.py -v
+        if ($LASTEXITCODE) { throw '媒体浏览器离线诊断检查失败' }
+    - name: 使用 Chromium 离线检查生产页面、真实路由和 PWA 可安装性
+      shell: pwsh
+      env:
+        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/web-check-chromium
+      run: |
+        # 常规联调用无头组件，PWA 可安装性检查另需完整 Chromium。
+        python -m playwright install chromium
+        if ($LASTEXITCODE) { throw 'Chromium 安装失败' }
+        python -X utf8 -B winui3/tests/check_remote_web_browser.py
+        if ($LASTEXITCODE) { throw '远程 Web 生产页面检查失败' }
+        $env:YOMORI_WEB_DIST = (Resolve-Path -LiteralPath 'web/remote-client/dist').Path
+        python -X utf8 -B winui3/tests/check_remote_web_integration.py
+        if ($LASTEXITCODE) { throw '远程 Web 生产页面与 TestServer 联调失败' }
+        python -X utf8 -B winui3/tests/check_remote_web_integration.py --check-installability
+        if ($LASTEXITCODE) { throw '远程 Web PWA 可安装性检查失败' }
+        python -X utf8 -B winui3/tests/check_remote_web_tasks_integration.py --dist "$env:YOMORI_WEB_DIST"
+        if ($LASTEXITCODE) { throw '远程 Web 授权任务与 TestServer 联调失败' }
+    # 夹具账户与构建账户的 Python 注册信息不同，传递解释器绝对路径。
+    - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      id: browser-python
+      with:
+        python-version: '3.13'
+        update-environment: false
+    - name: 验证浏览器输入的正常释放和释放结果不明
+      shell: pwsh
+      env:
+        TEMP: ${{ runner.temp }}
+        TMP: ${{ runner.temp }}
+        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/web-check-chromium
+        YOMORI_WEB_TEST_PYTHON: ${{ steps.browser-python.outputs.python-path }}
+      run: |
+        # 与上一步共用 Chromium。测试程序集与 WebInputEndToEndChecks 同名，必须由专用脚本隔离输出。
+        & $env:YOMORI_WEB_TEST_PYTHON -m pip install --disable-pip-version-check playwright==1.56.0
+        if ($LASTEXITCODE) { throw 'Python 3.13 浏览器驱动准备失败' }
+        pwsh -NoProfile -NonInteractive -File winui3/tests/WebInputBrowserChecks/run.ps1 | Tee-Object -Variable browserChecks
+        if ($LASTEXITCODE) { throw '浏览器输入联调失败' }
+        foreach ($scenario in 'clean', 'unknown') {
+          if ($browserChecks -notcontains "PASS WebInputBrowserChecks $scenario") { throw "缺少浏览器输入场景结果：$scenario" }
+        }
+    - name: 验证双端推送、慢端重新同步和单端撤权
+      shell: pwsh
+      env:
+        PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/web-check-chromium
+      run: |
+        # 该工程复用 WebApiChecks 程序集名，专用脚本将前端和 TestServer 输出放到同一份独立归档。
+        pwsh -NoProfile -NonInteractive -File winui3/tests/WebDualBrowserChecks/run.ps1 | Tee-Object -Variable dualChecks
+        if ($LASTEXITCODE) { throw '双端浏览器联调失败' }
+        $required = [ordered]@{
+          '慢端重新同步' = '^PASS slow send \d+ -> \d+ with resync, peer updated three times$'
+          'Host 跨日与旧帧' = '^PASS Host (?<first>\d{4}-\d{2}-\d{2}) -> (?<next>\d{4}-\d{2}-\d{2}), isolated schedules, both stale frames ignored through (?<sequence>\d+)$'
+          '单端撤权' = '^PASS isolated projections, pagination, cleared revoked device and continued peer push$'
+        }
+        $failureLines = @($dualChecks | Where-Object { $_ -match '^FAIL ' })
+        if ($failureLines.Count) {
+          throw "双端浏览器输出包含失败结果：$($failureLines -join '; ')"
+        }
+        $passLines = @($dualChecks | Where-Object { $_ -match '^PASS ' })
+        if ($passLines.Count -ne $required.Count) {
+          throw "双端浏览器 PASS 结果数量不符：预期 $($required.Count)，实际 $($passLines.Count)"
+        }
+        foreach ($name in $required.Keys) {
+          $foundLines = @($dualChecks | Where-Object { $_ -match $required[$name] })
+          if ($foundLines.Count -ne 1) {
+            throw "双端浏览器结果缺少或重复：$name"
+          }
+        }
+        $hostLine = @($dualChecks | Where-Object { $_ -match $required['Host 跨日与旧帧'] })[0]
+        $hostMatch = [regex]::Match($hostLine, $required['Host 跨日与旧帧'])
+        $firstDay = [datetime]::ParseExact($hostMatch.Groups['first'].Value, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        $nextDay = [datetime]::ParseExact($hostMatch.Groups['next'].Value, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        if ($nextDay -ne $firstDay.AddDays(1) -or [long]::Parse($hostMatch.Groups['sequence'].Value) -le 0) {
+          throw '双端浏览器 Host 跨日日期或序号无效'
+        }

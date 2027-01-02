@@ -12,6 +12,7 @@ internal sealed class TaskLogModelProcess : IDisposable
     private const int StopWaitMs = 2000;
     private const int ErrorDrainWaitMs = 250;
     private const string StatusPrefix = "Yomori GPU log model: ";
+    internal static bool InWorkspaceHost { get; set; }
     private const string NativeWorkerFileName = "Yomori.TaskLogWorker.exe";
     private const string NativeModelDirectoryVariable = "YOMORI_TASK_LOG_MODEL_DIR";
     private readonly Process _child;
@@ -77,7 +78,8 @@ internal sealed class TaskLogModelProcess : IDisposable
             ProcessStartInfo start;
             if (nativeMiniYuanYuan)
             {
-                var exe = Path.Combine(AppContext.BaseDirectory, NativeWorkerFileName);
+                var directory = InWorkspaceHost ? Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..")) : AppContext.BaseDirectory;
+                var exe = Path.Combine(directory, NativeWorkerFileName);
                 if (!File.Exists(exe))
                 {
                     stage = "log-model.worker-native-missing";
@@ -94,7 +96,8 @@ internal sealed class TaskLogModelProcess : IDisposable
             }
             else
             {
-                var exe = Path.Combine(AppContext.BaseDirectory, "Yomori.exe");
+                var exe = InWorkspaceHost ? Environment.ProcessPath ?? throw new InvalidOperationException("Missing host worker image.") :
+                    Path.Combine(AppContext.BaseDirectory, "Yomori.exe");
                 start = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardError = true, RedirectStandardOutput = true };
                 start.ArgumentList.Add(TaskLogModelWire.WorkerArgument);

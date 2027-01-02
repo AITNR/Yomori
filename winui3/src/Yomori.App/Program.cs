@@ -10,25 +10,10 @@ using Yomori.Services;
 
 namespace Yomori;
 
-/// <summary>
-/// 自定义入口点（配 DISABLE_XAML_GENERATED_MAIN 使用）。
-///
-/// 为什么要自己写 Main：
-///   WinUI 3 的自动生成 Main 只做「启动 XAML 运行时」一件事，
-///   一旦 XAML 初始化失败（例如运行在非交互式窗口站、缺少桌面会话），
-///   进程就直接退出，App 的异常处理根本没机会执行，连日志都留不下。
-///   实测表现就是「代理被拉起后进程秒退、什么线索都没有」。
-///
-///   自己接管 Main 之后，可以在 XAML 之前先把「谁在启动、在什么环境启动」落到日志，
-///   这样即使后面崩了，也能从日志里看出原因。
-/// </summary>
 public static class Program
 {
-    /// <summary>M4 自检通道：--embed-auto <host> <user> <password> 启动时自动连接内嵌预览。
-    /// 状态全走 VM.AppendLog（日志文件），供外部无人值守验收。</summary>
-    /// <summary>M5/M6 自检：--embed-vm host user password 走正式 VM 连接路径（client_mode=embedded）。</summary>
+    // Only the isolated probe process exposes these arguments. WinUI never handles them.
     public static string[]? EmbedVmArgs { get; private set; }
-    public static bool EmbedNoKeys { get; private set; }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int SetCurrentProcessExplicitAppUserModelID(string appID);
@@ -90,19 +75,22 @@ public static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        var stage = "app.configure-startup-logging";
+        var stage = "app.parse-startup";
         try { Run(args, ref stage); }
+        catch (Exception error) when (stage is "app.parse-startup" or "app.probe" or "app.desktop" or "app.activate")
+        {
+            // No raw arguments, configuration paths, legacy crash markers or task notifications.
+            Environment.ExitCode = 1;
+            FailureLog.Write(stage, code: error.HResult, localOnly: true);
+            if (stage != "app.probe")
+                MessageBoxW(IntPtr.Zero, stage == "app.activate"
+                    ? "无法唤醒已打开的 Yomori。请检查是否从其他目录或以不同权限启动了程序。"
+                    : "界面启动失败。请检查应用组件和目录权限后重试。",
+                    "Yomori — 启动失败", MB_OK | MB_ICONWARNING);
+        }
         catch (Exception error)
         {
             FailureLog.Write(stage, error);
-            try { CrashLog.MarkStartupFailure(); }
-            catch (Exception markerError) { FailureLog.Write("app.mark-startup-failure", markerError); }
-            if (stage == "app.start-xaml")
-            {
-                try { DiagnosticRun.Finish(startupFailure: true); }
-                catch (Exception finishError) { FailureLog.Write("app.finish-failed-run", finishError); }
-                AppPaths.WriteStartupError(error);
-            }
             ExitWithDiagnostics(1);
         }
         finally { FailureLog.FlushPending(force: true, waitForWriter: false); }
@@ -118,8 +106,63 @@ public static class Program
 
     private static void Run(string[] args, ref string stage)
     {
+        // Special processes never compete with the desktop instance. Validate the whole call
+        // before touching logging, configuration, the launch binding or XAML.
+        var worker = StartupRouting.IsModelWorker(args, TaskLogModelWire.WorkerArgument);
+        var installMcp = args is ["--install-mcp-defaults"];
+        var deploy = args.Length == 1 && AgentAutoDeploy.IsInvocation(args);
+        var diagnose = args.Length == 1 && RdpDiagnoseCli.IsInvocation(args);
+        var agent = StartupRouting.IsLegacyAgent(args);
+        var host = StartupRouting.IsRdpHost(args);
+        var graphics = StartupRouting.IsGraphicsProbe(args);
+        var desktop = StartupRouting.TryParseDesktop(args, out var activation);
+        if (!worker && !installMcp && !deploy && !diagnose && !agent && !host && !graphics && !desktop)
+        {
+            Environment.ExitCode = 2;
+            return;
+        }
+
+        if (desktop || graphics)
+        {
+            stage = "app.desktop";
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            if (!RdpSessionService.IsElevated)
+            {
+                Environment.ExitCode = 3;
+                MessageBoxW(IntPtr.Zero, "请以管理员身份启动 Yomori。", "Yomori — 需要管理员权限", MB_OK | MB_ICONWARNING);
+                return;
+            }
+            var probe = Array.IndexOf(args, "--embed-vm");
+            if (graphics && probe >= 0)
+            {
+                stage = "app.probe";
+                EmbedVmArgs = args[(probe + 1)..(probe + 4)];
+                try { Environment.ExitCode = CheckEmbeddedFrame(EmbedVmArgs); }
+                finally { EmbedVmArgs = null; }
+                return;
+            }
+            // Rendering switches without a target retain the same window and grant no privileges.
+            using var instance = new SingleInstance();
+            if (!instance.TryClaim())
+            {
+                stage = "app.activate";
+                if (!instance.SignalExistingAsync(activation).GetAwaiter().GetResult())
+                    throw new InvalidOperationException();
+                return;
+            }
+            ApplyAppUserModelId();
+            Application.Start(_ =>
+            {
+                var queue = DispatcherQueue.GetForCurrentThread();
+                SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
+                new App(instance, activation);
+            });
+            return;
+        }
+
+        stage = "app.configure-startup-logging";
         FailureLog.Configure(AppPaths.LogDir);
-        if (args is [TaskLogModelWire.WorkerArgument, ..])
+        if (worker)
         {
             stage = "app.log-model-worker";
             Environment.ExitCode = TaskLogModelWorker.Run(args);
@@ -132,14 +175,14 @@ public static class Program
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
         // 旧的登录自启项可能仍指向主控程序。收到旧参数时直接退出。
-        if (IsAgentInvocation(args))
+        if (agent)
         {
             FailureLog.Write("app.legacy-agent-invocation");
             return;
         }
 
         // 安装器专用：不启动 UI、监听器或代理，也不沿开发目录向上查找配置。
-        if (args is ["--install-mcp-defaults"])
+        if (installMcp)
         {
             stage = "app.install-mcp-defaults";
             if (!RdpSessionService.IsElevated)
@@ -161,7 +204,7 @@ public static class Program
         {
             // 安装时自动部署是无人值守的：被拒时只留日志与退出码，绝不弹这个对话框
             // （调用方在安装向导后面，静默安装时连向导都没有，弹出来只会把安装卡住）。
-            if (AgentAutoDeploy.IsInvocation(args))
+            if (deploy)
             {
                 stage = "app.deploy-agent";
                 ExitWithDiagnostics(AgentAutoDeploy.Run(), stage);
@@ -172,17 +215,6 @@ public static class Program
             return;
         }
 
-        // M5/M6 自检：--embed-vm host user password [--embed-nokeys]
-        for (var i = 0; i < args.Length - 3; i++)
-        {
-            if (args[i] == "--embed-vm")
-            {
-                EmbedVmArgs = new[] { args[i + 1], args[i + 2], args[i + 3] };
-                EmbedNoKeys = Array.Exists(args, a => a == "--embed-nokeys");
-                break;
-            }
-        }
-
         // 通道宿主（<c>--rdp-host</c>）：一个通道一个进程，承载该通道的 mstscax。
         //
         // 与代理同样在 Application.Start 之前分流、不进 WinUI —— 宿主只做「建窗口 +
@@ -190,7 +222,7 @@ public static class Program
         //
         // 必须放在单实例闸门之前：宿主要按通道开多个，若走 SingleInstance.TryClaim，
         // 第二个宿主会被交接逻辑叫回主控、根本起不来。
-        if (RdpHostMain.IsInvocation(args))
+        if (host)
         {
             stage = "app.rdp-host";
             ExitWithDiagnostics(RdpHostMain.Run(args), stage);
@@ -204,7 +236,7 @@ public static class Program
         //      更不能因为"用户正开着主控端"就被交接逻辑叫回去；
         //   ③ 自己判管理员权限（见 AgentAutoDeploy.RunCore）—— 走不到下面那段
         //      ReportElevationRefused，否则被拒时会弹一个没人看得见的消息框。
-        if (AgentAutoDeploy.IsInvocation(args))
+        if (deploy)
         {
             stage = "app.deploy-agent";
             ExitWithDiagnostics(AgentAutoDeploy.Run(), stage);
@@ -213,40 +245,30 @@ public static class Program
         // RDP 解锁的无界面诊断（计划书 M4）：只读检测 + 事务账本，退出码即结论。
         // 和 --deploy-agent 一样在单实例之前分流：它是查询任务，不该因为
         // 「用户正开着主控端」就被交接逻辑叫回去，也不需要窗口。
-        if (RdpDiagnoseCli.IsInvocation(args))
+        if (diagnose)
         {
             stage = "app.rdp-diagnose";
             ExitWithDiagnostics(RdpDiagnoseCli.Run(), stage);
         }
+    }
 
-        ApplyAppUserModelId();
-
-        // 单实例：窗口能收进状态栏之后，程序"看不见但还在跑"，用户很容易再双击一次 exe。
-        // 没有这道闸门就是两个进程、两个托盘图标、两套任务（两条脚本可能抢同一个存档）。
-        // 必须放在创建窗口之前：已有实例时把它的窗口叫出来，本进程立刻退出。
-        stage = "app.claim-main-instance";
-        if (!SingleInstance.TryClaim())
+    // Standalone, display-only diagnostic. No channel edits, saved credentials, input or VM.
+    private static int CheckEmbeddedFrame(string[] target)
+    {
+        using var client = new RdpEmbeddedClient();
+        var first = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.FrameArrived += (_, frame) =>
         {
-            SingleInstance.SignalExisting();
-            return;
-        }
-
-        stage = "app.begin-main-run";
-        if (SingleInstance.IsOwner)
+            if (frame.Width > 0 && frame.Height > 0) first.TrySetResult(true);
+        };
+        client.ErrorOccurred += (_, _) => first.TrySetResult(false);
+        client.Disconnected += (_, _) => first.TrySetResult(false);
+        if (!client.Connect(new RdpConnectInfo
         {
-            DiagnosticRun.StartForPrimary(AppPaths.LogDir);
-            CrashLog.BeginPrimaryRun();
-        }
-
-        stage = "app.start-xaml";
-        Application.Start(_ =>
-        {
-            var queue = DispatcherQueue.GetForCurrentThread();
-            SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
-            new App();
-        });
-        stage = "app.finish-main-run";
-        DiagnosticRun.Finish();
+            Host = target[0], Username = target[1], Password = target[2], UseGfx = true, EnableAudio = false
+        })) return 1;
+        if (!first.Task.Wait(TimeSpan.FromSeconds(20)) || !first.Task.Result) return 1;
+        return client.TryGetFrameInfo(out _, out _, out _) ? 0 : 1;
     }
 
     /// <summary>
@@ -293,18 +315,4 @@ public static class Program
 
         ExitWithDiagnostics(3, "app.elevation-refused");
     }
-
-    private static bool IsAgentInvocation(string[] args)
-    {
-        foreach (var argument in args)
-        {
-            if (string.Equals(argument, "--rdp-agent", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
 }

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The linked production sources use the same friend assembly as the real Host. -->
+    <AssemblyName>Yomori.Host</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.Shared.Windows/Yomori.Shared.Windows.csproj" />
+    <ProjectReference Include="../../src/Yomori.Transport/Yomori.Transport.csproj" />
+    <Compile Include="../../src/Yomori.Host/HostMigration*.cs" Link="Production/%(Filename)%(Extension)" />
+    <Compile Include="../../src/Yomori.App/WorkspaceLaunchStore.cs" Link="Production/WorkspaceLaunchStore.cs" />
+    <Compile Include="../HostSessionChecks/IsolatedFailureLog.cs" Link="IsolatedFailureLog.cs" />
+  </ItemGroup>
+</Project>

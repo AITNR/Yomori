@@ -18,7 +18,8 @@ internal static class LegacyQueueRetirement
     private sealed record Journal(string Folder, DateOnly Day, string Stage, string ConfigHash, string? V1Hash, string? V2Hash);
     private static readonly JsonSerializerOptions Pretty = new() { WriteIndented = true };
 
-    internal static QueueUpgradeResult Upgrade(string configPath, DateOnly day, Action<string>? checkpoint = null, QueueIdentityDecisions? choices = null)
+    internal static QueueUpgradeResult Upgrade(string configPath, DateOnly day, Action<string>? checkpoint = null,
+        QueueIdentityDecisions? choices = null, bool startupMapping = false)
     {
         var root = Path.GetDirectoryName(Path.GetFullPath(configPath))!;
         var backups = Path.Combine(root, "backups", "calendar-import");
@@ -103,15 +104,16 @@ internal static class LegacyQueueRetirement
         var map = LegacyQueueSource.Capture(mapPath);
         if (choices is not null)
         {
-            if (journal.Stage != "captured" || v2.Digest != journal.V2Hash || !SameLegacySource(originalRaw, rootObject))
+            if (journal.Stage != "captured" || v2.Digest != journal.V2Hash || !SameLegacySource(originalRaw, rootObject)
+                || startupMapping && map.Bytes != null)
                 return Block(folder, "已有写入或原数据发生变化，拒绝更换映射。");
-            LegacyQueueIdentity.Apply(old, old.ParseObject(), initial, new DailyPlanStore(oldV1.Path).Read(), choices);
+            LegacyQueueIdentity.Apply(old, old.ParseObject(), initial, new DailyPlanStore(oldV1.Path).Read(), choices, startupMapping);
             LegacyQueueSource.AtomicWrite(mapPath, JsonSerializer.SerializeToUtf8Bytes(choices, Pretty), map.IsCurrent);
             map = LegacyQueueSource.Capture(mapPath);
         }
         var savedMap = map.Bytes is null ? null : JsonSerializer.Deserialize<QueueIdentityDecisions>(map.Bytes)
             ?? throw new InvalidDataException("已确认映射损坏，保留两端。");
-        var linked = LegacyQueueIdentity.Apply(old, raw, initial, legacyCalendar, savedMap);
+        var linked = LegacyQueueIdentity.Apply(old, raw, initial, legacyCalendar, savedMap, startupMapping);
         var errors = LegacyQueueSource.ValidateQueue(raw);
         if (errors.Count != 0) return new(false, false, folder, errors);
         var historical = ConfigManager.ProjectHistoricalQueue(raw);
@@ -119,6 +121,7 @@ internal static class LegacyQueueRetirement
             .Concat(historical.Rdp.Channels.Select(ch => new CalendarImportScope(ch.Id, ch.Enabled)));
         var preview = CalendarImport.Preview(initial, historical.Tasks, legacyCalendar, scopes, true, journal.Day, retireLegacyQueues: true, explicitlyLinked: linked);
         if (!preview.CanRetire) return new(false, false, folder, preview.Conflicts);
+        if (startupMapping && preview.RuleDifferences) return Block(folder, "新旧时段仍有差异，已保留原计划。");
 
         var store = new CalendarStore(v2Path);
         var target = preview.Document;
@@ -238,7 +241,7 @@ internal static class LegacyQueueRetirement
     // A typed serializer may drop future-version fields or normalize duplicate/invalid
     // entries. The original is authoritative: if any explicitly supplied value cannot
     // survive a model round trip, leave the source and its backup untouched.
-    private static void RequireLosslessSource<T>(LegacyQueueSource source, T projected)
+    internal static void RequireLosslessSource<T>(LegacyQueueSource source, T projected)
     {
         if (source.Bytes is null) return;
         var raw = source.ParseObject();

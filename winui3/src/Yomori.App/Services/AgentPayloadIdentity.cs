@@ -24,6 +24,29 @@ namespace Yomori.Services;
 /// </summary>
 public static class AgentPayloadIdentity
 {
+    private static readonly string[] ReplayFiles = { "GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs" };
+
+    internal static bool CompleteRustBundle(string exe)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(exe)!;
+            var gui = Path.Combine(dir, "gui");
+            static bool Plain(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0;
+            static bool Valid(string path) => File.Exists(path) && Plain(path) && new FileInfo(path).Length > 0;
+            if (!Directory.Exists(dir) || !Plain(dir) || !Directory.Exists(gui) || !Plain(gui) ||
+                !Valid(exe) || File.Exists(Path.ChangeExtension(exe, ".dll"))) return false;
+            foreach (var name in ReplayFiles)
+                if (!Valid(Path.Combine(gui, name))) return false;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            FailureLog.Write("agent-payload.inspect-rust", error, level: FailureLog.Level.Warning);
+            return false;
+        }
+    }
+
     public static bool Matches(string sourceExe, string targetExe, string? correlation = null)
     {
         try
@@ -38,7 +61,7 @@ public static class AgentPayloadIdentity
             var stem = Path.GetFileNameWithoutExtension(sourceExe);
 
             // 回放脚本也属于程序载荷，不能仅凭 EXE 一致就跳过更新。
-            foreach (var name in new[] { "GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs" })
+            foreach (var name in ReplayFiles)
             {
                 var source = Path.Combine(sourceDir, "gui", name);
                 if (File.Exists(source) && !SameFile(source, Path.Combine(targetDir, "gui", name))) return false;

@@ -14,7 +14,8 @@ namespace Yomori.Services;
 internal static class UpdateProxySecretStore
 {
     /// <summary>凭据管理器里的键。带前缀，避免和在存的 RDP 密码、GitHub 令牌混在一起。</summary>
-    private const string Target = "Yomori/Update/ProxyPassword";
+    internal static Guid? WorkspaceId { private get; set; }
+    private static string Target => WorkspaceId is Guid id ? $"Yomori/HostWorkspaces/{id:N}/Update/ProxyPassword" : "Yomori/Update/ProxyPassword";
 
     /// <summary>没填用户名时凭据条目上记的账户名（仅用于显示，不参与鉴权）。</summary>
     private const string DefaultAccount = "update-proxy";

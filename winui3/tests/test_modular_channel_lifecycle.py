@@ -121,7 +121,7 @@ class ChannelLifecycleChecks(unittest.TestCase):
         self.ordered(payload, '"agent"', '"agent_b"', '"Yomori"', "return false;", "IsRustAgentPayload(exe, channelId)")
         self.assertNotRegex(check + payload, r"(?i)/(create|change|delete|run)\b|"
                             r"\b(RepairLocal|DeployAgent|RegisterAgentAutoStartForGate|GetOrCreate)\(")
-        task = block(source("AgentAutoStartTask"), " ReadLogonTask(")
+        task = block(source("AgentTaskInspection"), " ReadLogonTask(")
         self.ordered(task, "MatchesEndpoint(", "LogonTriggerMissing", "LogonTriggerDisabled",
                      "EndpointMismatch", "CommandMissing", "return new(LogonTaskProblem.None, command)")
 

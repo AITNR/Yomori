@@ -270,7 +270,7 @@ internal sealed partial class CodexSessionCoordinator
             Check();
             if (_slot.DesktopControl && (!HeaderOwns || !window.Monitor || !control.LocalConsole)) throw SkyReceipt.Invalid();
             var bound = window.Controlled ? new BoundControlExecutor(_slot, policy!, Check, HeaderOwns && control.LocalConsole) : null;
-            var drive = new SkydiveLive.Drive(_slot, input, task, control, Observe, Execute, bound, StopTrace);
+            var drive = new SkydiveLive.Drive(new WindowLiveSource(_slot), input, task, control, Observe, Execute, bound, StopTrace);
             while (true)
             {
                 Check();

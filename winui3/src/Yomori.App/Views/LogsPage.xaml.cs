@@ -1,6 +1,7 @@
 // -*- coding: utf-8 -*-
 using System;
 using System.Collections.Specialized;
+using System.ComponentModel;
 using CommunityToolkit.WinUI.Controls;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -19,6 +20,7 @@ public sealed partial class LogsPage : Page
     private bool _scrollQueued;
     private bool _compactHeader;
     private readonly ViewMotion _logMotion = new();
+    private CancellationTokenSource? _historyView;
 
     public LogsPage()
     {
@@ -27,6 +29,12 @@ public sealed partial class LogsPage : Page
         {
             if (_active) return;
             _active = true;
+            _historyView = new();
+            if (VM is HostPageModels history)
+            {
+                history.PropertyChanged += OnHistoryChanged;
+                SyncHistory(history);
+            }
             SyncLevelSegmentedSelection();
             VM.AttachLogPage();
             ((INotifyCollectionChanged)VM.FilteredLogLines).CollectionChanged += OnRowsChanged;
@@ -38,6 +46,11 @@ public sealed partial class LogsPage : Page
             if (!_active) return;
             _logMotion.Stop();
             _active = false;
+            if (VM is HostPageModels history) history.PropertyChanged -= OnHistoryChanged;
+            _historyView?.Cancel();
+            _historyView?.Dispose();
+            _historyView = null;
+            ResetUndo();
             FollowTailSwitch.Toggled -= OnFollowChanged;
             ((INotifyCollectionChanged)VM.FilteredLogLines).CollectionChanged -= OnRowsChanged;
             VM.DetachLogPage();
@@ -150,5 +163,70 @@ public sealed partial class LogsPage : Page
         }
     }
 
-    private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory(AppPaths.LogDir);
+    private void OnOpenFolder(object sender, RoutedEventArgs e) => VM.OpenDirectory("history-folder");
+
+    private void ResetUndo()
+    {
+        _clearNoticeTimer?.Stop();
+        _clearNoticeTimer = null;
+        _clearedLines = [];
+        ClearNoticeBar.IsOpen = false;
+    }
+
+    private void OnHistoryChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_active && sender is HostPageModels history && e.PropertyName == nameof(HostPageModels.PinnedHistoryBatch))
+            SyncHistory(history);
+    }
+
+    private void SyncHistory(HostPageModels history)
+    {
+        ResetUndo();
+        HistoryLabel.Text = history.PinnedHistoryBatch is string batch ? "批次 · " + batch : "正在跟随最新批次";
+        FollowLatest.Visibility = history.PinnedHistoryBatch == null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnFollowLatest(object sender, RoutedEventArgs e) => App.PageModels.FollowLatestHistory();
+
+    private async void OnFindBatch(object sender, RoutedEventArgs e)
+    {
+        if (VM is not HostPageModels history || _historyView == null || XamlRoot == null || sender is not Button button) return;
+        using var view = CancellationTokenSource.CreateLinkedTokenSource(_historyView.Token, history.HistoryConnection);
+        button.IsEnabled = false;
+        try
+        {
+            var runs = await history.BrowseHistoryAsync(view.Token);
+            if (view.IsCancellationRequested) return;
+            var filter = new TextBox { PlaceholderText = "搜索日期、状态或批次", MinWidth = 250 };
+            var list = new ListView { MaxHeight = 360, SelectionMode = ListViewSelectionMode.Single };
+            var panel = new StackPanel { Spacing = 8, Children = { filter, list } };
+            var dialog = new ContentDialog { Title = "查找批次", XamlRoot = XamlRoot, Content = panel,
+                PrimaryButtonText = "查看日志", CloseButtonText = "取消", IsPrimaryButtonEnabled = false };
+            var shown = runs;
+            void Search()
+            {
+                shown = runs.Where(r => HistoryReader.Describe(r).Contains(filter.Text.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
+                list.ItemsSource = shown.Select(HistoryReader.Describe).ToArray();
+                list.SelectedIndex = shown.Length > 0 ? 0 : -1;
+                dialog.IsPrimaryButtonEnabled = shown.Length > 0;
+                dialog.Title = shown.Length == 0 ? "没有匹配的批次" : "查找批次";
+            }
+            filter.TextChanged += (_, _) => Search();
+            Search();
+            dialog.Opened += (_, _) => { if (view.IsCancellationRequested) dialog.Hide(); };
+            using var close = view.Token.Register(() => DispatcherQueue.TryEnqueue(() => { if (dialog.IsLoaded) dialog.Hide(); }));
+            if (await DialogHelper.ShowAsync(dialog) == ContentDialogResult.Primary && !view.IsCancellationRequested &&
+                shown.ElementAtOrDefault(list.SelectedIndex) is { } selected && Guid.TryParseExact(selected.Batch, "N", out var id))
+                await history.LocateRunAsync(id, view.Token);
+        }
+        catch (Exception error)
+        {
+            if (!view.IsCancellationRequested)
+            {
+                FailureLog.Write("logs.find-batch", code: error.HResult, localOnly: true, coalesce: true);
+                history.ShowMessage("无法读取历史批次，请检查后台连接后重试。");
+            }
+        }
+        finally { button.IsEnabled = true; }
+    }
 }

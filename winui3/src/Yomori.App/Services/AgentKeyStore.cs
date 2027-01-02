@@ -135,7 +135,7 @@ public static class AgentKeyStore
         }
     }
 
-    private static FileSecurity CreateKeySecurity(SecurityIdentifier targetSid)
+    internal static FileSecurity CreateKeySecurity(SecurityIdentifier targetSid)
     {
         var security = new FileSecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -145,7 +145,7 @@ public static class AgentKeyStore
         return security;
     }
 
-    private static bool VerifyAcl(string path, SecurityIdentifier targetSid, string correlation, out string error)
+    internal static bool VerifyAcl(string path, SecurityIdentifier targetSid, string correlation, out string error)
     {
         error = "";
         try

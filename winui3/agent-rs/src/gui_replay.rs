@@ -224,3 +224,52 @@ mod tests {
         assert!(!evidence.contains("SYNTHETIC_PRIVATE_REPLAY_TEXT"));
     }
 }
+
+
+// The host pins and hashes the reviewed profile, unique templates and GUI components
+// in this order. Reopen as the target account and hold all locks through execution.
+pub(crate) fn verify_workspace(step: &crate::task::SubtaskSpec, gui: &std::path::Path) -> Option<Vec<std::fs::File>> {
+    use crate::secret::Sha256;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    let expected = step.workspace_replay_digest.as_ref()?;
+    let profile = Path::new(&step.profile_path);
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) ||
+        step.profile_path.contains('%') || !profile.is_absolute() ||
+        !matches!(profile.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_))) ||
+        !profile.extension()?.eq_ignore_ascii_case("json") { return None; }
+    let mut pins = Vec::new();
+    let mut total = 0u64;
+    let mut combined = Sha256::new();
+    let mut pin = |path: &Path, limit: u64| -> Option<Vec<u8>> {
+        for part in path.ancestors() {
+            if std::fs::symlink_metadata(part).ok()?.file_attributes() & 0x400 != 0 { return None; }
+        }
+        let mut file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        if size == 0 || size > limit || size > 32 * 1024 * 1024 - total { return None; }
+        total += size;
+        let mut data = vec![0; size as usize];
+        file.read_exact(&mut data).ok()?;
+        let mut hash = Sha256::new();
+        hash.update(&data);
+        combined.update(&hash.finalize());
+        pins.push(file);
+        Some(data)
+    };
+    let data = pin(profile, 512 * 1024)?;
+    let json: serde_json::Value = serde_json::from_slice(data.strip_prefix(&[239,187,191]).unwrap_or(&data)).ok()?;
+    if step.locator == "template" {
+        let mut seen = std::collections::HashSet::new();
+        for item in json.get("steps")?.as_array()? {
+            let leaf = item.get("imageFile")?.as_str()?;
+            if leaf.contains(['/', '\\', ':']) || !leaf.to_ascii_lowercase().ends_with(".png") { return None; }
+            if seen.insert(leaf.to_lowercase()) { pin(&profile.parent()?.join(leaf), 8 * 1024 * 1024)?; }
+        }
+    }
+    for name in ["GuiReplay.ps1", "GuiLocatorMath.cs", "GuiTemplateMatch.cs"] {
+        pin(&gui.join(name), 1024 * 1024)?;
+    }
+    let actual: String = combined.finalize().iter().map(|b| format!("{b:02X}")).collect();
+    (&actual == expected).then_some(pins)
+}

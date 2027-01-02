@@ -1,0 +1,218 @@
+name: 验证原版 WinUI 与独立后台整包
+on:
+  push:
+    branches: ['codex/host-split-*']
+    paths:
+      - 'winui3/src/**'
+      - 'winui3/tools/**'
+      - 'winui3/tests/**'
+      - 'winui3/agent-rs/**'
+      - 'winui3/Directory.*'
+      - 'winui3/README.md'
+      - 'docs/yomori-frontend-backend-separation-plan.md'
+      - 'docs/yomori-host-workspace-guide.md'
+      - 'docs/yomori-original-winui-host-frontend-plan.md'
+      - '.github/actions/host-split-checks/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/verify-host-split.yml'
+      - 'winui3/tests/check_installer_workspace_web.py'
+      - 'assets/logo.png'
+      - 'web/remote-client/**'
+      - 'winui3/tests/LanChecks/**'
+      - 'winui3/tests/WebTaskAccessChecks/**'
+      - 'winui3/tests/WebTaskOperationChecks/**'
+      - 'winui3/tests/WebArrangementChecks/**'
+      - 'winui3/tests/WebObservationChecks/**'
+      - 'winui3/tests/WebObservationSessionChecks/**'
+      - 'winui3/tests/WebSignalingChecks/**'
+      - 'winui3/tests/WebObservationPipeChecks/**'
+      - 'winui3/tests/WebObservationHostChecks/**'
+      - 'winui3/tests/WebObservationCompositionChecks/**'
+      - 'winui3/tests/WebTargetFrameChecks/**'
+      - 'winui3/tests/WebCaptureChecks/**'
+      - 'winui3/tests/WebCaptureEncoderChecks/**'
+      - 'winui3/tests/WebInputChecks/**'
+      - 'winui3/tests/WebInputSessionChecks/**'
+      - 'winui3/tests/WebInputCompositionChecks/**'
+      - 'winui3/tests/WebInputHostChecks/**'
+      - 'winui3/tests/WebTargetInputChecks/**'
+      - 'winui3/tests/WebInputEndToEndChecks/**'
+      - 'winui3/tests/WebMediaChecks/check_browser.py'
+      - 'winui3/tests/WebMediaChecks/test_check_browser_diagnostics.py'
+      - 'winui3/tests/WebInputWindowChecks/**'
+      - 'winui3/tests/Invoke-WebBrowserCheck.ps1'
+      - 'winui3/tests/WebInputBrowserChecks/**'
+      - 'winui3/tests/WebDualBrowserChecks/**'
+      - 'winui3/tests/WebApiChecks/**'
+      - 'winui3/tests/WebBridgeChecks/**'
+      - 'winui3/tests/WebIdentityChecks/**'
+      - 'winui3/tests/fixtures/remote-web-site/**'
+      - 'winui3/tests/fixtures/remote-web-overview.json'
+      - 'winui3/tests/test_remote_web_startup.py'
+      - 'winui3/tests/_csharp_checks.py'
+      - 'winui3/tests/check_remote_web_browser.py'
+      - 'winui3/tests/check_remote_web_integration.py'
+      - 'winui3/tests/check_remote_web_tasks_integration.py'
+      - 'winui3/tests/test_modular_package.py'
+      - '.github/actions/remote-web-checks/**'
+      - 'winui3/tests/check_workspace_rollback.py'
+      - 'winui3/tests/test_workspace_rollback.py'
+      - 'winui3/tests/test_workspace_media_rollback.py'
+      - 'winui3/tests/check_workspace_ui.*'
+      - 'winui3/tests/HostWorker/**'
+      - 'winui3/tests/verify_skydive_payloads.ps1'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/verify-host-package.yml'
+permissions:
+  contents: read
+jobs:
+  desktop:
+    uses: ./.github/workflows/build.yml
+    with:
+      self_contained: true
+      retention_days: 14
+  candidate:
+    name: 候选包同源、原版界面与升级验证
+    needs: desktop
+    outputs:
+      rollback: ${{ steps.upgrade.outputs.rollback }}
+      source: ${{ steps.upgrade.outputs.source }}
+    runs-on: windows-latest
+    timeout-minutes: 18
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: original-delivery-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}
+      - name: 验证回退清单、隔离与恢复的离线夹具
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw '候选包验证提交不匹配' }
+          python -X utf8 -B winui3/tests/test_original_workspace_drivers.py -v
+          if ($LASTEXITCODE) { throw '原版整包驱动离线检查失败' }
+          python -X utf8 -B winui3/tests/test_workspace_rollback.py -v
+          if ($LASTEXITCODE) { throw '工作区回退清单、隔离与恢复检查失败' }
+      - name: 核对当前构建与同分支成功祖先的来源及归档摘要
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -X utf8 winui3/tests/check_workspace_rollback.py fetch
+      - name: 按运行、尝试次数、提交、版本、大小与 SHA-256 复核两份候选包
+        env:
+          PACKAGE_VERSION: ${{ needs.desktop.outputs.version }}
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+        run: python -X utf8 -B winui3/tests/check_original_delivery.py verify
+      - name: 绿色版与安装版升级验证，独立判定冷回退资格
+        id: upgrade
+        shell: pwsh
+        run: |
+          python -X utf8 -B winui3/tests/check_workspace_rollback.py verify
+          $code = $LASTEXITCODE
+          $path = Join-Path $env:RUNNER_TEMP "rollback-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT/eligibility.json"
+          $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+          if ($record.head -cne $env:GITHUB_SHA -or $record.run -ne [long]$env:GITHUB_RUN_ID -or
+              $record.role -cnotin 'previous','upgrade-source','none') { throw '冷回退来源不匹配' }
+          "source=$($record.role)" >> $env:GITHUB_OUTPUT
+          if ($code -eq 2 -and $record.role -cne 'previous') {
+            'rollback=blocked' >> $env:GITHUB_OUTPUT
+            '冷回退验收 BLOCKED，缺少兼容原版 WinUI 祖先。保留首个候选，S9 仍待验。' >> $env:GITHUB_STEP_SUMMARY
+            Write-Host '::warning::冷回退验收 BLOCKED，缺少兼容原版 WinUI 祖先。'
+            exit 0
+          }
+          if ($code -ne 0 -or $record.role -cne 'previous') { throw '整包升级或回退验证失败' }
+          'rollback=verified' >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: 复验当前绿色包的离线回退兼容性
+        env:
+          PACKAGE_VERSION: ${{ needs.desktop.outputs.version }}
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+        run: python -X utf8 -B winui3/tests/HostMigrationChecks/Package/verify.py
+      - name: 在交付包外构建无害测试进程
+        shell: pwsh
+        run: dotnet publish winui3/tests/HostWorker/HostWorker.csproj -c Release --no-self-contained -o "$env:RUNNER_TEMP/ui-worker"
+      - name: 核对原版无参主窗口、各页、执行中退出和重接
+        env:
+          PACKAGE_VERSION: ${{ needs.desktop.outputs.version }}
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+        shell: pwsh
+        run: |
+          python -X utf8 -B winui3/tests/check_original_delivery.py run check_workspace_ui.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -X utf8 -B winui3/tests/check_original_delivery.py ui
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-ui-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/original-ui.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: 复核长期计划回执与候选包身份
+        env:
+          PACKAGE_VERSION: ${{ needs.desktop.outputs.version }}
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+        run: python -X utf8 -B winui3/tests/OriginalPlanUiChecks/evidence.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-plan-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/original-plan.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: 复核原版界面四阶段退出边界与候选包身份
+        env:
+          PACKAGE_VERSION: ${{ needs.desktop.outputs.version }}
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+        run: python -X utf8 -B winui3/tests/OriginalPhaseUiChecks/evidence.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-phases-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/original-phases.json
+          retention-days: 14
+          if-no-files-found: error
+      - name: 复核原版跨通道任务与子任务连续撤销及候选包身份
+        env:
+          PACKAGE_VERSION: ${{ needs.desktop.outputs.version }}
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+        run: python -X utf8 -B winui3/tests/OriginalUndoJourneyChecks/evidence.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: original-undo-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/original-undo.json
+          retention-days: 14
+          if-no-files-found: error
+
+  rollback:
+    # A blocked first candidate can serve as a future ancestor. Only accepted=true
+    # in this separate report proves cold rollback for the current candidate.
+    name: 冷回退独立验收报告 · ${{ needs.candidate.outputs.rollback || 'failed' }}
+    needs: [desktop, candidate]
+    # No package exists after a failed build. Still report candidate failures once the build succeeds.
+    if: ${{ !cancelled() && needs.desktop.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: 核对冷回退资格与实际验证结果
+        env:
+          PACKAGE_ID: ${{ needs.desktop.outputs.artifact_id }}
+          CANDIDATE_RESULT: ${{ needs.candidate.result }}
+          ROLLBACK_STATUS: ${{ needs.candidate.outputs.rollback }}
+          ROLLBACK_SOURCE: ${{ needs.candidate.outputs.source }}
+        run: python3 -B winui3/tests/check_original_delivery.py report
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: original-rollback-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/original-rollback.json
+          retention-days: 14
+          if-no-files-found: error

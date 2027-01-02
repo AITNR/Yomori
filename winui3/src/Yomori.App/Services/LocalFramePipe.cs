@@ -14,6 +14,7 @@ namespace Yomori.Services;
 // One instance, one process, one handshake. No client-supplied handles or resource names.
 internal sealed class LocalFramePipe
 {
+    private const int RecentReturnCapacity = 64;
     internal const string Protocol = "window_pipe_v1";
     internal readonly string Id = Guid.NewGuid().ToString("N");
     internal readonly string Name = "YomoriFrames_" + Guid.NewGuid().ToString("N");
@@ -26,14 +27,25 @@ internal sealed class LocalFramePipe
     private readonly int _handshakeTimeoutMs;
     private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ReadOnlyFramePump _pump;
+    private readonly object _returnGate = new();
+    private readonly Queue<ReturnReceipt> _recentReturns = new();
     internal string DiagnosticId { get; }
     private int _connected, _startedOnce;
     private long _returned;
+    private readonly record struct ReturnReceipt(long Sequence, long CapturedAtMs);
     internal ReadOnlyFrameBuffer.Source? Origin { get; init; }
     internal string Secret => Convert.ToHexString(_key);
     internal Task Completion => _done.Task;
     internal bool Connected => Volatile.Read(ref _connected) != 0;
     internal long Returned => Interlocked.Read(ref _returned);
+    // This proves the exact frame ticket passed through the pump's successful
+    // return path. A UI timestamp or the aggregate count is insufficient.
+    internal bool HasReturned(long sequence, long capturedAtMs)
+    {
+        if (sequence <= 0 || capturedAtMs <= 0) return false;
+        lock (_returnGate)
+            return _recentReturns.Any(item => item.Sequence == sequence && item.CapturedAtMs == capturedAtMs);
+    }
     internal bool Continuous => _pump.Continuous;
     internal object? VideoStatus => _pump.VideoStatus;
     internal long Dropped => _pump.Dropped;
@@ -176,6 +188,11 @@ internal sealed class LocalFramePipe
                 if (!echo.AsSpan().SequenceEqual(frame)) throw new InvalidDataException();
                 stage = "return-frame";
                 _pump.Return(ticket);
+                lock (_returnGate)
+                {
+                    if (_recentReturns.Count == RecentReturnCapacity) _recentReturns.Dequeue();
+                    _recentReturns.Enqueue(new(ticket.Image.Sequence, ticket.Image.CapturedAtMs));
+                }
                 Interlocked.Increment(ref _returned);
                 stage = "acknowledge-return";
                 await _pipe.WriteAsync(command, ct).ConfigureAwait(false);

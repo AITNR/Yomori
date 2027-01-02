@@ -17,7 +17,7 @@
             </Grid.ColumnDefinitions>
             <StackPanel Orientation="Horizontal" Spacing="6">
                 <TextBlock x:Name="Heading" Style="{StaticResource YomoriPageTitleStyle}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                <DropDownButton AutomationProperties.Name="切换任务与日历页面" ToolTipService.ToolTip="切换页面"
+                <DropDownButton x:Name="LocalNavigation" AutomationProperties.Name="切换任务与日历页面" ToolTipService.ToolTip="切换页面"
                                 Padding="6,5" VerticalAlignment="Center">
                     <DropDownButton.Flyout>
                         <MenuFlyout>
@@ -53,7 +53,7 @@
                     </Grid.RowDefinitions>
                     <Grid>
                         <TextBlock x:Name="TaskCount" Text="任务库" FontWeight="SemiBold" VerticalAlignment="Center"/>
-                        <Button Content="筛选" HorizontalAlignment="Right" Style="{StaticResource SubtleButtonStyle}">
+                        <Button x:Name="LocalFilter" Content="筛选" HorizontalAlignment="Right" Style="{StaticResource SubtleButtonStyle}">
                             <Button.Flyout>
                                 <MenuFlyout>
                                     <MenuFlyoutItem Text="全部任务" Tag="all" Click="OnFilter"/>
@@ -67,7 +67,7 @@
                     <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Disabled">
                         <StackPanel x:Name="LibraryItems" Spacing="4"/>
                     </ScrollViewer>
-                    <Button Grid.Row="3" Content="从旧版导入" HorizontalAlignment="Stretch" Click="OnImport"/>
+                    <Button x:Name="LocalImport" Grid.Row="3" Content="从旧版导入" HorizontalAlignment="Stretch" Click="OnImport"/>
                 </Grid>
             </Border>
             <Grid Grid.Column="1" RowSpacing="10" x:Name="Detail">

@@ -11,7 +11,7 @@ code:
     - winui3/src/Yomori.App/Application/Configuration/ConfigSaveCoordinator.cs
     - winui3/src/Yomori.App/Services/ConfigManager.cs
     - winui3/src/Yomori.App/Services/TaskLibrarySession.cs
-    - winui3/src/Yomori.App/ViewModels/MainViewModel.LegacyTasks.cs
+    - winui3/src/Yomori.App/Services/CalendarEditor.cs
 ---
 
 # 写盘成功但界面刷新失败，需要重试保存吗？
@@ -26,7 +26,7 @@ code:
 
 ## 先分清哪一份草稿
 
-旧队列的 `SaveListEdit` 保存列表；`CommitLegacyDrafts` 只提交变化字段。任务库的 `TaskLibrarySession.Save` 则向 `CalendarStore.Save` 提交文档和预期修订，不走普通 `config.json`。任务定义冲突时保留草稿，不能用过期快照覆盖共享任务。
+旧队列迁移由 `LegacyQueueRetirement` 处理。任务库的 `TaskLibrarySession.Save` 向 `CalendarStore.Save` 提交文档和预期修订，不走普通 `config.json`。任务定义冲突时保留草稿，不能用过期快照覆盖共享任务。
 
 `TrySavePreferences` 和普通编辑共享串行入口，但职责不同。例如脚本下载镜像勾选走 `TrySetScriptPreferMirrorChyan` 与普通编辑，失败后应同时恢复配置值和控件状态。
 

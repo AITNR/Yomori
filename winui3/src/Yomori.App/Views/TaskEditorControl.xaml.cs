@@ -39,7 +39,8 @@ public sealed partial class TaskEditorControl : UserControl
     public TaskEditorControl()
     {
         InitializeComponent();
-        TimeoutActionBox.ItemsSource = VM.TimeoutActionItems;
+        TimeoutActionBox.ItemsSource = VM.TimeoutActionItems.Select(item => item.Key == TimeoutActions.StopAll
+            ? new KeyValuePair<string, string>(item.Key, "结束脚本并停止当前通道队列") : item).ToArray();
         WaitModeBox.ItemsSource = VM.WaitModeItems;
         FormHost.Loaded += (_, _) => WireDetailDirtyTracking();
         Loaded += (_, _) => { _loadGeneration++; _isPageLoaded = true; };
@@ -70,7 +71,16 @@ public sealed partial class TaskEditorControl : UserControl
 
             if (task.IsScriptTask)
             {
-                CommitNumberBoxText(TimeoutBox, v => task.TimeoutMinutes = (int)Math.Clamp(Math.Round(v), 0, int.MaxValue / 60));
+                if (_settingsGroup == "host")
+                {
+                    if (!TryPolicyNumber(TimeoutBox, 0, 10080, out var minutes)) return false;
+                    task.TimeoutMinutes = minutes;
+                    if (task.CanEditStallOptions)
+                    {
+                        if (!TryPolicyNumber(StallSecondsBox, 60, 3600, out var seconds)) return false;
+                        if (task.PreviewStallSeconds != null || seconds != 60) task.PreviewStallSeconds = seconds;
+                    }
+                }
                 CommitNumberBoxText(ConfirmEnterBox, v => task.ConfirmEnterDelaySeconds = (int)Math.Max(0, Math.Round(v)));
             }
         }
@@ -102,6 +112,15 @@ public sealed partial class TaskEditorControl : UserControl
             }
             current = VisualTreeHelper.GetParent(current);
         }
+        return false;
+    }
+
+    private bool TryPolicyNumber(NumberBox box, int min, int max, out int value)
+    {
+        var text = FindFirstTextBox(box)?.Text ?? box.Value.ToString();
+        if (int.TryParse(text, out value) && value >= min && value <= max) return true;
+        ShowToggleNotice($"{box.Header} 需要 {min} 至 {max} 的整数。", "知道了", null);
+        box.Focus(FocusState.Programmatic);
         return false;
     }
 
@@ -356,15 +375,19 @@ public sealed partial class TaskEditorControl : UserControl
         SubtaskImageEditorHost.Content = null;
         if (index == 1)
         {
-            var editor = BuildGuiImageEditor(annotated: false, applyProfile: (source, path) =>
+            var generation = _loadGeneration;
+            var token = _editingSubtaskToken;
+            var editor = BuildGuiImageEditor(annotated: false, applyProfile: (source, asset) =>
             {
-                if (!ReferenceEquals(_editingSubtaskDraft, draft)
+                if (!IsCurrentPage(generation) || !ReferenceEquals(token, _editingSubtaskToken) ||
+                    !ReferenceEquals(_editingSubtaskDraft, draft) || draft.Locator != "template"
                     || !ReferenceEquals(SubtaskImageEditorHost.Content, source))
                 {
                     return;
                 }
 
-                draft.ProfilePath = path;
+                draft.ProfilePath = asset.Leaf;
+                draft.ReplayAsset = asset;
                 CommitSubtaskEditor();
             });
             SubtaskImageEditorHost.Content = editor;
@@ -372,6 +395,8 @@ public sealed partial class TaskEditorControl : UserControl
 
         if (index != GetSubtaskKindIndex(draft))
         {
+            // The previous mode and its in-memory asset remain in the undo snapshot.
+            if (draft.ReplayAsset is { Published: false }) draft.ProfilePath = string.Empty;
             draft.Kind = isScript ? SubtaskConfig.ScriptKind : SubtaskConfig.GuiClickKind;
             if (!isScript)
             {
@@ -392,16 +417,46 @@ public sealed partial class TaskEditorControl : UserControl
 
         var generation = _loadGeneration;
         var locator = draft.Locator;
+        var original = draft.ProfilePath;
         var token = _editingSubtaskToken;
         var path = await DialogHelper.PickOpenFileAsync(("定位配置", ".json"));
         if (App.MainWindow is not { } window || !await DialogHelper.ToUiThreadAsync(window)) return;
         if (string.IsNullOrEmpty(path) || !IsCurrentPage(generation) || !ReferenceEquals(_editingSubtaskDraft, draft)
-            || draft.Kind != SubtaskConfig.GuiClickKind || draft.Locator != locator || !ReferenceEquals(token, _editingSubtaskToken))
+            || draft.Kind != SubtaskConfig.GuiClickKind || draft.Locator != locator || draft.ProfilePath != original ||
+            !ReferenceEquals(token, _editingSubtaskToken))
         {
             return;
         }
 
-        draft.ProfilePath = path;
+        if (locator == "template")
+        {
+            bool Current() => IsCurrentPage(generation) && ReferenceEquals(_editingSubtaskDraft, draft) &&
+                draft.Kind == SubtaskConfig.GuiClickKind && draft.Locator == locator && draft.ProfilePath == original &&
+                ReferenceEquals(token, _editingSubtaskToken);
+            try
+            {
+                var asset = await GuiProfileArtifactStore.PickedTemplateAsync(path, async expected =>
+                {
+                    if (!await DialogHelper.ToUiThreadAsync(window) || !Current()) return null;
+                    if (await DialogHelper.ShowMessageAsync("选择模板原图", $"请确认并选择配置所用的图片。\n{expected}",
+                        "取消", "选择图片") != ContentDialogResult.Primary) return null;
+                    return await DialogHelper.PickOpenFileAsync(("PNG", ".png"), ("JPEG", ".jpg"), ("JPEG", ".jpeg"));
+                });
+                if (asset == null || !await DialogHelper.ToUiThreadAsync(window) || !Current()) return;
+                draft.ProfilePath = asset.Leaf;
+                draft.ReplayAsset = asset;
+            }
+            catch (Exception ex)
+            {
+                if (ex is OperationCanceledException) return;
+                FailureLog.Write("task-edit.template-import", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                if (await DialogHelper.ToUiThreadAsync(window) && Current())
+                    ShowToggleNotice(ex is InvalidDataException && ex.Message == Yomori.Contracts.ReplayImportFormat.TooLarge
+                        ? ex.Message : "无法导入模板，请核对 V2 配置、图片大小和选中的原图。原件及草稿已保留。", "知道了", null);
+                return;
+            }
+        }
+        else draft.ProfilePath = path;
         CommitSubtaskEditor();
     }
 
@@ -613,7 +668,7 @@ public sealed partial class TaskEditorControl : UserControl
     private static Task RunOnUiThreadAsync(Action action) =>
         RunOnUiThreadAsync(() => { action(); return true; });
 
-    private Expander BuildGuiImageEditor(bool annotated, Action<Expander, string> applyProfile)
+    private Expander BuildGuiImageEditor(bool annotated, Action<Expander, ReplayDraft> applyProfile)
     {
         var editor = new StackPanel { Spacing = 8 };
         var expander = new Expander
@@ -774,15 +829,7 @@ public sealed partial class TaskEditorControl : UserControl
                 if (selected is null) return;
                 var file = await Windows.Storage.StorageFile.GetFileFromPathAsync(selected);
                 using var stream = await file.OpenReadAsync();
-                var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
-                var w = checked((int)decoder.OrientedPixelWidth);
-                var h = checked((int)decoder.OrientedPixelHeight);
-                if (w <= 0 || h <= 0 || (long)w * h > 16_000_000) throw new InvalidDataException("图片过大或尺寸无效。");
-                var data = await decoder.GetPixelDataAsync(Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
-                    Windows.Graphics.Imaging.BitmapAlphaMode.Straight, new Windows.Graphics.Imaging.BitmapTransform(),
-                    Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
-                    Windows.Graphics.Imaging.ColorManagementMode.ColorManageToSRgb);
-                var raster = data.DetachPixelData();
+                var (w, h, raster) = await GuiProfileArtifactStore.DecodeTemplateAsync(stream);
                 var scale = Math.Min(1, Math.Min(460.0 / w, 320.0 / h));
 
                 // BitmapImage 是 DependencyObject + SetSourceAsync 操作 UI 对象，必须在 UI 线程创建/发起。
@@ -813,8 +860,9 @@ public sealed partial class TaskEditorControl : UserControl
             }
             catch (Exception ex)
             {
-                FailureLog.Write("task-edit.gui-image-read", ex);
-                DispatchToUi(() => feedback.Text = $"无法读取图片：{ex.Message}");
+                if (ex is OperationCanceledException) return;
+                FailureLog.Write("task-edit.gui-image-read", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                DispatchToUi(() => feedback.Text = "无法读取图片，请选择不超过 1600 万像素的单帧 PNG 或 JPEG。");
             }
             finally { busy = false; DispatchToUi(Refresh); }
         };
@@ -891,7 +939,8 @@ public sealed partial class TaskEditorControl : UserControl
         };
         save.Click += async (_, _) =>
         {
-            if (path is not { } selected) return;
+            if (busy || path is not { } selected || pixels is not { } reviewed) return;
+            var priorProfile = _editingSubtaskDraft?.ProfilePath;
             var target = process.Text.Trim();
             if (target.Length == 0 || target.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
             {
@@ -913,19 +962,23 @@ public sealed partial class TaskEditorControl : UserControl
                     return;
                 }
                 var profileMarks = marks.Select(p => new GuiProfileArtifactStore.Marker(p[0], p[1])).ToArray();
+                var asset = await GuiProfileArtifactStore.CreateTemplateAsync(target, windowTitle, width, height, reviewed);
                 await VM.ExportGuiImageProfileAsync(output, selected, target, windowTitle, width, height, annotated,
                     profileMarks, Guid.NewGuid().ToString("N")[..12]);
 
                 DispatchToUi(() =>
                 {
-                    applyProfile(expander, output);
-                    feedback.Text = "定位配置已导出。远程执行时，目标账户需要能读取配置和模板图。";
+                    if (_editingSubtaskDraft?.ProfilePath != priorProfile) return;
+                    applyProfile(expander, asset);
+                    feedback.Text = "定位配置已导出。保存任务后，后台会保存独立的模板副本。";
                 });
             }
             catch (Exception ex)
             {
-                FailureLog.Write("task-edit.gui-image-profile-export", ex);
-                DispatchToUi(() => feedback.Text = $"导出失败：{ex.Message}");
+                if (ex is OperationCanceledException) return;
+                FailureLog.Write("task-edit.gui-image-profile-export", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+                DispatchToUi(() => feedback.Text = ex is InvalidDataException && ex.Message == Yomori.Contracts.ReplayImportFormat.TooLarge
+                    ? ex.Message : "无法导出定位配置或准备模板，请使用新文件名并核对图片。原件已保留。");
             }
             finally { busy = false; DispatchToUi(Refresh); }
         };
@@ -1002,7 +1055,17 @@ public sealed partial class TaskEditorControl : UserControl
         }
     }
 
-    private bool _detailDirty;
+    private bool _libraryFieldDirty;
+    private bool _detailDirty
+    {
+        get => _libraryFieldDirty;
+        set
+        {
+            if (_libraryFieldDirty == value) return;
+            _libraryFieldDirty = value;
+            LibraryOwner?.TrackDraft();
+        }
+    }
 
     private void OnDetailTextChanged(object sender, TextChangedEventArgs e)
     {
@@ -1092,8 +1155,8 @@ public sealed partial class TaskEditorControl : UserControl
             ? "0 表示不限时。已保留超时动作，当前不会触发。"
             : action switch
         {
-            TimeoutActions.SkipAndContinue => "不结束：超时后不杀进程，直接执行下一项。",
-            TimeoutActions.StopAll => "停止全部任务：超时后结束当前项并停止本轮执行。",
+            TimeoutActions.SkipAndContinue => "保留脚本，继续当前队列。它可能与后续任务同时运行，停止队列也不会结束已跳过的脚本。",
+            TimeoutActions.StopAll => "超时后结束当前脚本并停止本通道后续任务。其他通道继续执行。",
             _ => "强制结束并继续：超时后结束进程并执行下一项。",
         };
     }
@@ -1271,7 +1334,8 @@ public sealed partial class TaskEditorControl : UserControl
             return;
         }
 
-        EditorTask.TimeoutMinutes = (int)Math.Round(double.IsNaN(args.NewValue) ? 0 : args.NewValue);
+        if (args.NewValue is not (>= 0 and <= 10080) || args.NewValue != Math.Truncate(args.NewValue)) return;
+        EditorTask.TimeoutMinutes = (int)args.NewValue;
         UpdateTimeoutHint(EditorTask.TimeoutAction);
     }
 

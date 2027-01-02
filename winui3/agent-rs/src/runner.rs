@@ -97,6 +97,7 @@ struct RunControl {
     script_only: bool,
     paused_at: Option<Instant>,
     paused_duration: Duration,
+    pause_revision: u64,
     transfer: handoff::Transfer,
 }
 
@@ -136,9 +137,15 @@ impl StopFlag {
         self.state.lock().map(|state| state.stopped).unwrap_or(true)
     }
 
-    pub fn set_paused(&self, paused: bool) {
-        let Ok(mut state) = self.state.lock() else { return };
-        if state.stopped { return; }
+    fn pause_status(&self) -> Option<(bool, u64)> {
+        let state = self.state.lock().ok()?;
+        (!state.stopped).then_some((state.paused_at.is_some(), state.pause_revision))
+    }
+
+    pub fn set_paused(&self, paused: bool, revision: Option<u64>) -> bool {
+        let Ok(mut state) = self.state.lock() else { return false };
+        let Some(next) = state.pause_revision.checked_add(1) else { return false };
+        if state.stopped || revision.is_some_and(|n| n != next) { return false; }
         match (paused, state.paused_at) {
             (true, None) => state.paused_at = Some(Instant::now()),
             (false, Some(start)) => {
@@ -146,8 +153,10 @@ impl StopFlag {
                 state.paused_at = None;
                 self.signal.notify_all();
             }
-            _ => {}
+            _ => return false,
         }
+        state.pause_revision = next;
+        true
     }
 
     fn active_time(&self) -> Instant {
@@ -217,6 +226,8 @@ pub enum RunOutcome {
     StopAll,
     StallClaimed,
     CleanupUnconfirmed,
+    ReplayFailed,
+    WorkspaceCleanupFailed,
     Handoff,
 }
 
@@ -997,12 +1008,17 @@ impl Runner {
             events.drain(0..events.len() - EVENT_LIMIT);
         }
 
+        let pause = if state.status.phase == "running" && state.status.terminal_outcome.is_empty() {
+            self.stop.pause_status()
+        } else { None };
         Frame::Status {
             id: self.config.command_id.clone(),
             agent_user: self.config.agent_user.clone(),
             agent_version: self.config.agent_version.clone(),
             phase: state.status.phase.clone(),
             terminal_outcome: state.status.terminal_outcome.clone(),
+            paused: pause.map(|p| p.0),
+            pause_revision: pause.map(|p| p.1),
             status_text: state.status.status_text.clone(),
             current_task: state.status.current_task.clone(),
             progress: state.status.progress,
@@ -1045,6 +1061,11 @@ impl Runner {
         if let Err(error) = self.tx.send(frame) {
             self.log.trace("agent_status_delivery_failed", &self.config.command_id, 0, error.code(), 0);
         }
+    }
+
+    // A paused worker may be asleep indefinitely. Publish the actual flag immediately.
+    pub(crate) fn publish_pause(&self, id: &str) {
+        if id == self.config.command_id { self.push_status(|_| {}); }
     }
 
     fn raise_status(&self, text: &str) {
@@ -1239,9 +1260,16 @@ impl Runner {
             let token = self.start_log_tail(task);
             let outcome = self.run_one_task(task, index as i32 + 1, total, token);
             self.stop_log_tail(token);
-            if outcome==RunOutcome::CleanupUnconfirmed {
-                self.state.lock().unwrap().session_finish=finish_mode::KEEP;
-                return self.finish(false,"画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。");
+            if matches!(outcome, RunOutcome::CleanupUnconfirmed | RunOutcome::ReplayFailed | RunOutcome::WorkspaceCleanupFailed) {
+                let message = if outcome == RunOutcome::WorkspaceCleanupFailed {
+                    "工作区退出清理未确认，未启动后续任务，已保留会话。"
+                } else if outcome == RunOutcome::ReplayFailed {
+                    "工作区回放未完成，未启动后续任务，请核实父程序状态。"
+                } else {
+                    "画面卡死，未确认脚本退出；后续任务未启动，请先检查残留脚本。"
+                };
+                self.state.lock().unwrap().session_finish = finish_mode::KEEP;
+                return self.finish(false, message);
             }
             if outcome == RunOutcome::Handoff {
                 match self.freeze_item(index as i32 + 1, total) {
@@ -1338,7 +1366,50 @@ impl Runner {
         // If a prior item may leave an input producer, keep its job as identity evidence until empty.
         let may_remain=task.is_script() && (wait_mode::normalize(&task.wait_mode)==wait_mode::FIRE_AND_CONTINUE ||
             timeout_action::normalize(&task.timeout_action)==timeout_action::SKIP_AND_CONTINUE);
-        let job=if seconds.is_some() {
+        let workspace = std::env::args_os().any(|arg| arg == "--workspace-agent");
+        let replay = task.subtasks.iter().find(|s| s.enabled && (s.workspace_replay_digest.is_some() ||
+            (workspace && s.kind == "gui_click")));
+        let _pins = if let Some(step) = replay {
+            let gui = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("gui")));
+            let files = gui.as_deref().filter(|_| workspace).and_then(|d| crate::gui_replay::verify_workspace(step, d));
+            if !workspace || files.is_none() || !task.is_script() || step.kind != "gui_click" ||
+                !matches!(step.locator.as_str(), "annotated" | "template" | "uia") || seconds.is_some() ||
+                task.wait_mode != wait_mode::DIRECT_PROCESS || task.subtasks.iter().filter(|s| s.enabled).count() != 1 ||
+                task.script_path.contains('%') || !std::path::Path::new(&task.script_path).is_absolute() ||
+                task.workspace_monitor_keyword.is_some() || task.workspace_monitor_path.is_some() ||
+                !task.script_path.to_ascii_lowercase().ends_with(".exe") || !monitor::build(task).is_direct() {
+                self.mark_task_error("回放授权、组件或目标程序不匹配，未启动");
+                return RunOutcome::ReplayFailed;
+            }
+            files
+        } else { None };
+        // The workspace never opts into the legacy session-wide name search.
+        if workspace && task.uses_script_exit_cleanup() {
+            self.mark_task_error("工作区不接受按进程名称清理");
+            return RunOutcome::WorkspaceCleanupFailed;
+        }
+        let cleanup = task.workspace_cleanup_path.as_deref();
+        let _cleanup_pin = if let Some(target) = cleanup {
+            use std::os::windows::fs::OpenOptionsExt;
+            let valid = |path: &str| std::path::Path::new(path).is_absolute() && !path.contains('%') &&
+                path.trim() == path && path.to_ascii_lowercase().ends_with(".exe") && std::path::Path::new(path).is_file();
+            let pin = (workspace && task.is_script() && seconds.is_none() && task.wait_mode == wait_mode::DIRECT_PROCESS &&
+                task.workspace_monitor_keyword.is_none() && task.workspace_monitor_path.is_none() && monitor::build(task).is_direct() &&
+                valid(target) && valid(&task.script_path) && !target.eq_ignore_ascii_case(&task.script_path))
+                .then(|| std::fs::OpenOptions::new().read(true).share_mode(1).open(target).ok()).flatten();
+            if pin.is_none() {
+                self.mark_task_error("工作区清理目标或等待模式无效，未启动");
+                return RunOutcome::WorkspaceCleanupFailed;
+            }
+            pin
+        } else { None };
+        let job=if cleanup.is_some() {
+            let Ok(job) = proc::StallJob::workspace() else {
+                self.mark_task_error("无法建立清理进程记录，未启动");
+                return RunOutcome::WorkspaceCleanupFailed;
+            };
+            Some(Arc::new(job))
+        } else if seconds.is_some() || replay.is_some() {
             proc::StallJob::strict().map(Arc::new)
                 .map_err(|e|self.log(&format!("无法建立本项自动强停 Job，未启用卡死强停：{e}"))).ok()
         } else if may_remain && !self.config.stall_guards.is_empty() {
@@ -1346,6 +1417,11 @@ impl Runner {
                 .map_err(|e|self.log(&format!("无法建立本项进程归属，仅提醒：{e}"))).ok()
         } else { None };
         *self.stall.lock().unwrap()=crate::stall::Attempt::begin(index,total,seconds.unwrap_or(0));
+        if replay.is_some() && job.is_none() {
+            self.mark_task_error("无法建立回放进程记录，未启动");
+            return RunOutcome::ReplayFailed;
+        }
+        let replay_failed = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let mut leave_running=false;
         let close_games = task.uses_script_exit_cleanup();
@@ -1354,11 +1430,15 @@ impl Runner {
         let mut script_exited = false;
         let enter_lock=Arc::new(Mutex::new(()));
         let mut worker=None;
-        let outcome=self.run_one_task_core(task,index,total,log_token,&mut || {
+        let outcome=self.run_one_task_core(task,index,total,log_token,&mut |identity| {
             if task.subtasks.iter().any(|step|step.enabled) {
                 let start=self.stop.active_time();
-                let (runner,item,flag,owner)=(self.clone(),task.clone(),cancel.clone(),job.clone());
-                worker=Some(std::thread::spawn(move ||runner.run_subtasks(&item,index,start,&flag,owner.as_deref())));
+                // Separately scheduled script steps are not descendants of the launcher.
+                // Replay retains its job for its own failure recovery.
+                let owner = if cleanup.is_some() && replay.is_none() { None } else { job.clone() };
+                let (runner,item,flag)=(self.clone(),task.clone(),cancel.clone());
+                let failed = replay_failed.clone();
+                worker=Some(std::thread::spawn(move ||runner.run_subtasks(&item,index,start,&flag,owner.as_deref(),identity,&failed)));
             }
         },game_tracker.as_mut(),&mut script_exited,job.as_deref(),&cancel,&enter_lock,&mut leave_running);
         if outcome!=RunOutcome::StallClaimed {
@@ -1400,7 +1480,14 @@ impl Runner {
             return if self.stop.is_stopped(){RunOutcome::StopRequested}else{RunOutcome::Continue};
         }
         if let Some(w)=worker {
-            if w.join().is_err() {self.log.trace("agent_subtask_panic",&self.config.command_id,index,1,0);}
+            if w.join().is_err() {
+                self.log.trace("agent_subtask_panic",&self.config.command_id,index,1,0);
+                replay_failed.store(true, Ordering::Release);
+            }
+        }
+        if replay.is_some() && replay_failed.load(Ordering::Acquire) {
+            self.mark_task_error("工作区回放失败，未继续队列");
+            return RunOutcome::ReplayFailed;
         }
         // Join the enter dispatch critical section before the next task can
         // start, even after ordinary completion without a stall guard.
@@ -1420,7 +1507,8 @@ impl Runner {
         if self.stop.is_stopped() { RunOutcome::StopRequested } else { outcome }
     }
 
-    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool, job:Option<&proc::StallJob>) {
+    fn run_subtasks(&self, task: &TaskSpec, task_index: i32, start: Instant, cancel: &AtomicBool, job:Option<&proc::StallJob>,
+                     identity:Option<(u32,u64,u64)>, failed:&AtomicBool) {
         let mut steps: Vec<_> = task.subtasks.iter().filter(|step| step.enabled).collect();
         steps.sort_by_key(|step| step.delay_seconds);
         let cancelled = || self.stop.is_stopped() || cancel.load(Ordering::Acquire);
@@ -1453,7 +1541,7 @@ impl Runner {
                 let mut report = |stage, code| self.log.trace(stage, &self.config.command_id, task_index,
                     i64::from(code), startup.elapsed().as_millis() as u64);
                 if cancelled(){return Err("已取消".into());}
-                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), job, &mut report)?;
+                let (mut child, _replay_errors) = start_subtask(step, &self.log, replay_id.as_deref(), job, identity, &mut report)?;
                 let launched = self.stop.active_time();
                 loop {
                     self.stop.wait_for_subtask(cancel);
@@ -1507,7 +1595,16 @@ impl Runner {
             }
             match result {
                 Ok(()) => self.report_subtask(&label, "已完成", start, false),
-                Err(error) => self.report_subtask(&label, &format!("失败：{error}"), start, true),
+                Err(error) => {
+                    self.report_subtask(&label, &format!("失败：{error}"), start, true);
+                    if step.workspace_replay_digest.is_some() {
+                        failed.store(true, Ordering::Release);
+                        if let Some(owner) = job {
+                            if owner.cleanup().is_err() { self.mark_task_error("回放父程序退出未确认"); }
+                        }
+                        return;
+                    }
+                }
             }
         }
     }
@@ -1523,11 +1620,11 @@ impl Runner {
     }
 
     fn run_one_task_core(&self, task: &TaskSpec, index: i32, total: i32, log_token: Option<u64>,
-                         started: &mut dyn FnMut(), mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
+                         started: &mut dyn FnMut(Option<(u32,u64,u64)>), mut game_tracker: Option<&mut ScriptGameTracker<'_>>,
                          script_exited: &mut bool,job:Option<&proc::StallJob>,cancel:&Arc<AtomicBool>,
                          enter_lock:&Arc<Mutex<()>>,leave_running:&mut bool) -> RunOutcome {
         if task.is_wait() {
-            started();
+            started(None);
             return self.run_wait_task(task, index, total);
         }
 
@@ -1590,6 +1687,34 @@ impl Runner {
             return RunOutcome::Continue;
         }
 
+        let scoped = task.workspace_monitor_keyword.as_deref();
+        let image = task.workspace_monitor_path.as_deref().map(std::path::Path::new);
+        if let Some(path) = image {
+            if !monitor_spec.is_direct() || scoped.is_some() || task.subtasks.iter().any(|s| s.enabled) ||
+                wait_mode::normalize(&task.wait_mode) != wait_mode::PROCESS_NAME || !path.is_absolute() ||
+                !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) || !path.is_file() ||
+                proc::workspace_image(path) != Some(false) {
+                let message = "目标程序已在运行或无法核实目标进程，未启动";
+                self.mark_task_error(message);
+                self.raise_task_completed(&name, index, total, 0, message, true);
+                return RunOutcome::Continue;
+            }
+        }
+        let scoped_command = wait_mode::normalize(&task.wait_mode) == wait_mode::CMDLINE_KEYWORD;
+        if let Some(keyword) = scoped {
+            let needle = keyword.to_lowercase();
+            if !monitor_spec.is_direct() || keyword.trim().is_empty() || keyword.encode_utf16().count() > 100 ||
+                keyword.chars().any(char::is_control) || task.subtasks.iter().any(|s| s.enabled) ||
+                !script_path.to_ascii_lowercase().ends_with(".exe") ||
+                (if scoped_command { !script_path.to_lowercase().contains(&needle) &&
+                    !(task.use_args && task.args.to_lowercase().contains(&needle)) }
+                 else { wait_mode::normalize(&task.wait_mode) != wait_mode::WINDOW_TITLE }) {
+                let message = "无法核实工作区脚本监控条件，未启动";
+                self.mark_task_error(message);
+                self.raise_task_completed(&name, index, total, 0, message, true);
+                return RunOutcome::Continue;
+            }
+        }
         let (file_name, arguments) = match build_command(&script_path, task.use_args, &task.args) {
             Ok(pair) => pair,
             Err(error) => {
@@ -1671,6 +1796,7 @@ impl Runner {
                 self.log(&message);
                 self.mark_task_error(&message);
                 self.raise_task_completed(&name, index, total, 0, "启动失败，已跳过", true);
+                if task.workspace_cleanup_path.is_some() { return RunOutcome::WorkspaceCleanupFailed; }
                 return RunOutcome::Continue;
             }
         };
@@ -1679,7 +1805,7 @@ impl Runner {
         if !track_ok_ap {
             if let Some(tracker) = game_tracker.as_deref_mut() { tracker.begin(pid); }
         }
-        started();
+        started(if task.subtasks.iter().any(|s| s.workspace_replay_digest.is_some()) { owner.replay_identity() } else { None });
         self.log.trace("script_spawn", &self.config.command_id, index, i64::from(pid), 0);
         let process_names = process_names_for(task, &script_path);
         self.track(owner, pid, process_names.clone(), &name);
@@ -1731,6 +1857,10 @@ impl Runner {
                 self.mark_task_error(&message);
             }
             if found { LaunchConfirmation::Confirmed } else { LaunchConfirmation::Failed }
+        } else if task.workspace_cleanup_path.is_some() {
+            // A suspended job launch already established ownership. Even an immediate exit
+            // must reach the direct-exit branch to verify the exit code and owned children.
+            LaunchConfirmation::Confirmed
         } else if monitor_ok_window {
             // OK 的直接进程可以在更新交接时先退出，主循环仍需等待本轮脚本窗口。
             LaunchConfirmation::Confirmed
@@ -1777,6 +1907,7 @@ impl Runner {
 
         let mut last_emit_second = -1;
         let mut monitor_seen = false;
+        let mut image_unknown = None;
         let mut known_window_pid = None;
         let mut launcher_exited_at: Option<f64> = None;
         let mut monitor_absent_since: Option<f64> = None;
@@ -1899,7 +2030,40 @@ impl Runner {
                     }
                 }
                 monitor::MonitorKind::Direct => {
-                    if let ProcessStatus::Exited(code) = status {
+                    let mut ready = true;
+                    if let Some(path) = image {
+                        let sample = proc::workspace_image(path);
+                        if sample.is_some() { image_unknown = None; }
+                        monitor_seen |= sample == Some(true);
+                        if (sample.is_none() && now - *image_unknown.get_or_insert(now) >= 180.0) ||
+                            (exited && !monitor_seen && now >= 180.0) {
+                            let message = "无法核实目标进程状态或未观察到目标启动";
+                            self.mark_task_error(message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                        }
+                        ready = monitor_seen && monitor::confirmed_absence(&mut monitor_absent_since,
+                            sample == Some(true), sample.is_some(), now, MONITOR_ABSENT_GRACE_SECONDS);
+                    } else if let Some(keyword) = scoped {
+                        let (present, complete) = if exited { (false, true) }
+                            else if !matches!(status, ProcessStatus::Running) { (false, false) }
+                            else if scoped_command { (true, true) }
+                            else {
+                                let sample = monitor::workspace_title(pid, keyword, &mut |f| window_diagnostics.report(f));
+                                window_diagnostics.end_observation();
+                                // A recycled PID after the read cannot establish a match.
+                                if matches!(self.poll_tracked(pid), Some(ProcessStatus::Running)) { sample }
+                                else { (false, false) }
+                            };
+                        if exited && !monitor_seen {
+                            let message = "脚本已退出，未观察到本次启动的监控目标";
+                            self.mark_task_error(message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                        }
+                        monitor_seen |= present;
+                        ready = monitor_seen && monitor::confirmed_absence(&mut monitor_absent_since,
+                            present, complete, now, MONITOR_ABSENT_GRACE_SECONDS);
+                    }
+                    if let (true, ProcessStatus::Exited(code)) = (ready, status) {
                         *script_exited = task.uses_script_exit_cleanup();
                         {
                             let mut state = self.state.lock().unwrap();
@@ -1910,6 +2074,16 @@ impl Runner {
                                 return RunOutcome::Handoff;
                             }
                         }
+                        if let Some(target) = task.workspace_cleanup_path.as_deref() {
+                            if self.stop.is_stopped() { return RunOutcome::StopRequested; }
+                            if !job.is_some_and(|j| j.close_workspace_target(target, || self.stop.is_stopped())) {
+                                let message = "无法确认本次脚本启动的游戏进程已退出";
+                                self.mark_task_error(message);
+                                self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
+                                return RunOutcome::WorkspaceCleanupFailed;
+                            }
+                            self.log("工作区已核对本次脚本进程树中的清理目标。");
+                        }
                         let Some(code) = code else {
                             let message = "进程已退出，无法读取退出码";
                             self.log.trace("script_exit_unreadable", &self.config.command_id, index, i64::from(pid), elapsed.as_millis() as u64);
@@ -1917,6 +2091,11 @@ impl Runner {
                             return self.finish_task_with_log(task, pid, &name, index, total, started, message, true);
                         };
                         self.log.trace("script_exit", &self.config.command_id, index, i64::from(code), self.stop.elapsed(started).as_millis() as u64);
+                        if (image.is_some() || scoped.is_some() || task.workspace_cleanup_path.is_some() || task.subtasks.iter().any(|s| s.workspace_replay_digest.is_some())) && code != 0 {
+                            let message = format!("工作区脚本异常退出，退出码：{code}");
+                            self.mark_task_error(&message);
+                            return self.finish_task_with_log(task, pid, &name, index, total, started, &message, true);
+                        }
                         if track_ok_ap && code != 0 {
                             let message = format!("ok-ap 工作进程异常退出，退出码：{code}");
                             self.mark_task_error(&message);
@@ -3070,7 +3249,7 @@ fn expand_path(text: &str) -> Option<String> {
 ///
 /// `.bat` / `.cmd` 必须经 `cmd /d /s /c`，`.py` 走 `python`：直接 CreateProcess 一个
 /// 批处理会以 ERROR_BAD_EXE_FORMAT 失败，而错误信息完全看不出是"该用 cmd 起"。
-fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,job:Option<&proc::StallJob>,
+fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Option<&str>,job:Option<&proc::StallJob>,identity:Option<(u32,u64,u64)>,
     report: &mut impl FnMut(&'static str, i32))
     -> Result<(ProcessOwner, Option<crate::gui_replay::ErrorCapture>), String> {
     if step.kind == "script" {
@@ -3113,6 +3292,12 @@ fn start_subtask(step: &task::SubtaskSpec, log: &Arc<AgentLog>, replay_id: Optio
         .arg(script).args(["-Mode", &step.locator, "-InputFile", &profile])
         .env("YOMORI_GUI_REPLAY_ID", id)
         .current_dir(dir).creation_flags(0x08000000).stderr(std::process::Stdio::piped());
+    if step.workspace_replay_digest.is_some() {
+        let (pid, start, host) = identity.ok_or("无法核实回放父程序创建时间")?;
+        if profile != step.profile_path || !job.is_some_and(|j| j.contains(pid)) { return Err("回放目标已改变".into()); }
+        command.arg("-WorkspaceProcess").arg(pid.to_string()).arg("-WorkspaceStarted").arg(start.to_string())
+            .arg("-WorkspaceHost").arg(std::process::id().to_string()).arg("-WorkspaceHostStarted").arg(host.to_string());
+    }
     let mut child=if let Some(job)=job{job.spawn(&mut command,0x08000000)}else{command.spawn()}
         .map_err(|error| {
             log.trace("agent_gui_replay_start_failed", id, 0, i64::from(error.raw_os_error().unwrap_or(-1)), 0);
@@ -3441,6 +3626,30 @@ fn schedule_shutdown(delay_seconds: i32, log: Arc<AgentLog>, command_id: String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_receipts_are_monotonic_and_stop_wins() {
+        let flag = StopFlag::new();
+        assert_eq!(flag.pause_status(), Some((false, 0)));
+        assert!(!flag.set_paused(true, Some(2)));
+        assert!(flag.set_paused(true, Some(1)));
+        let frozen = flag.active_time();
+        assert!(!flag.set_paused(false, Some(1)));
+        assert!(!flag.set_paused(true, Some(2)));
+        assert_eq!(flag.active_time(), frozen);
+        assert_eq!(flag.pause_status(), Some((true, 1)));
+        assert!(flag.set_paused(false, Some(2)));
+        assert!(!flag.set_paused(true, Some(1)));
+        assert!(flag.set_paused(true, None)); // Legacy controller.
+        assert_eq!(flag.pause_status(), Some((true, 3)));
+        flag.request_with(false, true);
+        assert!(flag.wait_while_paused());
+        assert!(!flag.set_paused(false, Some(4)));
+        assert_eq!(flag.pause_status(), None);
+        assert!(flag.is_script_only());
+        flag.request(true);
+        assert!(!flag.is_script_only());
+    }
 
     #[test]
     fn log_pump_flushes_once_when_runner_releases_its_sender() {

@@ -178,9 +178,9 @@ pub fn execute(call: CallParams, abort: &AtomicBool, log: &Arc<AgentLog>) -> Fra
     }
 
     match op.as_str() {
-        "gpu_direct_start" => {
+        "gpu_direct_start" | "gpu_direct_acquire" => {
             let fps = if call.hold_ms > 0 { call.hold_ms as u32 } else { 60 };
-            match crate::gpu_direct_capture::start_publisher(call.text, fps, Arc::clone(log), &call.id) {
+            match crate::gpu_direct_capture::start_publisher(call.text, fps, Arc::clone(log), &call.id, op == "gpu_direct_start") {
                 Ok(msg) => Frame::McpReply {
                     id: call.id, ok: true, error: String::new(), width: call.width, height: call.height,
                     source_width: 0, source_height: 0, frame_seq: 0, captured_at_ms: now_ms(), data: msg,

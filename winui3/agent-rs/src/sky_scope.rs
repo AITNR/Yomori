@@ -58,6 +58,10 @@ pub(super) fn allowed(exe: &str) -> bool {
 }
 
 impl Scope {
+    #[cfg(test)]
+    pub(super) fn window_fixture() -> Self {
+        Self { monitor: None, dpi: 96, local: false }
+    }
     pub(super) fn open(target: &BoundWindow, desktop: bool) -> Result<Self, String> {
         Self::checked(target, desktop, false)
     }
@@ -396,10 +400,15 @@ impl WindowFrames {
     pub(crate) fn pinned_clock(&self, source: &str) -> Result<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64), String> {
         let clock = selection::foreground_clock();
         let generation = selection::foreground_generation();
-        if !self.sources.iter().any(|g| g.token == source && g.live.follow && g.live.same_generation()) {
+        if !self.sources.iter().any(|g| g.token == source && !g.observe && g.scope.is_some()
+            && (g.live.follow || g.live.bound_generation == Some(generation)) && g.live.same_generation()) {
             return Err("INPUT_TARGET".into());
         }
         Ok((clock, generation))
+    }
+
+    pub(crate) fn bound_window(&self, source: &str) -> bool {
+        self.sources.iter().any(|g| g.token == source && g.live.bound_generation.is_some())
     }
 
     // Public MCP desktop coordinates are relative to the captured desktop, not

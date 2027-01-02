@@ -7,6 +7,18 @@ using Yomori.Helpers;
 
 namespace Yomori.Models;
 
+// The form, the undo stack and a pending save share this local asset. Only the
+// generated name goes into the task, even while the editor retains the preview.
+internal sealed class ReplayDraft(Guid id, byte[] profile, IReadOnlyDictionary<Guid, byte[]> templates, byte[]? preview)
+{
+    internal Guid Id { get; } = id;
+    internal string Leaf => Id.ToString("N") + ".json";
+    internal byte[] Profile { get; } = profile;
+    internal IReadOnlyDictionary<Guid, byte[]> Templates { get; } = templates;
+    internal byte[]? Preview { get; } = preview;
+    internal bool Published { get; set; }
+}
+
 /// <summary>父任务启动后按独立延迟安排的操作。列表顺序用于同一时刻到期的子任务。</summary>
 public sealed class SubtaskConfig : ObservableObject
 {
@@ -35,8 +47,21 @@ public sealed class SubtaskConfig : ObservableObject
     public int DelaySeconds { get => _delaySeconds; set => SetProperty(ref _delaySeconds, Math.Clamp(value, 0, 3600)); }
     [JsonPropertyName("locator")]
     public string Locator { get => _locator; set => SetProperty(ref _locator, value); }
+    [JsonPropertyName("workspace_replay_digest")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceReplayDigest { get; set; }
     [JsonPropertyName("profile_path")]
-    public string ProfilePath { get => _profilePath; set => SetProperty(ref _profilePath, value); }
+    public string ProfilePath
+    {
+        get => _profilePath;
+        set
+        {
+            if (ReplayAsset != null && value != ReplayAsset.Leaf) ReplayAsset = null;
+            SetProperty(ref _profilePath, value);
+        }
+    }
+    [JsonIgnore]
+    internal ReplayDraft? ReplayAsset { get; set; }
     [JsonPropertyName("script_path")]
     public string ScriptPath { get => _scriptPath; set => SetProperty(ref _scriptPath, value); }
     [JsonPropertyName("args")]
@@ -68,7 +93,7 @@ public sealed class SubtaskConfig : ObservableObject
     public SubtaskConfig Clone() => new()
     {
         Id = Id, Name = Name, Enabled = Enabled, Kind = Kind, DelaySeconds = DelaySeconds,
-        Locator = Locator, ProfilePath = ProfilePath, ScriptPath = ScriptPath, Args = Args,
+        Locator = Locator, ProfilePath = ProfilePath, ReplayAsset = ReplayAsset, ScriptPath = ScriptPath, Args = Args,
     };
 }
 
@@ -498,6 +523,19 @@ public sealed class TaskConfig : ObservableObject, ICloneable
                 { OnPropertyChanged(nameof(CanConfigurePreviewStall)); OnPropertyChanged(nameof(CanEditStall)); OnPropertyChanged(nameof(CanEditStallOptions)); }
         }
     }
+
+    [JsonPropertyName("workspace_cleanup_path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceCleanupPath { get; set; }
+
+    // Sent only by the workspace agent adapter. Never used to select cleanup targets.
+    [JsonPropertyName("workspace_monitor_path")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceMonitorPath { get; set; }
+
+    [JsonPropertyName("workspace_monitor_keyword")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WorkspaceMonitorKeyword { get; set; }
 
     [JsonPropertyName("wait_process_name")]
     public string WaitProcessName

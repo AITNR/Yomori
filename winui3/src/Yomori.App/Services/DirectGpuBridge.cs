@@ -1215,6 +1215,9 @@ public sealed class DirectGpuBridge : IDisposable
         });
     }
 
+    internal static bool IsUsableFirstFrame(ReadOnlySpan<byte> pixels, uint width, uint height, uint stride) =>
+        CountNonBlackSamples(pixels, width, height, stride) >= MinWarmupNonBlackSamples;
+
     private static int CountNonBlackSamples(ReadOnlySpan<byte> pixels, uint width, uint height, uint stride)
     {
         if (width < 8 || height < 8 || stride < width * 4) return 0;

@@ -174,9 +174,110 @@ internal static class CodexChannelChecks
         Check(!unlocked.Blocked);
     }
 
+    private static void RejectIsolation(Action action)
+    {
+        try { action(); }
+        catch (CodexFailure failure) when (failure.Issue == CodexIssue.Isolation) { return; }
+        throw new InvalidOperationException("Expected a Codex login isolation failure");
+    }
+
+    private static void LoginDirectories()
+    {
+        var temp = Directory.CreateTempSubdirectory("Yomori-CodexLogin-");
+        try
+        {
+            string local = temp.FullName;
+            var workspace = Guid.NewGuid();
+            var operation = Guid.NewGuid();
+            var root = Path.Combine(local, "Yomori", "Codex");
+            var dedicated = Path.Combine(root, "workspaces", workspace.ToString("N"));
+            var legacy = CodexAppServerClient.PrepareLogin(local, null, operation);
+            Check(legacy.Home == Path.Combine(root, "home"));
+            var oldFile = Path.Combine(legacy.Home, "auth.json");
+            File.WriteAllText(oldFile, "{}");
+
+            RejectIsolation(() => CodexAppServerClient.PrepareLogin(local, Guid.Empty, operation));
+            RejectIsolation(() => CodexAppServerClient.PrepareLogin(local, workspace, Guid.Empty));
+            RejectIsolation(() => CodexAppServerClient.PrepareLogin("", workspace, operation));
+            Check(!Directory.Exists(Path.Combine(root, "workspaces")));
+            var first = CodexAppServerClient.PrepareLogin(local, workspace, operation);
+            Check(first.Home == Path.Combine(dedicated, "home") && Directory.Exists(first.Home));
+            Check(first.Cwd == Path.Combine(dedicated, "work", operation.ToString("N")) && Directory.Exists(first.Cwd));
+            var ownFile = Path.Combine(first.Home, "auth.json");
+            Check(!File.Exists(ownFile));
+            File.WriteAllText(ownFile, "{ }");
+            Directory.CreateDirectory(Path.Combine(first.Home, "skills", ".system"));
+            var again = CodexAppServerClient.PrepareLogin(local, workspace, Guid.NewGuid());
+            var other = CodexAppServerClient.PrepareLogin(local, Guid.NewGuid(), operation);
+            Check(again.Home == first.Home && again.Cwd != first.Cwd && Directory.Exists(again.Cwd));
+            Check(other.Home != legacy.Home && other.Home != first.Home && other.Cwd != first.Cwd);
+            Check(!File.Exists(Path.Combine(other.Home, "auth.json")));
+            RejectIsolation(() => CodexAppServerClient.PrepareLogin(local, workspace, operation));
+            Check(Directory.Exists(first.Cwd));
+
+            foreach (var name in new[] { "config.toml", "AGENTS.md", "hooks.json", "plugins", "rules", Path.Combine("skills", "extra") })
+            {
+                var path = Path.Combine(first.Home, name);
+                File.WriteAllText(path, "");
+                RejectIsolation(() => CodexAppServerClient.PrepareLogin(local, workspace, Guid.NewGuid()));
+                File.Delete(path);
+            }
+            LoginPathConflicts(local, workspace, operation, oldFile);
+            Check(File.ReadAllText(oldFile) == "{}" && File.ReadAllText(ownFile) == "{ }");
+        }
+        finally { temp.Delete(recursive: true); }
+    }
+
+    private static void LoginPathConflicts(string temp, Guid workspace, Guid operation, string oldFile)
+    {
+        var root = Path.Combine("Yomori", "Codex");
+        var group = Path.Combine(root, "workspaces");
+        var dedicated = Path.Combine(group, workspace.ToString("N"));
+        var home = Path.Combine(dedicated, "home");
+        var work = Path.Combine(dedicated, "work");
+        var auth = Path.Combine(home, "auth.json");
+        var skills = Path.Combine(home, "skills");
+        var entries = new[] { "Yomori", root, group, dedicated, home, work, Path.Combine(work, operation.ToString("N")),
+            auth, skills, Path.Combine(skills, ".system") };
+        foreach (var entry in entries)
+        {
+            var local = Path.Combine(temp, Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(local, entry);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            if (entry == auth) Directory.CreateDirectory(path);
+            else File.WriteAllText(path, "");
+            RejectIsolation(() => CodexAppServerClient.PrepareLogin(local, workspace, operation));
+            Check(entry == auth ? Directory.Exists(path) : File.Exists(path));
+        }
+
+        var target = Directory.CreateDirectory(Path.Combine(temp, "link-target")).FullName;
+        foreach (var entry in entries)
+        foreach (var dangling in new[] { false, true })
+        {
+            var local = Path.Combine(temp, Guid.NewGuid().ToString("N"));
+            var path = Path.Combine(local, entry);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var destination = dangling ? Path.Combine(target, "missing") : entry == auth ? oldFile : target;
+            try
+            {
+                if (entry == auth) File.CreateSymbolicLink(path, destination);
+                else Directory.CreateSymbolicLink(path, destination);
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && (ex.HResult & 0xffff) is 1 or 50 or 1314)
+            {
+                Console.WriteLine("Codex login link checks skipped: symbolic links unavailable on this volume or account.");
+                return;
+            }
+            RejectIsolation(() => CodexAppServerClient.PrepareLogin(local, workspace, operation));
+            Check((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0);
+            Check(!Directory.EnumerateFileSystemEntries(target).Any());
+        }
+    }
+
     internal static void Run()
     {
         Reject(() => CodexAppServerClient.VerifyConfig(JsonSerializer.SerializeToElement(Config(true))));
+        LoginDirectories();
         SharingConflicts();
         Ownership();
         ManualInputDuringDispatch();

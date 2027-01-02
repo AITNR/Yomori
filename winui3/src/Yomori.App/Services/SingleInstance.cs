@@ -1,151 +1,117 @@
-// -*- coding: utf-8 -*-
-using System;
-using System.Threading;
-using Microsoft.UI.Dispatching;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Security.Principal;
+using Yomori.Transport;
 
 namespace Yomori.Services;
 
-/// <summary>
-/// 主控端单实例。
-///
-/// <para>为什么必须有：窗口能收进状态栏之后，程序"看不见但还在跑"，用户很容易再双击一次 exe ——
-/// 没有互斥就是两个进程、两个托盘图标、两套任务在跑（两条脚本抢同一个游戏存档，比崩了更糟）。</para>
-///
-/// <para>实现选型：<c>Mutex</c> 判"是否已经有一份在跑"，<c>EventWaitHandle</c> 负责"把已有窗口叫出来"。
-/// 为什么不用窗口消息（<c>RegisterWindowMessage</c> + <c>PostMessage</c>）：WinUI 3 不暴露窗口过程，
-/// 想收自定义消息就得对主窗口做子类化（<c>SetWindowSubclass</c>），那是会跟 WinUI 自己的
-/// WndProc 打架的活；命名事件 + 后台线程等待再 <c>TryEnqueue</c> 回 UI 线程，干净得多。</para>
-///
-/// <para>名字一律用 <c>Local\</c> 前缀（本会话内唯一），不用 <c>Global\</c>：多用户同时各开一份是合理的，
-/// 而且 Global 需要额外的特权，管理员进程虽然拿得到，但没必要。</para>
-/// </summary>
-public static class SingleInstance
+/// <summary>The UI lifetime is independent from the legacy barrier held by the Host.</summary>
+internal sealed class SingleInstance : IDisposable
 {
-    private const string MutexName = @"Local\Yomori.MainWindow";
-    private const string ActivateEventName = @"Local\Yomori.Activate";
+    private readonly string _name;
+    private readonly string _image;
+    private readonly CancellationTokenSource _stop = new();
+    private Mutex? _mutex;
+    private Task? _listener;
 
-    private static Mutex? _mutex;
-    private static EventWaitHandle? _activateEvent;
-    private static Thread? _listener;
-
-    /// <summary>
-    /// 抢占主实例身份。返回 false 表示"已经有一份在跑"，调用方应
-    /// <see cref="SignalExisting"/> 后立即退出。
-    ///
-    /// <para>判据是 <c>createdNew</c> 而不是"能不能拿到锁"：同名 Mutex 是普通互斥体，
-    /// 第二个进程同样能拿到所有权，只有创建标志能可靠区分谁是第一个。</para>
-    /// </summary>
-    public static bool TryClaim()
+    // The optional test namespace is never supplied by a desktop command line.
+    internal SingleInstance(Guid? testNamespace = null)
     {
-        try
-        {
-            var mutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
-
-            if (!createdNew)
-            {
-                // 已经有一份在跑：把自己这把放掉，别占着
-                mutex.Dispose();
-                return false;
-            }
-
-            _mutex = mutex;
-            return true;
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("single-instance.claim-fallback", error, level: FailureLog.Level.Warning);
-            return true;
-        }
+        using var process = Process.GetCurrentProcess();
+        using var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User?.Value ?? throw new UnauthorizedAccessException();
+        _name = $"Yomori.Frontend.{sid}.{process.SessionId}";
+        if (testNamespace.HasValue) _name += $".Test.{testNamespace:N}";
+        _image = Environment.ProcessPath ?? throw new InvalidOperationException("无法核对界面程序。");
     }
 
-    /// <summary>本进程是否持有主实例身份（诊断用；同时也让 <see cref="_mutex"/> 的引用有实际用途）。</summary>
-    public static bool IsOwner => _mutex is not null;
-
-    /// <summary>通知已经在跑的那一份"把窗口叫出来"。没有实例在听就算了。</summary>
-    public static void SignalExisting()
+    internal bool TryClaim()
     {
-        try
+        // Only the first creator is the owner. Never downgrade an ACL/name failure to success.
+        ObjectDisposedException.ThrowIf(_stop.IsCancellationRequested, this);
+        if (_mutex != null) throw new InvalidOperationException();
+        var mutex = new Mutex(false, @"Local\" + _name, out var created);
+        if (!created)
         {
-            if (EventWaitHandle.TryOpenExisting(ActivateEventName, out var handle))
-            {
-                using (handle)
-                {
-                    if (!handle.Set()) FailureLog.Write("single-instance.signal-rejected", level: FailureLog.Level.Warning);
-                }
-            }
-            else
-            {
-                FailureLog.Write("single-instance.signal-unavailable", level: FailureLog.Level.Warning);
-            }
+            mutex.Dispose();
+            return false;
         }
-        catch (Exception error)
-        {
-            FailureLog.Write("single-instance.signal", error, level: FailureLog.Level.Warning);
-        }
+        _mutex = mutex;
+        return true;
     }
 
-    /// <summary>
-    /// 在后台线程等"激活"信号，收到就回 UI 线程执行 <paramref name="onActivate"/>。
-    ///
-    /// <para>必须是后台线程：这个循环是 <c>while(true)</c>，挂在前台会拖住进程退出。</para>
-    /// </summary>
-    public static void StartListener(DispatcherQueue queue, Action onActivate)
+    internal async Task<bool> SignalExistingAsync(DesktopActivation activation, CancellationToken cancellationToken = default)
     {
-        if (_listener is not null)
-        {
-            return;
-        }
+        var bytes = activation.Encode();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8)); // the winner may still be loading WinUI
+        using var pipe = new NamedPipeClientStream(".", _name, PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
+        LocalPipe.Verify(pipe, _image);
+        await pipe.WriteAsync(bytes, timeout.Token).ConfigureAwait(false);
+        var ack = new byte[1];
+        await pipe.ReadExactlyAsync(ack, timeout.Token).ConfigureAwait(false);
+        return ack[0] == 1;
+    }
 
-        try
+    internal void StartListener(Func<DesktopActivation, bool> dispatch, Action<Exception> report)
+    {
+        if (_mutex == null || _listener != null) throw new InvalidOperationException();
+        // Create synchronously so OnLaunched can fail before connecting if the endpoint is unavailable.
+        var server = LocalPipe.Listen(_name);
+        var stop = _stop.Token;
+        _listener = Task.Run(async () =>
         {
-            _activateEvent = new EventWaitHandle(
-                initialState: false,
-                EventResetMode.AutoReset,
-                ActivateEventName);
-
-            _listener = new Thread(() =>
+            using (server)
             {
-                while (true)
+                try
                 {
-                    try
+                    var bytes = new byte[DesktopActivation.Size];
+                    while (!stop.IsCancellationRequested)
                     {
-                        if (!_activateEvent.WaitOne())
+                        await server.WaitForConnectionAsync(stop).ConfigureAwait(false);
+                        try
                         {
-                            FailureLog.Write("single-instance.activation-wait-ended", level: FailureLog.Level.Warning);
-                            return;
+                            using var request = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                            request.CancelAfter(TimeSpan.FromSeconds(2));
+                            LocalPipe.Verify(server, _image);
+                            await server.ReadExactlyAsync(bytes, request.Token).ConfigureAwait(false);
+                            var accepted = DesktopActivation.TryDecode(bytes, out var activation) && dispatch(activation);
+                            await server.WriteAsync(new byte[] { accepted ? (byte)1 : (byte)0 }, request.Token).ConfigureAwait(false);
                         }
-
-                        if (!queue.TryEnqueue(() =>
+                        catch (Exception error) when (!stop.IsCancellationRequested)
                         {
-                            try { onActivate(); }
-                            catch (Exception error)
-                            {
-                                FailureLog.Write("single-instance.activate-window", error);
-                                throw;
-                            }
-                        }))
-                        {
-                            FailureLog.Write("single-instance.dispatch-rejected", level: FailureLog.Level.Warning);
-                            return;
+                            if (FailureLog.HandledRouteTraceEnabled)
+                                FailureLog.Write("catch-route.delegated.single-instance.request.e2a5144b", handledRoute: true);
+                            // A stale, unauthorised or stalled client must not disable subsequent activations.
+                            report(error);
                         }
-                    }
-                    catch (Exception error)
-                    {
-                        FailureLog.Write("single-instance.activation-listener", error);
-                        return;
+                        finally { server.Disconnect(); }
                     }
                 }
-            })
-            {
-                IsBackground = true,
-                Name = "yomori-single-instance",
-            };
+                catch (OperationCanceledException) when (stop.IsCancellationRequested)
+                {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.normal.single-instance.stop.7e2da92b", handledRoute: true);
+                }
+                catch (Exception error)
+                {
+                    if (FailureLog.HandledRouteTraceEnabled)
+                        FailureLog.Write("catch-route.delegated.single-instance.listener.f3b1f3f6", handledRoute: true);
+                    report(error);
+                }
+            }
+        });
+    }
 
-            _listener.Start();
-        }
-        catch (Exception error)
-        {
-            FailureLog.Write("single-instance.start-listener", error);
-        }
+    public void Dispose()
+    {
+        if (_stop.IsCancellationRequested) return;
+        _stop.Cancel();
+        _listener?.GetAwaiter().GetResult(); // no UI work is awaited by the listener
+        _stop.Dispose();
+        _mutex?.Dispose();
+        _mutex = null;
     }
 }

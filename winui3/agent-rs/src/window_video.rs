@@ -12,6 +12,9 @@ use std::thread;
 mod publisher;
 #[path = "window_video_activation.rs"]
 mod foreground;
+#[path = "window_video_live.rs"]
+mod live;
+pub(crate) use live::LIVE_WINDOW;
 
 const LIMIT: usize = 8;
 // A reservation must outlive pipe setup, the 5s handshake, 30s idle and first borrow.
@@ -21,6 +24,7 @@ type Current = Arc<dyn Fn(u64, bool) -> bool + Send + Sync>;
 #[derive(Clone)]
 struct Binding {
     target: BoundWindow,
+    origin: Option<live::Origin>,
     revoked: Arc<AtomicBool>,
     luid: i64,
     epoch: u64,
@@ -42,7 +46,7 @@ impl Sources {
         leased: bool,
     ) -> Result<Frame, String> {
         let _dpi = PhysicalPixels::enter()?;
-        let luid = gpu::parse_adapter(&call.key)?;
+        let (luid, origin) = live::Origin::parse(windows, call, leased)?;
         wgc_capture::verify_hardware_adapter(luid)?;
         let observe = match call.button.as_str() {
             "observe" => true,
@@ -52,7 +56,13 @@ impl Sources {
         if !validate_exe(exe) {
             return Err("INVALID_PROCESS_EXE".into());
         }
-        let target = if observe {
+        let target = if let Some(origin) = &origin {
+            let target = windows.selection.referenced(&call.text)?;
+            if !target.exe.eq_ignore_ascii_case(exe) || !origin.current(windows.epoch, Instant::now()) {
+                return Err("SKY_SOURCE".into());
+            }
+            target
+        } else if observe {
             windows.selection.select(exe, &call.text)?.refreshed(true)?
         } else {
             let window = identify(exe)?;
@@ -68,10 +78,15 @@ impl Sources {
         let (_, _, crop) = target.window.geometry()?;
         let (width, height) = (crop[2] as i32, crop[3] as i32);
         let mut entries = self.0.lock().map_err(|_| "WINDOW_VIDEO_CLOSED")?;
-        entries.retain(|_, (b, used, _)| b.epoch == epoch && used.elapsed() < BINDING_TTL);
+        entries.retain(|_, (b, used, _)| {
+            let keep = b.epoch == epoch && used.elapsed() < BINDING_TTL;
+            if !keep && b.origin.is_some() { b.revoked.store(true, Ordering::Release); }
+            keep
+        });
         let token = if let Some((key, (_, used, readers))) = entries
             .iter_mut()
-            .find(|(_, (b, _, _))| b.luid == luid && b.observe == observe && b.target == target)
+            .find(|(_, (b, _, _))| origin.is_none() && b.origin.is_none()
+                && b.luid == luid && b.observe == observe && b.target == target)
         {
             *readers = readers.checked_add(1).ok_or("WINDOW_SOURCE_LIMIT")?;
             *used = Instant::now();
@@ -85,6 +100,7 @@ impl Sources {
                 key.clone(),
                 (
                     Binding {
+                        origin,
                         revoked: Arc::new(AtomicBool::new(false)),
                         target,
                         luid,
@@ -117,9 +133,10 @@ impl Sources {
     // Each successful probe owns a reservation, including pipes awaiting authentication.
     pub(crate) fn release(&self, key: &str) -> Result<(), String> {
         let mut entries = self.0.lock().map_err(|_| "WINDOW_VIDEO_CLOSED")?;
-        if let Some((_, _, readers)) = entries.get_mut(key) {
+        if let Some((binding, _, readers)) = entries.get_mut(key) {
             *readers -= 1;
             if *readers == 0 {
+                if binding.origin.is_some() { binding.revoked.store(true, Ordering::Release); }
                 entries.remove(key);
             }
         }
@@ -127,16 +144,22 @@ impl Sources {
     }
 
     fn resolve(&self, key: &str, exe: &str, width: i32, height: i32) -> Result<Binding, String> {
+        self.resolve_at(key, exe, width, height, Instant::now)
+    }
+
+    fn resolve_at(&self, key: &str, exe: &str, width: i32, height: i32, clock: impl FnOnce() -> Instant) -> Result<Binding, String> {
         let mut entries = self.0.lock().map_err(|_| "WINDOW_VIDEO_CLOSED")?;
         let (binding, used, _) = entries.get_mut(key).ok_or("WINDOW_VIDEO_UNKNOWN")?;
         let (_, _, crop) = binding.target.window.geometry()?;
-        if used.elapsed() >= BINDING_TTL
+        let now = clock();
+        if now.saturating_duration_since(*used) >= BINDING_TTL || binding.revoked.load(Ordering::Acquire)
+            || binding.origin.as_ref().is_some_and(|o| !o.active(now))
             || !binding.target.exe.eq_ignore_ascii_case(exe)
             || (width, height) != (crop[2] as i32, crop[3] as i32)
         {
             return Err("WINDOW_VIDEO_CHANGED".into());
         }
-        *used = Instant::now();
+        *used = now;
         Ok(binding.clone())
     }
 }
@@ -200,6 +223,9 @@ impl Workers {
             worker.cancel();
         }
         if let Ok(mut bindings) = self.sources.0.lock() {
+            for (binding, _, _) in bindings.values() {
+                binding.revoked.store(true, Ordering::Release);
+            }
             bindings.clear();
         }
     }
@@ -370,7 +396,7 @@ impl Capture {
         let life = self.life.as_ref().ok_or("WINDOW_NOT_TRACKED")?;
         life.check(hwnd)?;
         let (w, h, crop) = target.window.geometry()?;
-        let now = if binding.observe {
+        let now = if binding.observe && binding.origin.is_none() {
             target.refreshed(true)?
         } else {
             target.verify()?;
@@ -384,7 +410,7 @@ impl Capture {
                 return Err("WINDOW_VIDEO_REVOKED".into());
             }
             life.check(hwnd)?;
-            if binding.observe {
+            if binding.observe && binding.origin.is_none() {
                 now.verify_mode(true)
             } else {
                 now.verify()
@@ -438,6 +464,7 @@ mod tests {
                 life: None,
             };
             let b = Binding {
+                origin: None,
                 revoked: Arc::new(AtomicBool::new(false)),
                 target,
                 luid: 1,

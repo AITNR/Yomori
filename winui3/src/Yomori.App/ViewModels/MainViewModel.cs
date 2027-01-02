@@ -71,6 +71,8 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
     private readonly FileLogger _logger;
     private readonly RuntimeStatsManager _statsManager;
     private readonly AgentSessionManager _agentSessions;
+    // Legacy VM compatibility only. The current App does not construct this VM or own its MCP runtime.
+    private readonly YomoriMcpServer? _mcpServer;
     private readonly DispatcherQueue _dispatcher;
     private readonly UiDispatch _uiDispatch;
 
@@ -132,9 +134,11 @@ public sealed partial class MainViewModel : ObservableObject, IConfigSaveHost
 
     private int _runTaskErrorCount;
 
-    internal MainViewModel(bool initializationCompleted, Yomori.UseCases.Skydive.CodexSessionCoordinator skydive)
+    internal MainViewModel(bool initializationCompleted, Yomori.UseCases.Skydive.CodexSessionCoordinator skydive,
+        YomoriMcpServer? mcpServer = null)
     {
         CodexSessions = skydive;
+        _mcpServer = mcpServer;
         Runs = new RunSessionOwner(this);
         _agentPreflight = new(this);
         _calendar = new(_scheduler, CalendarPlans, Runs, this);

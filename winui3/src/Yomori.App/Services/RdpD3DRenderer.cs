@@ -156,14 +156,6 @@ namespace Yomori.Services
                    + $"staging_alloc={System.Threading.Interlocked.Read(ref s_stagingAllocs)} "
                    + $"frame_alloc={System.Threading.Interlocked.Read(ref s_frameTextureAllocs)}";
         }
-        [StructLayout(LayoutKind.Sequential)]
-        internal struct Win32SecurityAttributes
-        {
-            public uint nLength;
-            public IntPtr lpSecurityDescriptor;
-            public int bInheritHandle;
-        }
-
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool CloseHandle(IntPtr hObject);
@@ -174,7 +166,6 @@ namespace Yomori.Services
         private const int DxgiErrorDeviceHung = unchecked((int)0x887A0006);
         private const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
         private const int WaitTimeoutHr = 0x00000102;
-        private const uint DxgiSharedResourceReadWrite = 0x80000001u;
 
         public bool Initialized { get; private set; }
         public long AdapterLuid => _adapterLuid;
@@ -733,29 +724,8 @@ namespace Yomori.Services
             }
         }
 
-        internal static unsafe IntPtr CreateNamedTextureHandle(ID3D11Texture2D texture, string name, IntPtr descriptor, bool readOnly = false)
-        {
-            var iid = new Guid("30961379-4609-4a41-998e-54fe567ee0c1");
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(texture.NativePointer, ref iid, out var resource));
-            try
-            {
-                var createHandle = (delegate* unmanaged[Stdcall]<IntPtr, Win32SecurityAttributes*, uint, char*, IntPtr*, int>)(*(IntPtr**)resource)[13];
-                var security = new Win32SecurityAttributes
-                {
-                    nLength = (uint)sizeof(Win32SecurityAttributes),
-                    lpSecurityDescriptor = descriptor,
-                };
-                IntPtr handle = IntPtr.Zero;
-                fixed (char* namePtr = name)
-                {
-                    const uint dxgiSharedResourceRead = 0x80000000u;
-                    Marshal.ThrowExceptionForHR(createHandle(resource, &security, readOnly ? dxgiSharedResourceRead : DxgiSharedResourceReadWrite, namePtr, &handle));
-                }
-                if (handle == IntPtr.Zero) throw new InvalidOperationException("CreateSharedHandle returned a null handle");
-                return handle;
-            }
-            finally { Marshal.Release(resource); }
-        }
+        internal static IntPtr CreateNamedTextureHandle(ID3D11Texture2D texture, string name, IntPtr descriptor, bool readOnly = false) =>
+            SharedTextureHandle.CreateNamedTextureHandle(texture, name, descriptor, readOnly);
 
         /// <summary>释放跨会话共享纹理（断开连接或分辨率变更时调用，确保零显存残留）。</summary>
         public void ReleaseSharedTexture()

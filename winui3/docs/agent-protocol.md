@@ -1,5 +1,75 @@
 # Yomori 主控端与会话代理通讯协议 v1
 
+## 原版 WinUI 与配套后台
+
+Host 管道协议 `1.78`，配套 Rust 代理 `3.2.38`。管道版本来自 [Protocol.cs](../src/Yomori.Contracts/Protocol.cs)，代理发布版本来自 [Cargo.toml](../agent-rs/Cargo.toml)。两者分别控制本机工作区通信和代理配套关系。本文标题中的 v1 指主控端与会话代理的通信协议。桌面入口变更不改变会话代理协议。
+
+### 工作区本机管道
+
+- 桌面激活与管道命令分开处理。无参启动 `Yomori.exe` 打开或唤醒[原版 WinUI 主窗口](../../docs/yomori-host-workspace-guide.md)。单独的 `--legacy-ui` 只提示入口已合并，仍走同一主窗口。旧主控不会在接入失败时接管执行。
+- 旧托盘和通知可传 `--host-workspace <GUID>`，仅接受非空 N 或 D 格式。末尾可附 `--show-run <32位批次标识>`，要求非空 N 格式。单独传批次、混合其他桌面参数或格式错误时拒绝。`DesktopActivation` 只传定位意图。指定标识时先匹配已有绑定，只接入已运行的后台，再通过 `activity` 核对原批次和代次。过期定位不切换来源、不启动任务。
+- 数据检查由配套后台的 `--migration` 专用入口处理，`MigrationRequest` 和 `MigrationResult` 携带构建标识。`inspect` 生成来源预览，`match` 仅核对已有绑定。发现多个来源、未完成的切换或迁移冲突时，按原事务复核，不能借桌面参数创建或覆盖绑定。这个入口不属于业务管道的 `Command`。
+- 正常启动在确认绑定后先探测已有后台，持启动锁复查，确认不存在时才以 `--workspace` 和 `--tray` 启动配套进程。接入已有进程不会追加 `--allow-*` 权限。权限变更须在空闲时显式确认重启，再按新快照核对。接入超时或身份不明时保留离线状态。
+- 独立运行时，`server/Yomori.Host.exe --workspace <GUID>` 与 `client/Yomori.Control.exe <GUID> snapshot` 不需要启动前端。管道名按当前用户、Windows 会话、后台目录和工作区编号区分。双方在握手前核对对端进程路径、会话、用户及完整性级别。
+- 每条消息以四字节小端正整数标记 UTF-8 JSON 的字节数，上限 1 MiB。`Hello` 与 `Welcome` 的工作区、主次版本、构建标识必须一致，且后台必须支持客户端要求的能力。能力不匹配或版本不一致时拒绝业务请求。客户端还核对后台进程和非空代次。`Request` 绑定代次，`Reply` 必须匹配请求编号和后台代次。写入结果未知时按原操作查询，不能自动重发。
+
+#### 本次程序授权与长期计划授权
+
+[设置请求](../src/Yomori.Host/HostState.Settings.cs)核对配套桌面进程、后台代次、配置 `Version` 和日历 `Revision`。以下两个 `Target` 复用设置命令，不能互换票据。
+
+- `programs` 仅用于[本次启动](../src/Yomori.Host/HostState.ProgramApprovals.cs)。`settings-credential-prompt` 生成候选清单，`settings-credential` 确认执行范围和程序索引。确认后生成的单次启动清单有效期为 1 分钟，只有匹配票据的子进程可消费。先消费再复核目录、范围、版本和程序身份。`settings-usage` 返回本次已核实的清单标识。
+- `scheduled-plans` 用于[长期计划](../src/Yomori.Host/HostState.PlanApprovals.cs)。`settings-usage` 在 `ObjectId` 中返回 `PlanApprovalStatus`，`Saved` 与 `Active` 分别表示已保存和当前生效。`settings-credential-prompt` 传 `Enabled=true`，返回 `PlanApprovalOffer`。后台核对进程和启动时间。原窗口须在 3 分钟内用 `settings-credential` 提交 `Enabled=true`、一次票据 `Instance` 和 `Name` 中的 `PlanApprovalSelection`。所选时段的执行位置与程序集合须和所选通道标识、程序索引完全一致。`Enabled=false` 不带票据或选择，撤销全部长期授权并使未用的选择失效。丢失响应时重查状态，不自动重发。
+- 保存替换旧清单，本次不激活。正常启动仅在无本次票据且除工作区参数和可选 `--tray` 外无其他授权参数时尝试[恢复计划](../src/Yomori.Host/HostState.PlanRuntime.cs)。引导未完成、维护或阻断时不恢复。按实际生效的日历规则复核整组队列、目标及程序，只允许后台自动认领。认领前、持锁后及等待恢复时再次检查。手动或外部 `start` 不能借用此权限，撤销不停止已派发的任务。
+
+#### 首次引导和本机组件操作
+
+- [首次引导](../src/Yomori.App/ViewModels/HostPageModels.Wizard.cs)通过 `profile` 的 `Target=telemetry` 保存变更的隐私选择并读回。`channel-prompt` 申请 `ChannelAction.Kind=wizard-setup`，不带 `Channel`。同一配套桌面在 60 秒内以 `channel-apply` 提交一次票据 `Instance` 和新的 `Operation`。需要补充 INI 时，先核对原操作与系统版本，正文只随确认提交，不写入操作记录。
+- 受理后以原 `Operation` 作 `Instance`，通过 `wizard-status` 读 `ChannelDetails.Wizard` 或通过 `wizard-cancel` 请求取消。执行中连续 25 秒没有心跳即请求取消，已经完成的系统修改可能保留。[桌面完成确认](../src/Yomori.Host/HostState.Wizard.cs)要求同一进程、代次和版本，且检查结果为 `ready` 并在 10 分钟内。`complete-wizard` 使用新操作号，`Instance` 指向检查操作，`Enabled=true`，`Name` 必须匹配当前 `manual` 或 `automatic`。回读 `WizardPending=false` 后才算完成。配套 Control 只可用空 `Instance` 明确确认当前日历状态，不能代办系统配置或取得桌面检查回执。
+- [本机随包组件卸载](../src/Yomori.Host/HostState.RdpUninstall.cs)也走无通道的 `channel-prompt` 和 `channel-apply`，使用独立的 `rdp-uninstall` 动作。`Generation` 绑定系统远程桌面版本和安装编号。核验来源、空闲状态和一次确认，受理后的 `pending` 用 `operation` 查原操作。部分还原、结果未知和成功分别处理。
+
+#### 历史、异常与通知
+
+- [历史读取](../src/Yomori.App/ViewModels/HostPageModels.HistoryReader.cs)限定同一代次。`history` 按 `Offset`、`More` 读取批次，每页最多 50 条。前端按批次 `Target` 查询 `activity`、`script-lines` 和 `stats-page`，核对返回的 `ObjectId`。活动和日志按新到旧分页，游标变化时停止拼接。只有同批次追加的统计可跨序号续读。`legacy-stats` 单独分页读取迁移统计，`Loading=true` 时等待读取完成，旧统计行不能用于定位现行批次。
+- `findings` 仅查询已结束批次，绑定查看进程、批次和非空 `Lease`。分析阶段变化时不能混合分页，结束查看用 `release-findings` 释放。`shots` 和 `shot-part` 另需本次异常截图授权。`history-folder` 只返回经核实的当前工作区日志目录，不接受自选路径。
+- `notices` 读取通知。[通知变更](../src/Yomori.Host/HostState.History.cs)用 `read-notice` 和新操作号，单条 `Target` 为通知标识，省略 `Scope` 标已读，`remove` 删除。`read-all` 或 `clear` 以核对过的通知标识列表版本作 `Target`，列表变化须刷新后重选。
+
+#### 脚本适配与图标
+
+- [后台](../src/Yomori.Host/HostState.ScriptAdaptations.cs)负责检查、网络设置和持久缓存。两条命令均要求配套桌面进程身份仍匹配，且距最近一次 `Offset=0` 的 `snapshot` 不超过 45 秒。`adaptation-check` 只带当前配置 `Version`，并发检查复用正在执行的请求。未配置、维护、阻断或有未决操作等情况下不能启动。受理后按 `Snapshot.Adaptations` 核对进度和结果。新桌面接入或距上次自动检查满一天时才尝试自动检查，更新代理配置待核实时暂停同版本自动检查。
+- `adaptation-part` 只读取后台已验收的签名内容。`Target` 为 `library` 或 `icons`，`Name` 为载荷摘要，`Index` 为修订，`Offset` 按 [192 KiB](../src/Yomori.Contracts/ScriptAdaptations.cs) 对齐。`Reply.AdaptationPart` 返回对应分片。版本变化先重取快照。[前端](../src/Yomori.App/ViewModels/HostPageModels.ScriptAdaptations.cs)分别检查长度、分片、签名、摘要和修订，再更新内存中的适配库或图标。失败保留原内容，不接受任意文件路径。
+
+#### 自动退出和关机倒计时
+
+- [前端](../src/Yomori.App/ViewModels/HostSession.Countdown.cs)取得新快照且无草稿、未决操作时，才按 `ShutdownBatch` 或 `AutoExitBatch` 发送 `confirm-idle`，只带原批次 `Target`。[后台](../src/Yomori.Host/HostState.Shutdown.cs)逐一核对在线桌面进程、启动时间及批次。确认自该次快照起有效 2.5 秒，新快照使旧确认失效，重发不能续期。Control 和托盘不能替桌面确认。
+- 自动退出可在无前端时进行。自动关机另外要求已启用并授权本机执行和关机、本机参与且所有通道完成、配置不变，到期至少有一个在线配套界面且全部确认空闲。延迟 0 按 60 秒计。`cancel-auto-exit` 和 `cancel-shutdown` 分别以原批次 `Target` 取消对应倒计时。目标失效时重读快照。`cancel-shutdown` 不能撤回已提交的系统关机。停止 Host 另用 `shutdown`。关机请求未获确认不自动重试，重启不重放。
+
+### 前端重接和退出
+
+- [HostSession](../src/Yomori.App/ViewModels/HostSession.cs) 按后台代次、快照和游标更新页面。切换代次后丢弃旧回调。可记账的写入按原操作标识查询 `operation`，无响应不能推断未执行。`acknowledge-interruption` 记录人工核实，原结果仍为未知。结束维护另发 `resume`，不得自动重放任务或输入。
+- 仅退出界面不发送 `shutdown`。退出全部由 [HostSession.Shutdown](../src/Yomori.App/ViewModels/HostSession.Shutdown.cs) 核对当前代次和批次，先 `prepare-shutdown`，确认进入维护后再 `shutdown` 并核对进程退出。若结果不明，先查原后台和数据占用，不应立即启动其他版本。
+- 接入、状态恢复和回退仍需在同一候选包验证。字段和消息以 [Protocol.cs](../src/Yomori.Contracts/Protocol.cs) 为准，桌面激活参数不改变下文 Rust 代理帧格式。
+
+### 工作区脚本下载凭据
+
+`mirror-credential-prompt` 仅由配套 WinUI 前端申请。后台验证进程和启动时间，将一次确认绑定到该进程、配置版本及日历修订，60 秒内使用。`mirror-credential` 使用 `Instance` 提交本次确认。保存须显式开启 `Enabled` 并提供 `MirrorCredential`，清除须显式关闭并省略凭据。禁止在其他命令中携带该字段。凭据只供后台写入或清除当前工作区的 Windows 凭据管理器条目，不能写入操作记录、快照或诊断输出。结果不明时先核实状态，不自动重试。
+
+### 工作区窗口与桌面实时控制
+
+以下约束用于配套开发和测试，实际可用范围以工作区界面和单独验收结果为准。
+
+- 工作区 `yomori_skydive` 外部委派要求 MCP 写入及本机允许外部申请。`targets` 返回的 `channel`、`target`、`scope` 必须配套使用，`window` 与 `desktop` 不可互换。`tools/list` 与 `start` 按同一输入权限限制 `strategy`。未授予输入权限时仅接受 `auto`，本机确认后仅能观察。已获输入权限时，`auto` 由本机选择控制模式，`absolute` 与 `relative` 分别限定为绝对定位和相对移动。三种策略都允许本机选择仅观察或拒绝。外部委派禁止开麦。
+- 原 `sky-live-prepare` 和 `sky-live-open` 仅凭观察确认不授予输入。控制另需本机确认绝对或相对模式，对应 `confirm-live-absolute` 和 `confirm-live-relative`。外部委派不能替用户选择模式。窗口、桌面分别校验，不能互相替换。
+- `control.live` 每组使用新的 `Operation`，`Target` 为原审核编号的 N 格式。`Version`、`Instance`、`Lease`、`Binding`、`ViewerWindow` 和 `Channel` 应与开流时一致。`LiveControl` 传递命令、网格宽高、相对模式、帧序号和采样时刻。序号和时间仅用于核对新鲜度与顺序。后台从原审核与画面绑定取代理代次、显卡和窗口引用，不能由前端指定。
+- 普通选窗引用自签发起 30 秒有效。工作区前台窗口开流要求 Rust 代理 3.2.38 或更高版本。先通过 `window_input_capabilities` 探测 `sky-live-window-v1`，再用仍有效的选窗引用发起 `gpu_video_info` 观察请求。代理为本次获准的管道保留原窗口身份，期限取本次授权剩余时间。本机最长 300 秒，外部委派最长 120 秒。持续取帧或复核身份不会推迟截止时间，也不会续期或重新签发普通选窗引用。
+- 开流后通过 `sky_live_window_check_v1` 复核原窗口身份。代理检查采集和视频代次、前台窗口代次、原程序和窗口、显卡、客户区尺寸、期限及撤销状态。普通引用到期后可在授权期内继续核验原窗口。切换前台后再切回、窗口被替换、管道已释放或核验失败时，不能沿用原授权。私有绑定仅供该管道使用，不交给读者，也不授予输入权限。
+- 本机另行批准控制后，每组输入还须通过 `window_input_capabilities` 单独核对 `sky-bound-window-v1` 和 `sky-receipt-v2`。`gpu_v2_info` 使用 `sky-bound-window-v1` 和同一管道的原窗口身份证明取得独立输入源。缺少能力或身份不符时拒绝控制，不能退回普通选窗或观察通道。`LiveResult` 分别返回投递状态、已完成数量、释放结果、帧证据与原因码。投递回执不证明目标程序已采纳，未知状态不能据此重发。
+
+### 工作区未决输入核实
+
+`control.live` 的操作意图仅保留方法、操作编号、通道与画面实例。执行命令和帧内容不能进入恢复记录。投递或释放未确认时，按原操作编号查询。`manual-input`、`sky-navigation` 和 `control.live` 的未决记录均返回 `uncertain` 且阶段为 `input-recovery`。须独立核实远端键鼠释放和实际效果，不能用脚本进程退出作为证据，也不自动重放。
+
+先断开原工作区画面。输入仍在执行、原画面仍在，或实时控制的流及相关画面资源尚未释放时，后台拒绝确认。本机人工核实后复核后台代次和原未决操作编号，再用原 `Operation`、`Enabled=true` 调用 `acknowledge-interruption`。`acknowledged` 只记录人工核实，原结果仍未知。未决项处理结束后须另行 `resume` 才能退出维护。
+
 ## 远程单项交接（配套代理 3.2.31）
 
 验收预约与已冻结的交接分别判断。尚未生效的预约在断线或到期后丢弃；已受理的即时交接与停止并发时，仍须执行一次定向清理，不能仅凭存在票据跳过。每项离开监控时在发送门内撤销延迟回车，只有所有启动器已确认退出，工作进程才能独立满足交接条件。释放回执不明时，决策入口在申请写权前先按原连接、代次和原隔离记录核实空闲。

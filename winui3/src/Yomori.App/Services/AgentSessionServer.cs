@@ -329,7 +329,19 @@ public sealed partial class AgentSessionServer : IDisposable
                     {
                         case StatusFrame status:
                             status.SourceGeneration = session.Generation;
+                            // The worker and the pause handler both publish status. An older
+                            // running frame must not replace a receipt or a terminal result.
+                            if (session.ConditionalId == status.Id && session.ConditionalStatus is { } prior &&
+                                status is { Phase: "running", TerminalOutcome: "" } &&
+                                (!string.IsNullOrEmpty(prior.TerminalOutcome) ||
+                                 prior.PauseRevision is long confirmed && status.PauseRevision is long observed &&
+                                 (observed < confirmed || observed == confirmed && status.Paused != prior.Paused))) break;
                             session.LastStatus = status;
+                            if (session.ConditionalId != null && session.ConditionalId == status.Id &&
+                                string.IsNullOrEmpty(session.ConditionalStatus?.TerminalOutcome) &&
+                                string.Equals(status.AgentUser, _slug, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(status.Machine, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                                session.ConditionalStatus = status;
                             if (!string.IsNullOrEmpty(status.TerminalOutcome) &&
                                 session.RawArchive is { } statusArchive && statusArchive.Command == status.Id &&
                                 statusArchive.Generation == session.Generation)
@@ -348,6 +360,7 @@ public sealed partial class AgentSessionServer : IDisposable
                             }
                             break;
                         case LogFrame log:
+                            log.WorkspaceSource = session.Generation;
                             if (log.CaptureTail != 0) log.CaptureConnectionGeneration = session.Generation;
                             routed = _logs.Writer.TryWrite(log);
                             break;
@@ -355,6 +368,7 @@ public sealed partial class AgentSessionServer : IDisposable
                             routed = _stats.Writer.TryWrite(stats);
                             break;
                         case ShotFrame shot:
+                            shot.WorkspaceSource = session.Generation;
                             routed = _shots.Writer.TryWrite(shot);
                             break;
                         case McpReplyFrame reply:
@@ -367,6 +381,8 @@ public sealed partial class AgentSessionServer : IDisposable
                             break;
                         case AckFrame ack:
                             session.LastAck = ack;
+                            if (session.ConditionalId != null && session.ConditionalId == ack.Id)
+                                session.ConditionalAck ??= ack;
                             if (!ack.Ok && session.RawArchive is { } rejectedArchive &&
                                 rejectedArchive.Command == ack.Id && rejectedArchive.Generation == session.Generation)
                                 rejectedArchive.Close("command_rejected");
@@ -525,6 +541,21 @@ public sealed partial class AgentSessionServer : IDisposable
                     commandArchive = selected;
             }
         }
+        if (expectedGeneration != null)
+        {
+            lock (_gate)
+            {
+                if (!ReferenceEquals(_session, session) || !session.IsFresh || session.IsRetired)
+                {
+                    error = "目标代理连接已改变。";
+                    return false;
+                }
+                // Register before the write. A fast reply may arrive before Send returns.
+                session.ConditionalId = command.Id;
+                session.ConditionalAck = null;
+                session.ConditionalStatus = null;
+            }
+        }
         try { session.Send(command); }
         catch (Exception ex)
         {
@@ -610,14 +641,15 @@ public sealed partial class AgentSessionServer : IDisposable
         return SendStopTo(session, id, emergency, stopScriptOnly);
     }
 
-    internal bool SendConditionalStop(string generation, string id)
+    internal bool SendConditionalStop(string generation, string id, bool scriptOnly = false)
     {
         var session = _session;
         if (session is not { IsFresh: true, ConditionalQueueTerminal: true, Implementation: "rust" }) return false;
         // A reconnect may stop the original command only if the authenticated
         // Rust agent claims it in Hello. This is not evidence of cancellation.
         if (session.Generation != generation && session.ActiveCommandId != id) return false;
-        return SendStopTo(session, id, emergency: true);
+        if (scriptOnly && session.Generation != generation) return false;
+        return SendStopTo(session, id, emergency: !scriptOnly, stopScriptOnly: scriptOnly);
     }
 
     private bool SendStopTo(AgentSession session, string id, bool emergency, bool stopScriptOnly = false)
@@ -636,15 +668,30 @@ public sealed partial class AgentSessionServer : IDisposable
 
     public bool SupportsPause => _session is { IsFresh: true, SupportsPause: true };
 
-    public bool SendPause(string id, bool paused)
+    public bool SendPause(string id, bool paused) => WritePause(id, paused);
+
+    // Both gateways use the same frame writer. The workspace path pins the original
+    // connection and rechecks its command after waiting for the writer lock.
+    internal bool WritePause(string id, bool paused, string? generation = null, long? revision = null,
+        CancellationToken stop = default)
     {
         var session = _session;
-        if (session is not { IsFresh: true, SupportsPause: true })
+        if (session is not { IsFresh: true, SupportsPause: true } ||
+            (generation == null) != (revision == null) || generation != null && generation != session.Generation)
         {
             FailureLog.Write("agent-server.pause-unavailable", correlation: id);
             return false;
         }
-        try { session.Send(new SetPausedFrame { Id = id, Paused = paused }); }
+        bool Current()
+        {
+            if (generation == null) return true;
+            var (ack, status) = ReadConditionalResult(generation, id);
+            return revision is > 0 && ack is { Ok: true } && ack.Id == id &&
+                status is { Phase: "running", TerminalOutcome: "", Paused: bool previous } &&
+                previous != paused && status.Id == id && status.SourceGeneration == generation &&
+                status.PauseRevision == revision - 1 && ReferenceEquals(status, session.LastStatus);
+        }
+        try { session.Send(new SetPausedFrame { Id = id, Paused = paused, PauseRevision = revision }, stop, Current); }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException)
         {
             FailureLog.Write("agent-server.send-pause", ex, id);
@@ -692,9 +739,11 @@ public sealed partial class AgentSessionServer : IDisposable
         string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) &&
         AgentVersionInfo.IsAtLeast(session.Version, MinimumRelativeMouseVersion);
 
-    public bool SendRelativeMouse(int dx, int dy, int downMask = 0, int upMask = 0, int wheel = 0, bool releaseAll = false)
+    public bool SendRelativeMouse(int dx, int dy, int downMask = 0, int upMask = 0, int wheel = 0, bool releaseAll = false,
+        string? expectedGeneration = null)
     {
         if (_session is not { IsFresh: true } session ||
+            (expectedGeneration != null && session.Generation != expectedGeneration) ||
             !string.Equals(session.Implementation, "rust", StringComparison.OrdinalIgnoreCase) ||
             !AgentVersionInfo.IsAtLeast(session.Version, MinimumRelativeMouseVersion))
         {
@@ -777,6 +826,20 @@ public sealed partial class AgentSessionServer : IDisposable
         }
     }
 
+    // A newly started Rust agent has no cached status before its first command.
+    internal bool IsUnusedSession(string generation) => _session is { IsFresh: true } session &&
+        session.Generation == generation && session.LastStatus == null && session.LastAck == null &&
+        string.IsNullOrEmpty(session.ActiveCommandId) && string.IsNullOrEmpty(session.LastCommandId) &&
+        string.IsNullOrEmpty(session.LastPhase);
+
+    internal bool SupportsWorkspaceCleanup(string generation) =>
+        _session is { IsFresh: true, WorkspaceCleanupV1: true, Implementation: "rust" } peer &&
+        peer.Generation == generation && Version.TryParse(peer.Version, out var version) && version >= new Version(3, 2, 36);
+
+    internal bool SupportsWorkspaceReplay(string generation) =>
+        _session is { IsFresh: true, WorkspaceReplayV1: true, Implementation: "rust" } peer &&
+        peer.Generation == generation && Version.TryParse(peer.Version, out var version) && version >= new Version(3, 2, 35);
+
     internal bool SupportsConditionalTerminal => _session is { IsFresh: true, ConditionalQueueTerminal: true };
 
     internal AckFrame? ReadConditionalAck(string generation, string id)
@@ -785,6 +848,16 @@ public sealed partial class AgentSessionServer : IDisposable
         if (session is not { IsFresh: true, ConditionalQueueTerminal: true } || session.Generation != generation)
             return null;
         return session.LastAck is { } ack && ack.Id == id ? ack : null;
+    }
+
+    internal (AckFrame? Ack, StatusFrame? Status) ReadConditionalResult(string generation, string id)
+    {
+        lock (_gate)
+        {
+            if (_session is not { IsFresh: true, ConditionalQueueTerminal: true } session ||
+                session.Generation != generation || session.ConditionalId != id) return default;
+            return (session.ConditionalAck, session.ConditionalStatus);
+        }
     }
 
     internal string? CurrentGeneration => _session is { IsFresh: true } session ? session.Generation : null;
@@ -939,7 +1012,7 @@ public sealed partial class AgentSessionServer : IDisposable
                 // gate and reply registration until the read settles. Never deliver a revoked frame.
                 if (drainObservation)
                 {
-                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-desktop-v1" or "sky-monitor-v1" or "sky-monitor-v2" or "sky-monitor-v3" or "sky-window-v2") ||
+                    if (!(call.Op == "gpu_v2_png" || (call.Op == "gpu_v2_info" && call.Button is "observe" or "sky-window-v1" or "sky-bound-window-v1" or "sky-desktop-v1" or "sky-monitor-v1" or "sky-monitor-v2" or "sky-monitor-v3" or "sky-window-v2") ||
                         (call.Op == "gpu_video_info" && call.Button == "observe" && call.Text.Length == 32 &&
                          !string.IsNullOrEmpty(call.ProcessExe) && call.WindowInput == null && call.AfterInputSequence == null && validateReply != null) ||
                         (call.Op == "sky_window_check_v1" && call.Button == "probe" && call.ProcessExe?.Equals("WindowInputProbe.exe", StringComparison.OrdinalIgnoreCase) == true)))
@@ -1420,6 +1493,8 @@ public sealed partial class AgentSessionServer : IDisposable
             ActiveCommandId = hello.ActiveCommandId;
             LastPhase = hello.LastPhase;
             SupportsPause = hello.SupportsPause;
+            WorkspaceReplayV1 = hello.WorkspaceReplayV1;
+            WorkspaceCleanupV1 = hello.WorkspaceCleanupV1;
             ConditionalQueueTerminal = hello.ConditionalQueueTerminal;
             RawLogV1 = hello.RawLogV1;
         }
@@ -1429,6 +1504,12 @@ public sealed partial class AgentSessionServer : IDisposable
         public string Generation { get; } = Guid.NewGuid().ToString("N");
         public int WindowsSession { get; }
         public SemaphoreSlim WindowCaptureGate { get; } = new(1, 1);
+        // Access under _gate. Keep at most one workspace command per connection.
+        public string? ConditionalId;
+        public AckFrame? ConditionalAck;
+        public StatusFrame? ConditionalStatus;
+        public bool WorkspaceReplayV1 { get; }
+        public bool WorkspaceCleanupV1 { get; }
         public bool ConditionalQueueTerminal { get; }
         public bool RawLogV1 { get; }
         public RawLogArchivePump? RawArchive { get; set; }
@@ -1473,12 +1554,12 @@ public sealed partial class AgentSessionServer : IDisposable
         public void Touch() => Volatile.Write(ref _lastMessageAt, Stopwatch.GetTimestamp());
         public void Retire() => Volatile.Write(ref _retired, 1);
 
-        public void Send(AgentFrame frame, CancellationToken cancellation = default)
+        public void Send(AgentFrame frame, CancellationToken cancellation = default, Func<bool>? current = null)
         {
             _writer.Write(frame, beforeWrite: () =>
             {
                 cancellation.ThrowIfCancellationRequested();
-                if (IsRetired) throw new SessionRetiredException();
+                if (IsRetired || current?.Invoke() == false) throw new SessionRetiredException();
             });
         }
 

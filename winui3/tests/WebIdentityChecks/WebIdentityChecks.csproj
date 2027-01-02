@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Yomori.WebBridge/Yomori.WebBridge.csproj" />
+    <Compile Include="../../src/Yomori.Web/BridgeClient.cs" Link="BridgeClient.cs" />
+  </ItemGroup>
+  <!-- Two copies of this test executable in the real sibling directory layout.
+       Neither the HTTP host nor the desktop application is started. -->
+  <Target Name="StageIdentityFixtures" AfterTargets="Build">
+    <PropertyGroup>
+      <Fixture>$(TargetDir)identity fixture/</Fixture>
+    </PropertyGroup>
+    <ItemGroup>
+      <FixtureFiles Include="$(TargetDir)*.dll;$(TargetDir)WebIdentityChecks.*.json" />
+    </ItemGroup>
+    <MakeDir Directories="$(Fixture)server" />
+    <Copy SourceFiles="@(FixtureFiles)" DestinationFolder="$(Fixture)web/" />
+    <Copy SourceFiles="@(FixtureFiles)" DestinationFolder="$(Fixture)webbridge/" />
+    <Copy SourceFiles="$(TargetDir)WebIdentityChecks.exe" DestinationFiles="$(Fixture)web/Yomori.Web.exe" />
+    <Copy SourceFiles="$(TargetDir)WebIdentityChecks.exe" DestinationFiles="$(Fixture)webbridge/Yomori.WebBridge.exe" />
+  </Target>
+</Project>

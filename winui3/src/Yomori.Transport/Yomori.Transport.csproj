@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Yomori.Contracts/Yomori.Contracts.csproj" />
+    <InternalsVisibleTo Include="WebIdentityChecks" />
+    <InternalsVisibleTo Include="WebWindowBrowserChecks" />
+  </ItemGroup>
+</Project>

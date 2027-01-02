@@ -229,7 +229,7 @@ internal sealed class RdpFullScreenCoordinator : IDisposable
                 s_active = null;
             }
 
-            var current = App.RemoteChannel.GetSurfaceClient(client.DiagnosticChannelId);
+            var current = _host.CurrentClient;
             var canRestoreHost = windowWasCurrent && _host.IsLoaded && ReferenceEquals(current, client) &&
                                  (client.State is RdpClientState.Connected or RdpClientState.Connecting);
             if (canRestoreHost)

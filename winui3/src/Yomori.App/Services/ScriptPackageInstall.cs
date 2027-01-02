@@ -4,7 +4,7 @@ using Package = Yomori.Services.ScriptPackageService.Package;
 
 namespace Yomori.Services;
 
-// The input archive and the destination are local to this worker, never caller-supplied paths.
+// New installs use only the managed root. An existing installation must be rechecked by the Host before replacement.
 internal static class ScriptPackageInstall
 {
     internal static string InstallerKey(LaunchProject project, Package package) =>
@@ -13,12 +13,12 @@ internal static class ScriptPackageInstall
     internal static async Task<string> StageAsync(LaunchPresetLibrary library, LaunchProject project,
         string root, Package package, string? installed, string? hash,
         Func<string, Task<bool>> download, Func<Task<bool>> stillValid, CancellationToken token,
-        string? correlation = null, bool inferPackageName = false)
+        string? correlation = null, bool inferPackageName = false, Func<string, bool>? recheckInstalled = null)
     {
         var folder = ScriptSetup.Folder(root, project);
         if (!ScriptSetup.LocalPath(folder) || (installed is null && Directory.Exists(folder))) return "stale";
         if (installed is not null && (!ScriptSetup.LocalPath(installed) || !File.Exists(installed) ||
-            !installed.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))) return "stale";
+            !(recheckInstalled?.Invoke(installed) ?? installed.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))) return "stale";
         var stage = Path.Combine(root, ".staging-" + Guid.NewGuid().ToString("N"));
         var keep = false;
         Directory.CreateDirectory(stage);
@@ -69,6 +69,21 @@ internal static class ScriptPackageInstall
             {
                 if (!entries.Any(p => Path.GetFileName(p).Equals(Path.GetFileName(installed), StringComparison.OrdinalIgnoreCase)
                     && ScriptPackageService.IsWindowsExecutable(p))) return "incompatible_package";
+                if (recheckInstalled != null)
+                {
+                    // A nested entry in an archive must not widen the confirmed installation directory.
+                    var archiveRoot = ScriptPackageService.UpdateArchiveRoot(extracted, token);
+                    var allowed = installed.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+                        ? folder : Path.GetDirectoryName(installed)!;
+                    var roots = Directory.EnumerateFiles(archiveRoot, "*", SearchOption.AllDirectories)
+                        .Where(p => string.Equals(Path.GetFileName(p), Path.GetFileName(installed), StringComparison.OrdinalIgnoreCase))
+                        .Select(p => Path.GetRelativePath(archiveRoot, p))
+                        .Where(p => installed.EndsWith(Path.DirectorySeparatorChar + p, StringComparison.OrdinalIgnoreCase))
+                        .Select(p => Path.TrimEndingDirectorySeparator(installed[..^p.Length])).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    if (roots.Count != 1 || !(string.Equals(roots[0], allowed, StringComparison.OrdinalIgnoreCase) ||
+                        roots[0].StartsWith(allowed + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) ||
+                        !recheckInstalled(installed)) return "stale";
+                }
                 ScriptPackageService.ApplyArchiveUpdate(project, package, extracted, installed, stage, token, correlation);
                 return "updated";
             }

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Yomori.Client/Yomori.Client.csproj" />
+    <ProjectReference Include="../Yomori.Contracts/Yomori.Contracts.csproj" />
+  </ItemGroup>
+</Project>

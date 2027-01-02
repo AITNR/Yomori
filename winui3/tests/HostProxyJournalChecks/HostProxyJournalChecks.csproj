@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <UseAppHost>true</UseAppHost>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Closed source list. No Host startup, app settings store or Windows credential provider. -->
+    <Compile Include="Program.cs" />
+    <Compile Include="Sandbox.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/ProxyFileReplacement.cs" Link="Production/ProxyFileReplacement.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/Workspace.cs" Link="Production/Workspace.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/ProxySettingsJournal.cs" Link="Production/ProxySettingsJournal.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceConfiguration.Proxy.cs" Link="Production/WorkspaceConfiguration.Proxy.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceConfiguration.ProxyRecovery.cs" Link="Production/WorkspaceConfiguration.ProxyRecovery.cs" />
+    <Compile Include="../../src/Yomori.Infrastructure.Windows/WorkspaceConfiguration.ProxyIsolation.cs" Link="Production/WorkspaceConfiguration.ProxyIsolation.cs" />
+    <Compile Include="../../src/Yomori.App/Services/LegacyQueueSource.cs" Link="Production/LegacyQueueSource.cs" />
+    <Compile Include="../../src/Yomori.App/Models/Enums.cs" Link="Production/Enums.cs" />
+    <Compile Include="../../src/Yomori.App/Models/TaskTypeModels.cs" Link="Production/TaskTypeModels.cs" />
+    <Compile Include="../../src/Yomori.Contracts/UiPreferences.cs" Link="Production/UiPreferences.cs" />
+  </ItemGroup>
+</Project>

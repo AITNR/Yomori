@@ -188,6 +188,8 @@ pub struct SubtaskSpec {
     #[serde(default)]
     pub profile_path: String,
     #[serde(default)]
+    pub workspace_replay_digest: Option<String>,
+    #[serde(default)]
     pub script_path: String,
     #[serde(default)]
     pub args: String,
@@ -239,6 +241,12 @@ pub struct TaskSpec {
     pub wait_mode: String,
     #[serde(default)]
     pub wait_process_name: String,
+    #[serde(default)]
+    pub workspace_monitor_keyword: Option<String>,
+    #[serde(default)]
+    pub workspace_monitor_path: Option<String>,
+    #[serde(default)]
+    pub workspace_cleanup_path: Option<String>,
     #[serde(default)]
     pub window_process_keyword: Option<String>,
     #[serde(default)]

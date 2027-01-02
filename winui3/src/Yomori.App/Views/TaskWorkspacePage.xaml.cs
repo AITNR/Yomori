@@ -38,7 +38,8 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     internal static bool Supports(string tag) => tag is LibraryTag;
     internal TaskConfig? Draft => _library?.Draft;
-    internal bool HeaderStartAvailable => IsLoaded && _ready && !_busy && !_form.LibraryBusy;
+    internal bool CanEditLibrary => _ready && VM.CanEdit && VM.IsCurrentEditor(_library);
+    internal bool HeaderStartAvailable => IsLoaded && CanEditLibrary && !_busy && !_savingLibrary && !_form.LibraryBusy;
     // An open editor is a navigation guard, not necessarily a dirty draft after saving.
     internal bool HeaderDraftSaved => HeaderStartAvailable && !_calendar.IsDirty && !_library.IsNew &&
         !_library.IsDirty && !_form.PendingLibraryInput;
@@ -54,6 +55,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
             _form.SetLibraryActive(true);
             VM.SessionsChanged -= OnSessionsChanged;
             VM.SessionsChanged += OnSessionsChanged;
+            OnSessionsChanged(this, EventArgs.Empty);
         };
         Unloaded += (_, _) =>
         {
@@ -61,7 +63,17 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
             _workspaceMotion.Stop();
             VM.SessionsChanged -= OnSessionsChanged;
             _form.SetLibraryActive(false);
+            VM.TrackTaskDraft("library", false);
         };
+    }
+
+    private bool LibraryDraft => _calendar.IsDirty || _library.IsNew || _library.IsDirty ||
+        _form.PendingLibraryInput || _form.EditingLibraryGroup;
+
+    internal void TrackDraft()
+    {
+        VM.TrackTaskDraft("library", IsLoaded && _ready && LibraryDraft);
+        if (_ready && _page == LibraryTag) UpdateLibraryActions();
     }
 
     private bool _refreshPending;
@@ -75,6 +87,12 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
             {
                 if (generation == _loadGeneration && IsLoaded) OnSessionsChanged(sender, args);
             });
+            return;
+        }
+        if (!_ready && IsLoaded && VM.CalendarReady && !_busy) { LoadWorkspace(); return; }
+        if (_ready && IsLoaded && _page == LibraryTag)
+        {
+            RefreshLibrarySession();
             return;
         }
         if (_refreshPending || !_ready || !IsLoaded || !IsToday || _busy || _drag != null || _calendar.IsDirty) return;
@@ -107,20 +125,32 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     {
         try
         {
-            _calendar = VM.CreateCalendarEditor();
-            _library = VM.CreateTaskLibrary();
+            var calendar = VM.CreateCalendarEditor();
+            var library = VM.CreateTaskLibrary();
+            if (_library?.SelectedId is { } selected && library.Document.Library.Any(t => t.Id == selected))
+                library.Select(selected);
+            if (_form.EditingLibraryGroup) _form.CloseLibraryGroup();
+            _calendar = calendar;
+            _library = library;
+            _form.LibraryEnvironment = "";
             SelectFirst();
             _showList = Draft is null;
             _ready = true;
+            TrackDraft();
             Notice.IsOpen = false;
             RenderPage();
         }
         catch (Exception ex)
         {
             FailureLog.Write("task-workspace.load", ex);
+            if (_ready) { Report(ex); return; }
             _ready = false;
             Actions.Children.Clear();
-            Actions.Children.Add(Command("重新读取", LoadWorkspace));
+            Actions.Children.Add(ActionButton("重新读取", async () =>
+            {
+                await VM.ReloadCalendarAsync();
+                if (IsLoaded) LoadWorkspace();
+            }, "↺"));
             LibraryArea.Visibility = CalendarArea.Visibility = Visibility.Collapsed;
             Report(ex);
         }
@@ -136,11 +166,12 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     {
         if (!_ready) { _page = tag; LoadWorkspace(); return true; }
         if (_page == tag) return true;
-        if (_busy || _form.LibraryBusy) return false;
+        if (_busy || _savingLibrary || _form.LibraryBusy) return false;
+        if (!_ready) return true;
         if (_page == LibraryTag && !await LeaveLibraryAsync()) return false;
         if (tag == LibraryTag)
         {
-            _library.Reload();
+            _library = VM.CreateTaskLibrary();
             _form.LibraryEnvironment = "";
             if (_openId != null) _library.Select(_openId);
             _openId = null;
@@ -150,7 +181,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         else
         {
             if (_calendar.IsDirty) _calendar.RefreshLibrary();
-            else _calendar.Reload();
+            else _calendar = VM.CreateCalendarEditor();
             if (tag == DateTag && !_retainLocation) _date = Today;
             if (!_retainLocation) _slotIndex = 0;
             _retainLocation = false;
@@ -180,6 +211,7 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
         EnvironmentMenu.Visibility = Show(_page == LibraryTag);
         LibraryArea.Visibility = Show(_page == LibraryTag);
         CalendarArea.Visibility = Show(_page != LibraryTag);
+        TrackDraft();
         if (_page == LibraryTag) RenderLibrary();
         else RenderCalendar();
     }
@@ -191,25 +223,26 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
     }
 
     bool ITaskDraftPage.HasScriptSettingsDraft => _ready &&
-        (_busy || _calendar.IsDirty || _form.LibraryBusy || _form.EditingLibraryGroup ||
-            _library.IsNew || _library.IsDirty || _form.PendingLibraryInput);
+        (_busy || _savingLibrary || _form.LibraryBusy || LibraryDraft);
 
     async Task<bool> ITaskDraftPage.SaveScriptSettingsDraftAsync()
     {
-        if (_busy || _form.LibraryBusy) return false;
+        if (_busy || _savingLibrary || _form.LibraryBusy) return false;
+        if (!_ready) return true;
         if (_page == LibraryTag && Draft != null && !await SaveLibraryAsync()) return false;
         return !_calendar.IsDirty || await SaveCalendarAsync();
     }
 
     async Task<bool> ITaskDraftPage.TryLeaveScriptSettingsAsync()
     {
-        if (_busy || _form.LibraryBusy) return false;
+        if (_busy || _savingLibrary || _form.LibraryBusy) return false;
+        if (!_ready) return true;
         if (_page == LibraryTag && !await LeaveLibraryAsync()) return false;
         if (!_calendar.IsDirty) return true;
         var result = await DialogHelper.ShowMessageAsync("保存排期修改？", "所有尚未保存的日期规则将一起处理。", "继续编辑", "保存", "放弃");
         if (result == ContentDialogResult.Primary) return await SaveCalendarAsync();
         if (result != ContentDialogResult.Secondary) return false;
-        _calendar.Reload();
+        _calendar = VM.CreateCalendarEditor();
         RenderPage();
         return true;
     }
@@ -228,7 +261,13 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
                 else await SaveCalendarAsync();
             });
         }
-        else if (e.Key == VirtualKey.Z && _page != LibraryTag && FocusManager.GetFocusedElement(XamlRoot) is not TextBox)
+        else if (e.Key == VirtualKey.Z && _page == LibraryTag && !_form.EditingLibraryGroup &&
+            FocusManager.GetFocusedElement(XamlRoot) is not (TextBox or RichEditBox or PasswordBox))
+        {
+            e.Handled = true;
+            _ = RunAsync(UndoSavedAsync);
+        }
+        else if (e.Key == VirtualKey.Z && _page != LibraryTag && FocusManager.GetFocusedElement(XamlRoot) is not (TextBox or RichEditBox or PasswordBox))
         {
             e.Handled = true;
             _ = RunAsync(() => { Undo(); return Task.CompletedTask; });
@@ -237,11 +276,16 @@ public sealed partial class TaskWorkspacePage : Page, ITaskDraftPage
 
     private async Task RunAsync(Func<Task> action)
     {
-        if (_busy) return;
+        if (_busy || _savingLibrary || !IsLoaded) return;
         _busy = true;
         try { await action(); }
         catch (Exception ex) { FailureLog.Write("task-workspace.action", ex); Report(ex); }
-        finally { _busy = false; }
+        finally
+        {
+            _busy = false;
+            if (IsLoaded && _ready && _page == LibraryTag) RefreshLibrarySession();
+            if (IsLoaded) TrackDraft();
+        }
     }
 
     private void Report(Exception ex)

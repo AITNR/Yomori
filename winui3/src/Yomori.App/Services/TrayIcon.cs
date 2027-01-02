@@ -26,13 +26,14 @@ namespace Yomori.Services;
 /// </summary>
 public sealed class TrayIcon : IDisposable
 {
-    private const uint TrayIconId = 1;
+    private uint _trayIconId = 1;
 
     private const int CommandShow = 1;
     private const int CommandStartStop = 2;
     private const int CommandCloseBehavior = 3;
     private const int CommandExit = 4;
     private const int CommandStopSkydive = 5, SkyHotkey = 0x534b;
+    private const int CommandWorkspaceStatus = 6, CommandStopBatch = 7, CommandReviewToday = 8;
     private bool _skydive, _skyKey;
     internal event EventHandler? StopSkydiveRequested;
     internal bool SetSkydive(bool active)
@@ -77,6 +78,32 @@ public sealed class TrayIcon : IDisposable
 
     /// <summary>菜单是否正开着（<c>TrackPopupMenu</c> 模态期间 WndProc 会重入）。</summary>
     private bool _menuOpen;
+
+    internal bool WorkspaceMenu { get; init; }
+    internal Func<(string Status, Action? Stop)>? WorkspaceControls { get; init; }
+    internal Func<Action?>? WorkspaceStartReview { get; init; }
+    internal event Action<bool>? BalloonClosed;
+    // Balloon callbacks only identify the tray icon. Retire it before reusing this
+    // window for another batch after a lost callback. A late click keeps the old ID.
+    internal bool RetireWorkspaceBalloon()
+    {
+        if (!WorkspaceMenu || !_installed || _disposed) return false;
+        var data = NewData();
+        if (!TrayNative.Shell_NotifyIconW(TrayNative.NIM_DELETE, ref data)) return false;
+        _installed = false;
+        _trayIconId++;
+        return TryInstall();
+    }
+    internal bool NotifyWorkspace(string title, string message)
+    {
+        if (!WorkspaceMenu || !_installed || title.Length >= 64 || message.Length >= 256) return false;
+        var data = NewData();
+        data.uFlags = 0x10; // NIF_INFO
+        data.dwInfoFlags = 1; // NIIF_INFO
+        data.szInfoTitle = title;
+        data.szInfo = message;
+        return TrayNative.Shell_NotifyIconW(TrayNative.NIM_MODIFY, ref data);
+    }
 
     public TrayIcon(string iconPath)
     {
@@ -346,7 +373,7 @@ public sealed class TrayIcon : IDisposable
     {
         cbSize = Marshal.SizeOf<TrayNative.NOTIFYICONDATAW>(),
         hWnd = _hwnd,
-        uID = TrayIconId,
+        uID = _trayIconId,
         uCallbackMessage = TrayNative.TrayCallbackMessage,
         hIcon = _hIcon,
         szTip = _tip,
@@ -379,7 +406,9 @@ public sealed class TrayIcon : IDisposable
             if (_taskbarCreatedMessage != 0 && msg == _taskbarCreatedMessage)
             {
                 // explorer 重启：旧图标已随通知区域消失，重新挂一次
+                if (WorkspaceMenu) _trayIconId++;
                 _installed = AddIcon("tray.readd-icon");
+                if (WorkspaceMenu) BalloonClosed?.Invoke(false);
                 if (!_installed) RegistrationLost?.Invoke(this, EventArgs.Empty);
 
                 return IntPtr.Zero;
@@ -392,9 +421,16 @@ public sealed class TrayIcon : IDisposable
                     return IntPtr.Zero;
                 case TrayNative.TrayCallbackMessage:
                 {
+                    if (WorkspaceMenu && unchecked((uint)wParam.ToInt64()) != _trayIconId) return IntPtr.Zero;
                     // 未启用 NOTIFYICON_VERSION_4，lParam 低 16 位就是鼠标消息
                     var mouseMessage = (uint)(lParam.ToInt64() & 0xFFFF);
 
+                    // NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK
+                    if (WorkspaceMenu && mouseMessage is 0x403 or 0x404 or 0x405)
+                    {
+                        BalloonClosed?.Invoke(mouseMessage == 0x405);
+                        return IntPtr.Zero;
+                    }
                     if (mouseMessage is TrayNative.WM_LBUTTONUP or TrayNative.WM_LBUTTONDBLCLK)
                     {
                         ShowRequested?.Invoke(this, EventArgs.Empty);
@@ -458,10 +494,25 @@ public sealed class TrayIcon : IDisposable
             AppendMenuItem(menu, CommandShow, "显示主界面", enabled: true);
             AppendSeparator(menu);
             if (_skydive) AppendMenuItem(menu, CommandStopSkydive, _skyKey ? "停止 Skydive  F8" : "停止 Skydive（后台 F8 不可用）", enabled: true);
-            AppendMenuItem(menu, CommandStartStop, _startStopLabel, enabled: true);
-            AppendMenuItem(menu, CommandCloseBehavior, "关闭行为设置…", enabled: true);
-            AppendSeparator(menu);
-            AppendMenuItem(menu, CommandExit, "退出", enabled: true);
+            var iconId = _trayIconId;
+            Action? stopBatch = null, reviewToday = null;
+            if (WorkspaceMenu)
+            {
+                var controls = WorkspaceControls?.Invoke();
+                stopBatch = controls?.Stop;
+                if (stopBatch == null) reviewToday = WorkspaceStartReview?.Invoke();
+                AppendMenuItem(menu, CommandWorkspaceStatus, controls?.Status ?? "无法读取批次状态", enabled: false);
+                AppendMenuItem(menu, CommandReviewToday, "开始执行…（在主窗口确认）", enabled: reviewToday != null);
+                AppendMenuItem(menu, CommandStopBatch, "紧急停止当前批次（全部通道）", enabled: stopBatch != null);
+                AppendSeparator(menu);
+            }
+            else
+            {
+                AppendMenuItem(menu, CommandStartStop, _startStopLabel, enabled: true);
+                AppendMenuItem(menu, CommandCloseBehavior, "关闭行为设置…", enabled: true);
+                AppendSeparator(menu);
+            }
+            AppendMenuItem(menu, CommandExit, WorkspaceMenu ? "退出后台（仅空闲时）" : "退出", enabled: true);
 
             if (!TrayNative.GetCursorPos(out var point))
             {
@@ -497,10 +548,16 @@ public sealed class TrayIcon : IDisposable
                 case CommandStopSkydive when _skydive:
                     StopSkydiveRequested?.Invoke(this, EventArgs.Empty);
                     break;
-                case CommandStartStop:
+                case CommandReviewToday when WorkspaceMenu && _installed && !_disposed && _trayIconId == iconId:
+                    reviewToday?.Invoke();
+                    break;
+                case CommandStopBatch when WorkspaceMenu && _installed && !_disposed && _trayIconId == iconId:
+                    stopBatch?.Invoke();
+                    break;
+                case CommandStartStop when !WorkspaceMenu:
                     StartStopRequested?.Invoke(this, EventArgs.Empty);
                     break;
-                case CommandCloseBehavior:
+                case CommandCloseBehavior when !WorkspaceMenu:
                     CloseBehaviorRequested?.Invoke(this, EventArgs.Empty);
                     break;
                 case CommandExit:

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Compile against the same WinUI projection as the app without starting a XAML runtime. -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" IncludeAssets="compile" />
+    <Compile Include="../../src/Yomori.App/Views/WorkspaceSkyConsole*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../../src/Yomori.App/Services/SkydiveVoice.cs" Link="SkydiveVoice.cs" />
+  </ItemGroup>
+</Project>

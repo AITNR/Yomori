@@ -4,20 +4,20 @@ namespace Yomori.Services;
 
 // One owner per live segment. Only a published frame strictly newer than the agent's
 // QPC fence is evidence. Never request a second PNG for a supervised gesture.
-internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check, bool localHeader)
+internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy policy, Action check, bool localHeader) : ISkyLiveControl
 {
     private const int ExternalLimit = 60;
-    internal bool AtLimit => !localHeader && Confirmed >= ExternalLimit;
+    public bool AtLimit => !localHeader && Confirmed >= ExternalLimit;
     private readonly InputModeResolver _mode = new(policy, localHeader);
     private readonly SkySampleGate _sampling = new();
-    internal Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
-    internal string? SampleBlock => _session?.Current != true ? "session" : _uncertain ? "pending" :
+    public Task<SkySampleGate.Lease> ReadAsync(CancellationToken token) => _sampling.ReadAsync(token);
+    public string? SampleBlock => _session?.Current != true ? "session" : _uncertain ? "pending" :
         _held != 0 ? "held" : _crossing && !_transition.Ready ? "transition" : _reserved ? "reserved" :
         FreeRdpChannelInput.HasPending ? "other-input" : null;
-    internal bool CanSample => SampleBlock == null;
-    internal SkyZeroRead? InFlight { get; private set; }
+    public bool CanSample => SampleBlock == null;
+    public SkyZeroRead? InFlight { get; private set; }
     private long _zeroAt;
-    internal bool NeedsRefresh => _zeroAt != 0;
+    public bool NeedsRefresh => _zeroAt != 0;
     private UnifiedInputSession? _session;
     private long _sentAt, _since, _targetSince, _epoch, _ticks, _floor;
     private string? _binding;
@@ -27,11 +27,11 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     private bool _uncertain, _releasing;
     private bool _crossing;
     private readonly SkyDesktopTransition _transition = new();
-    internal bool ReleaseOnChange { get; private set; }
-    internal bool AwaitingDestination { get; private set; }
+    public bool ReleaseOnChange { get; private set; }
+    public bool AwaitingDestination { get; private set; }
     private long _switchUntil;
-    internal bool AwaitingReleasedFrame => SkySampleGate.Released(_reserved, _uncertain, _held, _floor) && _ticks <= _floor;
-    internal bool ObserveOnly => slot.DesktopControl && _binding == "monitor-only" || localHeader && _binding == "window-only";
+    public bool AwaitingReleasedFrame => SkySampleGate.Released(_reserved, _uncertain, _held, _floor) && _ticks <= _floor;
+    public bool ObserveOnly => slot.DesktopControl && _binding == "monitor-only" || localHeader && _binding == "window-only";
     private CodexFailure InputFailure(CodexIssue issue)
     {
         FailureLog.Write("sky.input-failure", correlation: _session?.LastRequest, code: (int)issue, localOnly: true, level: FailureLog.Level.Warning);
@@ -45,13 +45,13 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         }, issue);
     }
     private TaskCompletionSource _published = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal int Confirmed { get; private set; }
+    public int Confirmed { get; private set; }
     private int _writes;
-    internal int Writes => Volatile.Read(ref _writes);
-    internal int Reports { get; private set; }
-    internal int Dispatched { get; private set; }
-    internal int ReleasedReports { get; private set; }
-    internal SkyStageTimings? Timings { get; set; }
+    public int Writes => Volatile.Read(ref _writes);
+    public int Reports { get; private set; }
+    public int Dispatched { get; private set; }
+    public int ReleasedReports { get; private set; }
+    public SkyStageTimings? Timings { get; set; }
     private AgentWriteProgress TrackWrite(SkySampleGate.Lease turn)
     {
         long queued = SkyStageTimings.Start(), started = 0;
@@ -75,20 +75,20 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     internal bool Resumable => !_uncertain && !_reserved && _held == 0 && !AtLimit;
     internal string Strategy => policy.Strategy;
     internal void Reset() { _mode.Reset(); _sentAt = _since = _targetSince = _floor = _ticks = 0; _binding = null; }
-    internal void EndRound()
+    public void EndRound()
     {
         if (_reserved || _uncertain || _held != 0) throw InputFailure(CodexIssue.InputUnconfirmed);
         // A normal task boundary does not replace the live capture or pointer mode.
         Confirmed = 0;
     }
-    internal async Task OpenAsync(CancellationToken ct)
+    public async Task OpenAsync(CancellationToken ct)
     {
         var t = slot.Window.Target;
         _session = new(t.Server, t.Generation, t.Epoch, slot.DesktopControl ? "sky-monitor" : slot.Window.Scope == SkyScope.SessionDesktop ? "sky-desktop" : "sky", slot.ControlSource, ct) { LocalConsole = localHeader };
         if (!await _session.OpenAsync()) throw new CodexFailure("请更新配套代理并重新连接，或等待当前控制者释放。", CodexIssue.Target);
         _writes = Reports = Dispatched = ReleasedReports = 0;
     }
-    internal async Task CloseAsync()
+    public async Task CloseAsync()
     {
         if (_session == null) return;
         var session = _session; _session = null;
@@ -102,7 +102,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_marker != null && !FreeRdpChannelInput.CompleteMarker(_marker, _session?.LastRequest)) throw InputFailure(CodexIssue.InputUnconfirmed);
         _marker = null;
     }
-    internal void NoFrame()
+    public void NoFrame()
     {
         // Never reset _floor/_ticks, complete the marker or wake an evidence waiter on idle.
         _mode.Reset();
@@ -121,7 +121,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         if (_reserved || _uncertain || _held != 0 || FreeRdpChannelInput.HasPending)
             throw SkyFramePolicy.Failure(CodexIssue.InputEvidence);
     }
-    internal void Sent(int width, int height)
+    public void Sent(int width, int height)
     {
         if (_session?.Current != true) throw new CodexFailure("输入会话已失效或按住超时，已停止。", CodexIssue.Target);
         if (localHeader && (_binding != slot.ConfirmedBinding || slot.ForegroundChanged))
@@ -186,7 +186,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         }
         if (_held == 0) Complete();
     }
-    internal async Task ReleaseAsync(CancellationToken ct)
+    public async Task ReleaseAsync(CancellationToken ct)
     {
         ReleaseOnChange = false;
         if (_held == 0) return;
@@ -208,7 +208,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
     }
     // The receipt for the original click has already been sent. Waiting here
     // cannot lose that receipt or cause the command pump to take it twice.
-    internal async Task AwaitDestinationAsync(CancellationToken ct)
+    public async Task AwaitDestinationAsync(CancellationToken ct)
     {
         if (!AwaitingDestination || !_crossing || _reserved || _uncertain || _held != 0)
             throw InputFailure(CodexIssue.InputTarget);
@@ -224,7 +224,7 @@ internal sealed class BoundControlExecutor(WindowGpuCapture slot, InputPolicy po
         _crossing = AwaitingDestination = false;
         FailureLog.Write("sky.shell-switch", code: 1, localOnly: true, level: FailureLog.Level.Info);
     }
-    internal async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, CancellationToken ct, Func<bool>? voiceCurrent = null)
+    public async Task<int> DispatchAsync(SkyCommandGroup group, Func<long,bool> authorized, CancellationToken ct, Func<bool>? voiceCurrent = null)
     {
         if (AwaitingDestination) throw InputFailure(CodexIssue.InputTarget);
         var items = group.Actions(slot.DesktopControl, slot.Pointer?.Shell == true, _mode.Mode == "relative");

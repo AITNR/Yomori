@@ -1,3 +1,4 @@
+using Yomori.Domain.Skydive;
 using System.Text.Json;
 
 namespace Yomori.Services;
@@ -17,6 +18,10 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     internal const string ReceiptCapability = "sky-receipt-v2";
     internal const string ShellCapability = "sky-shell-v3";
     internal bool LocalConsole { get; init; }
+    internal bool StrictWindowReceipts { get; init; }
+    private bool ValidEnvelope(McpReplyFrame reply) => !StrictWindowReceipts ||
+        reply.Error == "" && reply.Data != null && reply.WindowBinding == null && reply.FrameSeq == 0 &&
+        reply.Width == 0 && reply.Height == 0 && reply.SourceWidth == 0 && reply.SourceHeight == 0 && reply.FrameTimingUs == null;
     private readonly bool _supervised = scope is "sky" or "sky-desktop" or "sky-monitor";
     internal int ZeroReason { get; private set; }
     internal string? LastRequest { get; private set; }
@@ -63,7 +68,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
     {
         var probe = Evidence ? McpEvidence : Capability;
         var cap = await Send(new() { Op = "window_input_capabilities", Text = probe }, 3, _stop.Token).ConfigureAwait(false);
-        if (!cap.Ok || cap.DeliveryUncertain || !Current) return false;
+        if (!cap.Ok || cap.DeliveryUncertain || !ValidEnvelope(cap) || !Current) return false;
         if (cap.Data != probe) { OpenError = "INPUT_UPDATE_AGENT"; return false; }
         OpenError = "INPUT_OPEN_UNCONFIRMED";
         _requested = true;
@@ -76,7 +81,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             _requested = false;
             if (reply.Error == "INPUT_BUSY") OpenError = "INPUT_BUSY";
         }
-        if (!reply.Ok || reply.DeliveryUncertain || reply.Data != Capability || !Current) return false;
+        if (!reply.Ok || reply.DeliveryUncertain || !ValidEnvelope(reply) || reply.Data != Capability || !Current) return false;
         _pulse = RenewAsync();
         return true;
     }
@@ -137,7 +142,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
                     Interlocked.CompareExchange(ref _serial, serial - 1, serial) == serial) return (null, "VOICE_RETIRED");
                 return (null, "INPUT_NOT_SENT");
             }
-            if (!progress.Flushed || !Current || reply.DeliveryUncertain || reply.Id != call.Id) return (null, "INPUT_UNKNOWN");
+            if (!progress.Flushed || !Current || reply.DeliveryUncertain || reply.Id != call.Id || !ValidEnvelope(reply)) return (null, "INPUT_UNKNOWN");
             if (reply.Data?.StartsWith("sky_zero_v1:", StringComparison.Ordinal) == true)
             {
                 ZeroReason = ParseZero(reply, call.Id, serial);
@@ -154,6 +159,7 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             "INPUT_SCHEMA_CHANGED" or "INPUT_TARGET" or "INPUT_RETIRED" => reply.Error,
             _ => "INPUT_UNKNOWN"
         });
+        if (reply.Data == null) return (null, "INPUT_UNKNOWN");
         try { return ParseReport(reply.Data, serial, count); }
         catch (Exception error) when (error is JsonException or InvalidOperationException or FormatException or KeyNotFoundException or ArgumentException)
         {
@@ -199,6 +205,40 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             return (null, "INPUT_UNKNOWN");
         return (new(rows, sent, held, ticks, firstUs, elapsed, reason, attempted, handoff), "");
     }
+    // One reviewed navigation request owns one session, even if the peer loses the reply.
+    private int _navigationUsed;
+    internal static bool NavigationKey(string? key) => key is "up" or "down" or "left" or "right";
+    internal async Task<string> NavigateOnceAsync(string key, string binding, int width, int height, Func<bool> current)
+    {
+        bool click = ReviewedPointer.TryRead(key, out var point) && point.Width == width && point.Height == height;
+        if (scope != "sky" || LocalConsole || Evidence || (!ReviewedKey.Allowed(key) && !click) || binding.Length != 32 ||
+            !DirectFrameLayout.SupportsSize(width, height) || Interlocked.Exchange(ref _navigationUsed, 1) != 0)
+            return "rejected";
+        int columns = Math.Clamp(width, 64, 1280), rows = Math.Clamp(height, 64, 1280);
+        if (click)
+        {
+            if (!point.TryGrid(out var grid)) return "rejected";
+            (columns, rows) = (grid.Width, grid.Height);
+        }
+        var progress = new AgentWriteProgress(() => { });
+        try
+        {
+            if (!current() || !await OpenAsync().ConfigureAwait(false) || !current()) return "rejected";
+            var payload = click
+                ? point.Payload()
+                : JsonSerializer.Serialize(new[] { new { type = "key", keys = key.Split('+'), ms = 40 } });
+            var result = await ExecuteAsync(payload,
+                1, binding, columns, rows, width, height, remaining: 1, progress: progress, voiceCurrent: current).ConfigureAwait(false);
+            if (progress.Flushed && result.Report is { Held: 0 } report && report.MatchedPrefix([1]) == 1)
+                return "delivered";
+            return progress.Started && ZeroReason == 0 ? "unknown" : "rejected";
+        }
+        catch (Exception error)
+        {
+            FailureLog.Write("workspace.navigation-write", code: error.HResult, localOnly: true);
+            return progress.Started ? "unknown" : "rejected";
+        }
+    }
     internal static async Task<bool> VerifyIdleAsync(AgentSessionServer server, string generation, int epoch)
     {
         var probe = await server.CallMcpAsync(generation, new McpCallFrame { Op = "input_idle_v1" },
@@ -214,7 +254,8 @@ internal sealed class UnifiedInputSession(AgentSessionServer server, string gene
             if (!_requested) return true;
             var reply = await server.CallMcpAsync(generation, new McpCallFrame { Op = "input_end_v1", Key = _owner },
                 TimeSpan.FromSeconds(3), CancellationToken.None, () => server.IsCurrentGeneration(generation)).ConfigureAwait(false);
-            if (reply.Ok && !reply.DeliveryUncertain && reply.Data == "released") return true;
+            if (reply.Ok && !reply.DeliveryUncertain && ValidEnvelope(reply) && reply.Data == "released") return true;
+            if (StrictWindowReceipts) return false;
             return await VerifyIdleAsync(server, generation, epoch).ConfigureAwait(false);
         }
         finally { if (_pulse != null) await _pulse.ConfigureAwait(false); _stop.Dispose(); }

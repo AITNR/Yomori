@@ -66,6 +66,8 @@ public sealed class AuthFrame : AgentFrame
 public sealed class HelloFrame : AgentFrame
 {
     [JsonPropertyName("rawLogV1")] public bool RawLogV1 { get; set; }
+    [JsonPropertyName("workspaceReplayV1")] public bool WorkspaceReplayV1 { get; set; }
+    [JsonPropertyName("workspaceCleanupV1")] public bool WorkspaceCleanupV1 { get; set; }
     [JsonPropertyName("conditionalQueueTerminal")]
     public bool ConditionalQueueTerminal { get; set; }
 
@@ -204,6 +206,8 @@ public sealed class SetPausedFrame : AgentFrame
 {
     [JsonPropertyName("paused")]
     public bool Paused { get; set; }
+    [JsonPropertyName("pauseRevision")]
+    public long? PauseRevision { get; set; }
 }
 
 internal sealed class CaptureLogErrorFrame : AgentFrame
@@ -222,6 +226,10 @@ public sealed class StatusFrame : AgentFrame
     internal string SourceGeneration { get; set; } = "";
     [JsonPropertyName("terminalOutcome")]
     public string TerminalOutcome { get; set; } = "";
+    [JsonPropertyName("paused")]
+    public bool? Paused { get; set; }
+    [JsonPropertyName("pauseRevision")]
+    public long? PauseRevision { get; set; }
 
     [JsonPropertyName("agentUser")]
     public string AgentUser { get; set; } = "";
@@ -270,6 +278,7 @@ public sealed class LogFrame : AgentFrame
 {
     [JsonIgnore]
     internal IReadOnlyList<AnalyzedTaskError> AnalysisErrors { get; set; } = Array.Empty<AnalyzedTaskError>();
+    [JsonIgnore] internal string? WorkspaceSource { get; set; }
     internal bool AnalysisComplete { get; set; }
     internal string AnalysisModelIdentity { get; set; } = string.Empty;
     internal long AnalysisModelGeneration { get; set; }
@@ -380,6 +389,7 @@ public sealed class StatsFrame : AgentFrame
 
 public sealed class ShotFrame : AgentFrame
 {
+    [JsonIgnore] internal string? WorkspaceSource { get; set; }
     [JsonPropertyName("taskName")]
     public string TaskName { get; set; } = "";
 
@@ -542,6 +552,8 @@ public static class AgentProtocol
                 break;
             case HelloFrame f:
                 if (f.RawLogV1) fields["rawLogV1"] = true;
+                if (f.WorkspaceReplayV1) fields["workspaceReplayV1"] = true;
+                if (f.WorkspaceCleanupV1) fields["workspaceCleanupV1"] = true;
                 if (f.ConditionalQueueTerminal) fields["conditionalQueueTerminal"] = true;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["impl"] = f.Impl;
@@ -594,6 +606,7 @@ public static class AgentProtocol
                 break;
             case SetPausedFrame f:
                 fields["paused"] = f.Paused;
+                if (f.PauseRevision.HasValue) fields["pauseRevision"] = f.PauseRevision.Value;
                 break;
             case CaptureLogErrorFrame f:
                 fields["taskName"] = f.TaskName;
@@ -602,6 +615,8 @@ public static class AgentProtocol
                 break;
             case StatusFrame f:
                 if (!string.IsNullOrEmpty(f.TerminalOutcome)) fields["terminalOutcome"] = f.TerminalOutcome;
+                if (f.Paused.HasValue) fields["paused"] = f.Paused.Value;
+                if (f.PauseRevision.HasValue) fields["pauseRevision"] = f.PauseRevision.Value;
                 fields["agentUser"] = f.AgentUser;
                 fields["agentVersion"] = f.AgentVersion;
                 fields["phase"] = f.Phase;

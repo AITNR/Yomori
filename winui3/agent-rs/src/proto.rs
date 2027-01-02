@@ -128,6 +128,10 @@ pub enum Frame {
         conditional_queue_terminal: bool,
         #[serde(rename = "rawLogV1", default, skip_serializing_if = "is_false")]
         raw_log_v1: bool,
+        #[serde(rename = "workspaceReplayV1", default, skip_serializing_if = "is_false")]
+        workspace_replay_v1: bool,
+        #[serde(rename = "workspaceCleanupV1", default, skip_serializing_if = "is_false")]
+        workspace_cleanup_v1: bool,
     },
     HelloOk {
         #[serde(default)]
@@ -201,6 +205,10 @@ pub enum Frame {
         phase: String,
         #[serde(rename = "terminalOutcome", default, skip_serializing_if = "String::is_empty")]
         terminal_outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paused: Option<bool>,
+        #[serde(rename = "pauseRevision", default, skip_serializing_if = "Option::is_none")]
+        pause_revision: Option<u64>,
         #[serde(rename = "statusText", default)]
         status_text: String,
         #[serde(rename = "currentTask", default)]
@@ -274,6 +282,8 @@ pub enum Frame {
         id: String,
         #[serde(default)]
         paused: bool,
+        #[serde(rename = "pauseRevision", default, skip_serializing_if = "Option::is_none")]
+        pause_revision: Option<u64>,
     },
     CaptureLogError {
         id: String,
@@ -520,6 +530,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pause_wire_preserves_absence_and_explicit_false() {
+        let legacy = r#"{"type":"set_paused","id":"a","paused":true}"#;
+        assert_eq!(parse_line(legacy).unwrap().to_line().unwrap(), legacy);
+        let request = r#"{"type":"set_paused","id":"a","paused":false,"pauseRevision":2}"#;
+        assert_eq!(parse_line(request).unwrap().to_line().unwrap(), request);
+        let legacy_status = parse_line(r#"{"type":"status","id":"a","phase":"running"}"#).unwrap();
+        assert!(matches!(legacy_status, Frame::Status { paused: None, pause_revision: None, .. }));
+        let status = parse_line(r#"{"type":"status","id":"a","paused":false,"pauseRevision":0}"#).unwrap();
+        assert!(matches!(status, Frame::Status { paused: Some(false), pause_revision: Some(0), .. }));
+        let wire: Value = serde_json::from_str(&status.to_line().unwrap()).unwrap();
+        assert_eq!(wire["paused"].as_bool(), Some(false));
+        assert_eq!(wire["pauseRevision"].as_u64(), Some(0));
+    }
+
+    #[test]
     fn window_mcp_wire_contract() {
         let reply = r#"{"type":"mcp_reply","id":"c1","ok":true,"error":"","width":0,"height":0,"sourceWidth":0,"sourceHeight":0,"frameSeq":0,"capturedAtMs":10,"data":"window_capture_v1"}"#;
         assert_eq!(parse_line(reply).unwrap().to_line().unwrap(), reply);
@@ -608,6 +633,8 @@ mod tests {
             supports_pause: true,
             conditional_queue_terminal: true,
             raw_log_v1: false,
+            workspace_replay_v1: false,
+            workspace_cleanup_v1: false,
         };
         let line = hello.to_line().unwrap();
         assert!(!line.contains("masExecutor"), "新代理不得通告 MAS 能力：{line}");

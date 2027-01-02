@@ -1,0 +1,1299 @@
+{
+  "revision": "71c13dd4496fdf55abe6c57006b74721edaeffd3",
+  "files": {
+    "Yomori.App/App.xaml.cs": {
+      "sha256": "b6483f311abdaa87d780ef5bcf2525d422b24da80f22e7b5a506154a1f9873a1",
+      "lines": {
+        "OnLaunched": 60
+      }
+    },
+    "Yomori.App/Models/CloseDecision.cs": {
+      "sha256": "d034ce39d1eb9659b58050aaf911193907b288bf275af86b5a5fa1ddcef9c6dc",
+      "lines": {
+        "Decide": 44,
+        "PersistFor": 81
+      }
+    },
+    "Yomori.App/Program.cs": {
+      "sha256": "f486ce2b0c300acf1dc4ac98cbd2290cdbddaf148b212f9f5d05df73bcce3890",
+      "lines": {
+        "Run": 135
+      }
+    },
+    "Yomori.App/StartupRouting.cs": {
+      "sha256": "165a9fb7ff606e0961895f95fd30dccf2f4dc6eea040b26343e35a1ac526ffdd",
+      "lines": {
+        "TryParseWorkspace": 6,
+        "TryResolveDefault": 22
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/ViewModels/WorkspaceHomeSource.cs": {
+      "sha256": "d8dd2b9116e8716e420bde592b0b5df811980eb83185ad527dfea682fd93991e",
+      "lines": {
+        "CaptureHomeCalendar": 26,
+        "CaptureHomeChannels": 25,
+        "Pause": 35,
+        "Resume": 36,
+        "Start": 34,
+        "WatchHomeChannels": 27
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/ViewModels/WorkspacePageSource.cs": {
+      "sha256": "15c5ad80d9fd69ee41cc6f9b692c9e17c837d2d1dd2a9235379431078d3d1a33",
+      "lines": {
+        "AttachLogPage": 32,
+        "CaptureStatsTimelineArchiveSources": 222,
+        "ClearLogsWithUndo": 46,
+        "OpenDirectory": 224,
+        "ReadStatsAsync": 112,
+        "ReleaseUnusedTimeline": 220,
+        "RestoreClearedLogs": 47
+      },
+      "trialLiterals": [
+        "findings",
+        "history",
+        "release-findings",
+        "script-lines",
+        "stats-page",
+        "timeout"
+      ]
+    },
+    "Yomori.App/Views/ChannelsPage.Workspace.cs": {
+      "sha256": "ddc28a9788633eb4da6e794d5af53da9fea30fd174691cfa5adc90256b0ba1fe",
+      "lines": {
+        "EditTargetAsync": 87,
+        "SaveAsync": 34
+      },
+      "trialLiterals": [
+        "channel-target",
+        "configure-channel",
+        "snapshot"
+      ]
+    },
+    "Yomori.App/Views/ChannelsPage.xaml.cs": {
+      "sha256": "bed616513d684228fbb1beca165e34cb0ed9f7def8358b98c1f6973cb7b35400",
+      "lines": {
+        "CreateLocalUserFlowAsync": 383,
+        "OnChannelResolutionChanged": 760,
+        "OnClearChannelCredential": 921,
+        "OnConfirmAdminGrant": 837,
+        "OnControlLockChanged": 854,
+        "OnCreate": 285,
+        "OnEmbedConnect": 975,
+        "OnOpenChannelBridgeFolder": 908,
+        "OnRemoveChannel": 706,
+        "OnSaveChannelCredential": 914,
+        "OnSaveChannelEdits": 712
+      }
+    },
+    "Yomori.App/Views/DailyOrchestrationPage.Channels.cs": {
+      "sha256": "98d0142c32174aa0a21fcb4f84c788086ae6f7c7f485495096db2a7529cebb95",
+      "lines": {
+        "CommitDragMove": 601,
+        "OnMoveEntryToChannel": 572,
+        "Undo": 285
+      }
+    },
+    "Yomori.App/Views/DailyOrchestrationPage.Plan.cs": {
+      "sha256": "0ce9eb30490fd95e531bb72c719b4ccd3fd3f6c046a268ce75ef6b42ebacfd72",
+      "lines": {
+        "DeleteSlotAsync": 223,
+        "OnAddSlot": 144,
+        "OnAddWait": 300,
+        "OnCalendarModeToggled": 248,
+        "OnEditSlot": 147,
+        "OnFinish": 438
+      }
+    },
+    "Yomori.App/Views/DailyOrchestrationPage.xaml.cs": {
+      "sha256": "512f2f23d5ed2d81a8555fe4c0a0d433c763f0eda0d67d4c1978f4af88aab9fc",
+      "lines": {
+        "SaveAsync": 487
+      }
+    },
+    "Yomori.App/Views/GlassEffectSettings.cs": {
+      "sha256": "4cc579d054017a822cfd375d40c2f51efd035bb84ad1c39ae2d325e848aba90b",
+      "lines": {
+        "WriteToDisk": 127
+      }
+    },
+    "Yomori.App/Views/HomePage.xaml.cs": {
+      "sha256": "bb3665ff8a9dbabdb5fca482e2fed479382435de985bb8e42d715b189a317587",
+      "lines": {
+        "OnHeroStartClicked": 493,
+        "OnHeroStopClicked": 520,
+        "OnHudTabQueueClicked": 211,
+        "OnToggleQuickDrawerClicked": 528,
+        "RefreshRunningState": 469
+      }
+    },
+    "Yomori.App/Views/InitWizardDialog.xaml.cs": {
+      "sha256": "0fc39a956ed91498a9ea610f4eac09d0958eb164da853d4e9982ce92561d06e1",
+      "lines": {
+        "OnFinishClick": 396,
+        "OnNextClick": 334,
+        "OnRetryClick": 388,
+        "Start": 98
+      }
+    },
+    "Yomori.App/Views/LogsPage.xaml.cs": {
+      "sha256": "da35748b61c00dd3c527284086cf0f171d9848ac048a7467fc93bf6e55000ef4",
+      "lines": {
+        "OnClear": 121,
+        "OnFollowChanged": 100,
+        "OnLevelSegmentedChanged": 85,
+        "OnOpenFolder": 157,
+        "OnUndoClear": 143
+      }
+    },
+    "Yomori.App/Views/MainWindow.CalendarHeader.cs": {
+      "sha256": "db2dddda6f6ce559118ac62fc40d4360787b58a19360c65841287a5d2c8f7434",
+      "lines": {
+        "StartTodayFromHeaderAsync": 46
+      }
+    },
+    "Yomori.App/Views/MainWindow.ScriptAdaptations.cs": {
+      "sha256": "ddd0a28650d0ea898386480406cebcf11938abe1406c743782d47c4c75d0e036",
+      "lines": {
+        "ScheduleScriptAdaptationChecks": 7
+      }
+    },
+    "Yomori.App/Views/MainWindow.ScriptSettings.cs": {
+      "sha256": "8c0bfe6c15cf38dcd6396a5e69fb7d4009070c025d3473c566e95e6d0da8f46d",
+      "lines": {
+        "GuardScriptSettingsLeaveAsync": 34,
+        "StartAfterSavingScriptSettingsAsync": 134,
+        "TryLeaveScriptSettingsBeforeCloseAsync": 107
+      }
+    },
+    "Yomori.App/Views/MainWindow.SkyAgent.cs": {
+      "sha256": "a2818d60e4f82859678b59e989d1f4da77fb911832908eb6d6bab173eaf4598e",
+      "lines": {
+        "FinishExternal": 82
+      }
+    },
+    "Yomori.App/Views/MainWindow.SkydiveHeader.cs": {
+      "sha256": "36ec63d8f7d5e840e2dc10d8bb277b93e55e61ab4b18e920eac000b5ce9749fd",
+      "lines": {
+        "CancelHeaderDrive": 367,
+        "ListDriveWindowsAsync": 405,
+        "RevokeSkydive": 57,
+        "StartDriveAsync": 471
+      }
+    },
+    "Yomori.App/Views/MainWindow.xaml": {
+      "sha256": "f7d3a547dc1a746545912dd744ae13f3ee105420f2fe9bfa8cd5c16a2752695e",
+      "lines": {}
+    },
+    "Yomori.App/Views/MainWindow.xaml.cs": {
+      "sha256": "34e4e22dc33fd338487ab04fe7d8efcfdfde7f0cf89d3f58b4468440367f7a81",
+      "lines": {
+        "ApplyBackdrop": 687,
+        "ApplyCloseOutcome": 1180,
+        "ApplyNarrowLayout": 1966,
+        "ApplyRunFocusLayout": 2314,
+        "ApplyThemePreference": 676,
+        "BeginRequestExit": 1497,
+        "BeginStopPending": 3606,
+        "EnsureTray": 1198,
+        "HandleCloseRequestAsync": 1121,
+        "HideToTray": 1265,
+        "NavigateToCore": 3273,
+        "NormalizeNavigationTag": 3259,
+        "OnCancelShutdownClicked": 3544,
+        "OnClearNotifications": 1832,
+        "OnCurrentChannelFlyoutOpening": 2007,
+        "OnDeleteNotificationClicked": 1817,
+        "OnMarkAllNotificationsRead": 1830,
+        "OnNotificationClicked": 1797,
+        "OnPauseClicked": 3538,
+        "OnResumeClicked": 3540,
+        "OnRootKeyDown": 3580,
+        "OnShutdownPromptRequested": 3550,
+        "OnStopClicked": 3542,
+        "OnTrayStartStop": 1590,
+        "OnVmNotificationsChanged": 2769,
+        "OnWindowActivated": 932,
+        "OpenWallpaperFolder": 626,
+        "PersistWindowPlacement": 1033,
+        "PickPinnedWallpaperAsync": 599,
+        "PlaySideStatusTransition": 2370,
+        "RefreshSideStatus": 2466,
+        "ReleaseWindowedKeysInCurrentPage": 948,
+        "RequestExit": 1479,
+        "RestoreFromTray": 1329,
+        "RestoreRandomWallpaperAsync": 624,
+        "RestoreWindowPlacement": 778,
+        "RetryStop": 3860,
+        "RunWindowCleanup": 1542,
+        "ScheduleAutoExit": 1620,
+        "SetNavPaneCollapsed": 1911,
+        "ShuffleWallpaperAsync": 596,
+        "SwitchWorkspaceAsync": 3233,
+        "SyncSemanticThemePalette": 3663,
+        "TryFlushAutoSave": 1567
+      }
+    },
+    "Yomori.App/Views/RdpChannelPage.xaml.cs": {
+      "sha256": "728fb292df8e502c0723fc0b426f4cb51d9e59b4ad8998ebcaded4f4f463d248",
+      "lines": {
+        "OnClearExternalLogsClicked": 1643,
+        "OnConnectPreviewClicked": 1372,
+        "OnToggleEventsClicked": 1418
+      }
+    },
+    "Yomori.App/Views/RdpChannelWindow.cs": {
+      "sha256": "7bbf518c92cbaa5c8e37a5a3ae649a898ac1e74895ed3c4639eb89fe2a77d3f1",
+      "lines": {
+        "RdpChannelWindow": 19
+      }
+    },
+    "Yomori.App/Views/RdpMultiViewPage.FullScreen.cs": {
+      "sha256": "eaf8debd4a395b22e6630a19d1f3ac978c972f22c0b718e0ee6a69773d0c2a4d",
+      "lines": {
+        "OnCellFullScreen": 14
+      }
+    },
+    "Yomori.App/Views/RdpMultiViewPage.Logoff.cs": {
+      "sha256": "1edbba7c6b4d7075f99ad3de9769d1db1f97df12605e8ea808849e7af695e5a8",
+      "lines": {
+        "OnLogoffClicked": 27
+      }
+    },
+    "Yomori.App/Views/RdpMultiViewPage.Swap.cs": {
+      "sha256": "bd1c7830f6b896a0899f47a3929062398a03ad1269941c256f83139a43a62e2a",
+      "lines": {
+        "SwapSlots": 148
+      }
+    },
+    "Yomori.App/Views/RdpMultiViewPage.xaml.cs": {
+      "sha256": "c76769df67d349f10e037bbe21457883260702f2e5be9e95f55c0bd05274fbed",
+      "lines": {
+        "OnCellPromoteRequested": 643,
+        "OnNextPageClicked": 1578,
+        "OnSplitterPointerReleased": 1483
+      }
+    },
+    "Yomori.App/Views/RdpSurfaceCell.xaml.cs": {
+      "sha256": "1480b4c7036ad97f54fa3246a7ea9814d9fb50fc2c7d8e564f1c5707bd760efd",
+      "lines": {
+        "OnDisconnectClicked": 922,
+        "OnLockClicked": 945,
+        "OnMuteClicked": 929,
+        "OnRelativeMouseClicked": 960
+      }
+    },
+    "Yomori.App/Views/SettingsPage.Extensions.cs": {
+      "sha256": "877b4825e4b376838d02b9f6549afcff4b70d81cfdd547bb4266c00247e995b4",
+      "lines": {
+        "OnPickExtensionDirectory": 29,
+        "OnRescanExtensionPreflight": 32
+      }
+    },
+    "Yomori.App/Views/SettingsPage.Skydive.cs": {
+      "sha256": "f4d6d58917fc18cd033c4538cfcf8e89b73740ec4b5e1acc80930d67e7dd5b96",
+      "lines": {
+        "ReadSkyAccountAsync": 369,
+        "RefreshVoiceDevicesAsync": 201,
+        "SaveSkyConfig": 305,
+        "SaveSkyProfile": 316,
+        "SkyAccountAction": 362
+      }
+    },
+    "Yomori.App/Views/SettingsPage.WindowsStartup.cs": {
+      "sha256": "fbe6dd5f2aa75b89fd011c42b50426b3623eb2575c2a3ad1e8ddb6501bf41a95",
+      "lines": {
+        "OnWindowsStartupToggled": 36
+      }
+    },
+    "Yomori.App/Views/SettingsPage.Workspace.cs": {
+      "sha256": "3915ce13ae4585da9e579237537205faf70345c0606e7573b2d4437e396c66e5",
+      "lines": {
+        "SelectWorkspaceSection": 9
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/SettingsPage.xaml.cs": {
+      "sha256": "98d29b742ab4635aa81b9f4ec34fe243787c81600b73a349a94a4d004afccea1",
+      "lines": {
+        "OnAutoReturnToggled": 1021,
+        "OnCardGlassChanged": 761,
+        "OnCheckScriptAdaptation": 1802,
+        "OnCheckUpdate": 1839,
+        "OnCopyMcpEndpoint": 3827,
+        "OnDeployChannelAgent": 2441,
+        "OnExport": 1129,
+        "OnExportDiagnostic": 1221,
+        "OnExternalLogPrune": 1392,
+        "OnExternalLogUsage": 1438,
+        "OnGeneralBooleanSettingToggled": 632,
+        "OnHangDumpToggled": 1187,
+        "OnImport": 1131,
+        "OnImportTaskLogModel": 1290,
+        "OnMcpEnabledToggled": 3777,
+        "OnOpenConfigFolder": 1133,
+        "OnOpenLogFolder": 1135,
+        "OnRdpRedetect": 2562,
+        "OnRdpRestoreRegistry": 3139,
+        "OnRdpUninstall": 3197,
+        "OnRdpUnlock": 3059,
+        "OnRefreshChannelReadiness": 2435,
+        "OnRemoveAgent": 2447,
+        "OnSaveGitHubToken": 2491,
+        "OnSaveMirrorChyanCdk": 1567,
+        "OnSectionNavSelectionChanged": 119,
+        "OnShowEmbeddedRdpFpsToggled": 1016,
+        "OnTelemetryUploadToggled": 1139,
+        "OnThemeChanged": 933,
+        "OnUpdateChannelChanged": 1657,
+        "OnUpdateInstallerClicked": 2089,
+        "OnUpdateProxyModeChanged": 1717,
+        "OnUuFixToggled": 1026,
+        "OnWindowVideoToggled": 3742,
+        "StartSectionEntranceAnimation": 241
+      }
+    },
+    "Yomori.App/Views/StatsPage.ErrorLog.cs": {
+      "sha256": "19446db0cac836344e7ce570df17d1f0f50068a106af5000923e811f4fa7b2a4",
+      "lines": {
+        "LoadTimelineErrorLogAsync": 86,
+        "ReadTimelineLogAnalysis": 27,
+        "SaveTimelineLogAnalysis": 58
+      }
+    },
+    "Yomori.App/Views/StatsPage.xaml.cs": {
+      "sha256": "6a3f97cfd282118b86f3c0342f95bab2e4b4a3a96f4998a179c809ae6a563b14",
+      "lines": {
+        "OnDateClick": 178,
+        "OnOpenBridgeFolder": 538,
+        "OnOpenFolder": 536
+      }
+    },
+    "Yomori.App/Views/TaskEditorControl.ScriptCatalog.cs": {
+      "sha256": "9302a3b959677945fcd655a945336383d49eaa9f690720e15141e2f456ca8d34",
+      "lines": {
+        "OnCancelScriptTransfer": 618,
+        "OnChooseScriptDirectory": 382,
+        "OnScriptMirrorChyanClick": 599,
+        "ShowScriptCatalogAsync": 78,
+        "TransferScriptAsync": 620
+      }
+    },
+    "Yomori.App/Views/TaskEditorControl.ScriptSettings.cs": {
+      "sha256": "c5665168198425b53f0f54270b049ffaa017a72098192c0995ca1a845d00e471",
+      "lines": {
+        "SaveScriptSettingsDraftAsync": 21
+      }
+    },
+    "Yomori.App/Views/TaskEditorControl.SubtaskScreenshot.cs": {
+      "sha256": "f1f9f7665a73fb9dba110b239f0bd46748a002b45b1a1da871edf76c19ea4515",
+      "lines": {
+        "OnCaptureSubtaskScreenshot": 39,
+        "SaveScreenshotPoint": 193
+      }
+    },
+    "Yomori.App/Views/TaskEditorControl.xaml.cs": {
+      "sha256": "81e0927ac681c380d1cb07e0250b07ffd3a93ff79846700db373484b29f4b772",
+      "lines": {
+        "BuildGuiImageEditor": 616,
+        "MoveEditingSubtask": 484,
+        "OnAddSubtaskClick": 131,
+        "OnApplyLogPresetClick": 1628,
+        "OnBrowseSubtaskProfile": 386,
+        "OnDetailTextChanged": 1007,
+        "UpdateTimeoutHint": 1089
+      }
+    },
+    "Yomori.App/Views/TaskWorkspacePage.Calendar.cs": {
+      "sha256": "f126d7a4d71cc01547d573f531d3aaca1eed08d5e1379eacff06ab727712c3d9",
+      "lines": {
+        "RestAsync": 303,
+        "RestoreAsync": 309,
+        "SetRule": 30
+      }
+    },
+    "Yomori.App/Views/TaskWorkspacePage.Library.cs": {
+      "sha256": "7c07d0ca40e5c6aeec272d396d71ef2bc1ebaa180d4cc47cbc14adc1f9b297b7",
+      "lines": {
+        "ImportAsync": 452,
+        "NewTaskAsync": 301,
+        "OnBackup": 537,
+        "OnFilter": 66,
+        "OnRestoreBackup": 547,
+        "OnSearch": 60,
+        "SaveLibraryAsync": 346,
+        "ShowReferencesAsync": 394
+      }
+    },
+    "Yomori.App/Views/TaskWorkspacePage.Workspace.cs": {
+      "sha256": "effd73fd830a0d6cec2da3ba6652cffa1ad624b058cbb61120a0694a22fa1f52",
+      "lines": {
+        "AcceptDayDrop": 140,
+        "ShowArchived": 93
+      },
+      "trialLiterals": [
+        "move-entry",
+        "start",
+        "toggle-entry"
+      ]
+    },
+    "Yomori.App/Views/TaskWorkspacePage.xaml.cs": {
+      "sha256": "56f6baed5bdea3e0e9ab817fdd099db42afae4230014a706191b93d33338a50f",
+      "lines": {
+        "OnShortcut": 223
+      }
+    },
+    "Yomori.App/Views/WorkspaceDisplay.Input.cs": {
+      "sha256": "9740ba8106c11807c0e0527ee4573f65c8828644f5b7788c71005d3b9348a83d",
+      "lines": {
+        "AttachManualControl": 12,
+        "SendAsync": 122
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceDisplay.Live.cs": {
+      "sha256": "af0c023550fc3c8d9337bc836fa24e421994453a9e4b0a5119d0038ce7cc276a",
+      "lines": {
+        "ApproveLiveControlAsync": 273,
+        "AttachLiveConsole": 12
+      },
+      "trialLiterals": [
+        "snapshot"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceDisplay.cs": {
+      "sha256": "da527b985c42f51d4bc26df2c843816a1990e855d740960696922db42ef86f99",
+      "lines": {
+        "Layout": 309
+      },
+      "trialLiterals": [
+        "timeout"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceLayout.cs": {
+      "sha256": "2fc5ce3ad193b96ce5dae294f32a4ac2fd6eec551dfc511ffba74c249dca0ac2",
+      "lines": {
+        "Fit": 15
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspacePreviewWindow.cs": {
+      "sha256": "214a32a86e723a4e04b1aa7dce84dfa9b1c70f099eaffb0e53441f4c73c9605c",
+      "lines": {
+        "Refresh": 29
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceProgramSelection.cs": {
+      "sha256": "756289dfdf720a33158db66331643746863819a4a369d9a19281216dfaeebd40",
+      "lines": {
+        "Match": 8
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceSkyConsole.Session.cs": {
+      "sha256": "50b98cb7a921ea6d5bdceae8edc6bd76614d23261ca8c0392293b1dedf45e9be",
+      "lines": {
+        "Stop": 144,
+        "Submit": 94
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceSkyConsole.cs": {
+      "sha256": "d3504bd027d520f78b6d39961ba5fd098b41c112940ffa47bb976abe3b539893",
+      "lines": {
+        "Bind": 21
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceTile.cs": {
+      "sha256": "d604039aab400c2d6c8fdaf550f61b290b9d1639a1cab5cb6ea18581a4e9cca8",
+      "lines": {
+        "ClaimAsync": 203,
+        "InspectSkyAsync": 178,
+        "ReleaseControlAsync": 213,
+        "RenewAsync": 383,
+        "ReviewSkyAsync": 194,
+        "UnmountAsync": 356
+      },
+      "trialLiterals": [
+        "control.live",
+        "manual-input",
+        "release-manual",
+        "sky-inspect",
+        "sky-live-instruction",
+        "sky-live-open",
+        "sky-live-prepare",
+        "sky-progress",
+        "sky-review",
+        "surface-mount",
+        "surface-released",
+        "surface-renew",
+        "surface-unmount"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Calendar.cs": {
+      "sha256": "0011f1ef42fd637cc081b525668a61afa5dae6f345e22f39f111b6524b126a1e",
+      "lines": {
+        "CopySlotAsync": 118,
+        "EditEntryAsync": 228,
+        "MoveSlotAsync": 48,
+        "OverrideAsync": 194,
+        "QueueFinishAsync": 203,
+        "ReadRuleAsync": 100,
+        "RetimeSlotAsync": 56,
+        "StopChannelAsync": 264,
+        "StopScriptAsync": 250
+      },
+      "trialLiterals": [
+        "append-entry",
+        "calendar-rule",
+        "copy-slot",
+        "move-entry",
+        "move-slot",
+        "queue-finish",
+        "remove-entry",
+        "reset-rule",
+        "rest-day",
+        "retime-slot",
+        "stop",
+        "stop-script",
+        "toggle-entry",
+        "toggle-queue"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Findings.cs": {
+      "sha256": "97db700d5d8164cb2df47a8d97a2763f5fd9475cb248b0942a42c9db3bb1e23b",
+      "lines": {
+        "ReadFindingsAsync": 23,
+        "ReleaseFindingsAsync": 13
+      },
+      "trialLiterals": [
+        "findings",
+        "release-findings"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Graphics.cs": {
+      "sha256": "a03ec7250700d4bba22cf7fcf720d505cdddb1abf80733fddf1e529bf5e79abd",
+      "lines": {
+        "ChangeObservationAsync": 29,
+        "ConnectGraphicsAsync": 105,
+        "DisconnectGraphicsAsync": 227,
+        "HideGraphicsAsync": 183,
+        "JoinBoardAsync": 200,
+        "PopOutAsync": 221,
+        "ReattachAsync": 182,
+        "ReleaseDisplays": 94,
+        "TransferAsync": 189
+      },
+      "trialLiterals": [
+        "decline-invite",
+        "surface-close",
+        "surface-connect",
+        "surface-invite",
+        "surface-observe",
+        "surface-prepare",
+        "surface-prompt"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Home.cs": {
+      "sha256": "d6626114cd742b03ab6de3ac264b053f9a3e84d60d046504f838007ea5c7ba98",
+      "lines": {
+        "NavigateHome": 39,
+        "OpenHomeAsync": 11
+      },
+      "trialLiterals": [
+        "settings"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Launch.cs": {
+      "sha256": "1405cef3ef9335ba71677f83b3c61e6573d05de5daf87e942bd57c68e185a61c",
+      "lines": {
+        "ChooseWorkspaceAsync": 27
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceWindow.Packages.cs": {
+      "sha256": "739e723c34705e3d71d0dc29ddbe9e6cacf3e9371f29d9a20043be9f1099c21f",
+      "lines": {
+        "CancelTransferAsync": 150,
+        "DownloadUpdateAsync": 136,
+        "EditMirrorAsync": 88,
+        "InstallAsync": 143,
+        "PickProgramAsync": 73,
+        "RequestPackageAsync": 131,
+        "SearchAsync": 115,
+        "UseEntryAsync": 151
+      },
+      "trialLiterals": [
+        "catalog",
+        "mirror-credential",
+        "mirror-credential-prompt",
+        "package-cancel",
+        "package-check",
+        "package-inspect",
+        "package-install",
+        "scripts",
+        "update-check",
+        "update-download"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Pages.cs": {
+      "sha256": "ce3e9707099994bd4cc86aad3f9e1eb91c27a6f1389f0a107acb779b539765ed",
+      "lines": {
+        "CloseWorkspacePages": 205,
+        "OpenChannelsAsync": 13,
+        "OpenTasksAsync": 55,
+        "OpenWorkspacePageAsync": 163,
+        "WorkspaceDayEditAsync": 85,
+        "WorkspaceTaskActionAsync": 103
+      },
+      "trialLiterals": [
+        "archive-task",
+        "snapshot",
+        "start"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Policy.cs": {
+      "sha256": "f7dbfb3e552598e133752adbe2bddecd510179f39a42740eb1a2a692b80aab7c",
+      "lines": {
+        "AddLaunchPermissions": 13,
+        "AddPolicyControls": 60,
+        "AdditionalRights": 41,
+        "LimitMcpAsync": 86,
+        "OperationsAsync": 126,
+        "RevokeMcpAsync": 101
+      },
+      "trialLiterals": [
+        "diagnostics",
+        "limit-mcp",
+        "revoke-mcp"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Profile.cs": {
+      "sha256": "051fe1de4386ede8ed8712fe7745dcd73cb34c44fb8250246a866fee8e49376f",
+      "lines": {
+        "AddProfileControls": 27,
+        "RemoveConfiguredAsync": 144,
+        "RenderPreferences": 109,
+        "SavePreferenceAsync": 107
+      },
+      "trialLiterals": [
+        "preview-removal",
+        "profile",
+        "remove-channel"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Reorder.cs": {
+      "sha256": "f9a2d49f10568d5eb474efd507c43317e7107f30cee80cf13e9ef70a5e0646ad",
+      "lines": {
+        "ReorderAsync": 9
+      },
+      "trialLiterals": [
+        "move-entry"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Shots.cs": {
+      "sha256": "9520b43dc1fd0ae53efd4f760ecb7f1c342aa924c546f529c5e578e943d590ed",
+      "lines": {
+        "ShowShotsAsync": 11
+      },
+      "trialLiterals": [
+        "shot-part",
+        "shots"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Sky.cs": {
+      "sha256": "88aa9e04ed8ee69a0e7cb2fedcd7d1e2becef45960a4663595920fd342e7a128",
+      "lines": {
+        "AddSkyPreferences": 15,
+        "SelectSkyDeviceAsync": 55
+      },
+      "trialLiterals": []
+    },
+    "Yomori.App/Views/WorkspaceWindow.SkyAccount.cs": {
+      "sha256": "9167eb0dd420a0526b4c428e8b03ba25045e7f88c70fcbc7b0d6dee77a7e1773",
+      "lines": {
+        "EditSkyEngineAsync": 17,
+        "SkyAccountAsync": 38
+      },
+      "trialLiterals": [
+        "snapshot"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Steps.cs": {
+      "sha256": "f19aceccc928aa9bfe8435ec30aaa0d98fe63d1668328d69c07c65453b76a753",
+      "lines": {
+        "ArgumentsAsync": 43,
+        "ChangeChildAsync": 378,
+        "ChildDialogAsync": 357,
+        "DurationAsync": 275,
+        "EditLogAsync": 387,
+        "GameCleanupAsync": 166,
+        "PictureTaskAsync": 142,
+        "RemoveWatchdogAsync": 102,
+        "RenderActivity": 417,
+        "ReplayDialogAsync": 315,
+        "ReplayGrantAsync": 339,
+        "StallTaskAsync": 114,
+        "TaskPathsAsync": 72,
+        "WaitModeAsync": 198
+      },
+      "trialLiterals": [
+        "append-wait",
+        "arguments",
+        "delete-child",
+        "edit-wait",
+        "grant-arguments",
+        "grant-replay",
+        "move-child",
+        "preview-replay",
+        "read-arguments",
+        "read-task-paths",
+        "remove-watchdog",
+        "replace-monitor",
+        "replace-monitor-keep",
+        "save-child",
+        "save-replay",
+        "task-game",
+        "task-log",
+        "task-paths",
+        "task-picture",
+        "task-stall",
+        "timeout",
+        "wait-keep-game",
+        "wait-mode"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.Wizard.cs": {
+      "sha256": "e93aacccb5a290591b294622ac95cb5b35e40e2d0424f8603635b34969a2fef8",
+      "lines": {
+        "ShowWorkspaceWizardAsync": 11
+      },
+      "trialLiterals": [
+        "automatic",
+        "complete-wizard"
+      ]
+    },
+    "Yomori.App/Views/WorkspaceWindow.cs": {
+      "sha256": "fc7cf585b5016884a27ad9a4b0a8001d5c9294d8f05573853e02505cafb92390",
+      "lines": {
+        "AddSlotAsync": 554,
+        "CancelAutoExitAsync": 275,
+        "CheckSlotAsync": 695,
+        "CloseAsync": 786,
+        "ConfirmConnectionAsync": 583,
+        "CopyTaskAsync": 546,
+        "DeleteAsync": 623,
+        "DiscardAsync": 774,
+        "ImportAsync": 634,
+        "InspectAgentAsync": 669,
+        "LaunchAsync": 500,
+        "OpenDesktopAsync": 567,
+        "OpenNoticeAsync": 737,
+        "PollAsync": 284,
+        "PreviewAsync": 601,
+        "QueryAsync": 482,
+        "ReadNoticeAsync": 750,
+        "RefreshAsync": 327,
+        "RequireClean": 613,
+        "ResolveAsync": 444,
+        "SaveTaskAsync": 526,
+        "SendAsync": 426,
+        "ShowRunAsync": 715,
+        "ShutdownAsync": 792,
+        "StartAsync": 705,
+        "StopAsync": 714,
+        "UndoAsync": 617,
+        "WorkspaceWindow": 60
+      },
+      "trialLiterals": [
+        "acknowledge-interruption",
+        "activity",
+        "append-entry",
+        "automatic",
+        "cancel-auto-exit",
+        "changes",
+        "copy-task",
+        "create-entry",
+        "delete-slot",
+        "delete-task",
+        "desktop-prompt",
+        "dismiss-desktop",
+        "history",
+        "import-calendar",
+        "inspect-agent",
+        "notices",
+        "open-desktop",
+        "operation",
+        "preflight",
+        "prepare-shutdown",
+        "preview-import",
+        "read-notice",
+        "repair-agent",
+        "resume",
+        "save-slot",
+        "save-task",
+        "script-lines",
+        "scripts",
+        "settings",
+        "shutdown",
+        "start",
+        "stop",
+        "timeout",
+        "totals",
+        "undo"
+      ]
+    },
+    "Yomori.App/WorkspaceLaunchStore.cs": {
+      "sha256": "8711c1541a2b98a95dccd8ff0e9f20ef831b40e99cf88168fa7970090819ccbb",
+      "lines": {
+        "GetOrCreate": 11
+      },
+      "trialLiterals": []
+    },
+    "Yomori.Host/HostState.MirrorCredential.cs": {
+      "sha256": "c38de408234b57d80423ad463e7547a53102edc4ce693fb0aeff852157c2ab29",
+      "lines": {
+        "IsMirrorRequest": 13
+      }
+    },
+    "Yomori.Host/HostState.cs": {
+      "sha256": "01591bafb43dabce381037f190953fe702eae9a3ded6e9fb3eabed544cd98a83",
+      "lines": {
+        "DispatchAsync": 282,
+        "Project": 640,
+        "Write": 680
+      }
+    }
+  },
+  "commands": [
+    "acknowledge-interruption",
+    "activity",
+    "append-entry",
+    "append-wait",
+    "archive-task",
+    "arguments",
+    "automatic",
+    "calendar-rule",
+    "cancel-auto-exit",
+    "catalog",
+    "changes",
+    "channel-target",
+    "complete-wizard",
+    "configure-channel",
+    "control.live",
+    "copy-slot",
+    "copy-task",
+    "create-entry",
+    "decline-invite",
+    "delete-child",
+    "delete-slot",
+    "delete-task",
+    "desktop-prompt",
+    "diagnostics",
+    "dismiss-desktop",
+    "edit-wait",
+    "findings",
+    "grant-arguments",
+    "grant-replay",
+    "health",
+    "history",
+    "import-calendar",
+    "inspect-agent",
+    "limit-mcp",
+    "manual-input",
+    "mirror-credential",
+    "mirror-credential-prompt",
+    "move-child",
+    "move-entry",
+    "move-slot",
+    "notices",
+    "open-desktop",
+    "operation",
+    "package-cancel",
+    "package-check",
+    "package-inspect",
+    "package-install",
+    "preflight",
+    "prepare-shutdown",
+    "preview-import",
+    "preview-removal",
+    "preview-replay",
+    "profile",
+    "queue-finish",
+    "read-arguments",
+    "read-notice",
+    "read-task-paths",
+    "release-findings",
+    "release-manual",
+    "remove-channel",
+    "remove-entry",
+    "remove-watchdog",
+    "repair-agent",
+    "replace-monitor",
+    "replace-monitor-keep",
+    "reset-rule",
+    "rest-day",
+    "resume",
+    "retime-slot",
+    "revoke-mcp",
+    "save-child",
+    "save-replay",
+    "save-slot",
+    "save-task",
+    "script-lines",
+    "scripts",
+    "settings",
+    "shot-part",
+    "shots",
+    "shutdown",
+    "sky-inspect",
+    "sky-live-instruction",
+    "sky-live-open",
+    "sky-live-prepare",
+    "sky-progress",
+    "sky-review",
+    "snapshot",
+    "start",
+    "stats-page",
+    "stop",
+    "stop-script",
+    "surface-close",
+    "surface-connect",
+    "surface-invite",
+    "surface-mount",
+    "surface-observe",
+    "surface-prepare",
+    "surface-prompt",
+    "surface-released",
+    "surface-renew",
+    "surface-unmount",
+    "task-game",
+    "task-log",
+    "task-paths",
+    "task-picture",
+    "task-stall",
+    "timeout",
+    "toggle-entry",
+    "toggle-queue",
+    "totals",
+    "undo",
+    "update-check",
+    "update-download",
+    "wait-keep-game",
+    "wait-mode"
+  ],
+  "navigation": {
+    "tags": [
+      "home",
+      "multiview",
+      "task-library",
+      "daily-orchestration",
+      "channel-mgmt",
+      "stats",
+      "logs",
+      "channels",
+      "settings"
+    ],
+    "routes": {
+      "task-library": "TaskWorkspacePage",
+      "daily-orchestration": "DailyOrchestrationPage",
+      "legacy-calendar": "DailyOrchestrationPage",
+      "weekly-orchestration": "DailyOrchestrationPage",
+      "date-orchestration": "DailyOrchestrationPage",
+      "stats": "StatsPage",
+      "logs": "LogsPage",
+      "multiview": "RdpMultiViewPage",
+      "channel-mgmt": "ChannelsPage",
+      "settings": "SettingsPage"
+    },
+    "targets": [
+      "ChannelsPage",
+      "DailyOrchestrationPage",
+      "HomePage",
+      "LogsPage",
+      "RdpChannelPage",
+      "RdpMultiViewPage",
+      "SettingsPage",
+      "StatsPage",
+      "TaskWorkspacePage"
+    ]
+  },
+  "scenarios": {
+    "N01": [
+      "Yomori.App/Program.cs#Run Yomori.App/App.xaml.cs#OnLaunched",
+      "Yomori.App/StartupRouting.cs#TryResolveDefault Yomori.App/WorkspaceLaunchStore.cs#GetOrCreate Yomori.App/Views/WorkspaceWindow.Launch.cs#ChooseWorkspaceAsync"
+    ],
+    "N02": [
+      "Yomori.App/Views/MainWindow.xaml.cs#RestoreFromTray",
+      "Yomori.App/StartupRouting.cs#TryParseWorkspace Yomori.App/Views/WorkspaceWindow.cs#ShowRunAsync"
+    ],
+    "N03": [
+      "Yomori.App/Views/MainWindow.xaml.cs#NavigateToCore,NormalizeNavigationTag",
+      "Yomori.App/Views/WorkspaceWindow.Pages.cs#OpenWorkspacePageAsync Yomori.App/Views/WorkspaceWindow.Home.cs#NavigateHome"
+    ],
+    "N04": [
+      "Yomori.App/Views/MainWindow.xaml.cs#SetNavPaneCollapsed,ApplyNarrowLayout,RefreshSideStatus,PlaySideStatusTransition",
+      "Yomori.App/ViewModels/WorkspaceHomeSource.cs#CaptureHomeChannels"
+    ],
+    "N05": [
+      "Yomori.App/Views/MainWindow.xaml.cs#ApplyThemePreference,ApplyBackdrop,SyncSemanticThemePalette Yomori.App/Views/SettingsPage.xaml.cs#OnThemeChanged",
+      "Yomori.App/Views/WorkspaceWindow.Profile.cs#SavePreferenceAsync"
+    ],
+    "N06": [
+      "Yomori.App/Views/MainWindow.xaml.cs#ShuffleWallpaperAsync,PickPinnedWallpaperAsync,RestoreRandomWallpaperAsync,OpenWallpaperFolder",
+      "—"
+    ],
+    "N07": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#StartSectionEntranceAnimation,OnCardGlassChanged Yomori.App/Views/GlassEffectSettings.cs#WriteToDisk",
+      "Yomori.App/Views/SettingsPage.Workspace.cs#SelectWorkspaceSection"
+    ],
+    "N08": [
+      "Yomori.App/Views/MainWindow.xaml.cs#RestoreWindowPlacement,PersistWindowPlacement,OnWindowActivated",
+      "—"
+    ],
+    "N09": [
+      "Yomori.App/Views/MainWindow.ScriptSettings.cs#GuardScriptSettingsLeaveAsync,StartAfterSavingScriptSettingsAsync,TryLeaveScriptSettingsBeforeCloseAsync",
+      "Yomori.App/Views/WorkspaceWindow.cs#RequireClean,DiscardAsync"
+    ],
+    "N10": [
+      "Yomori.App/App.xaml.cs#OnLaunched",
+      "Yomori.App/Views/WorkspaceWindow.cs#LaunchAsync,PollAsync,RefreshAsync,QueryAsync,SendAsync,ResolveAsync"
+    ],
+    "N11": [
+      "Yomori.App/Views/MainWindow.xaml.cs#SwitchWorkspaceAsync",
+      "Yomori.App/Views/WorkspaceWindow.Pages.cs#OpenChannelsAsync,OpenTasksAsync,CloseWorkspacePages Yomori.App/Views/WorkspaceWindow.Home.cs#OpenHomeAsync"
+    ],
+    "R01": [
+      "Yomori.App/Views/HomePage.xaml.cs#RefreshRunningState,OnHudTabQueueClicked,OnToggleQuickDrawerClicked Yomori.App/Views/MainWindow.xaml.cs#ApplyRunFocusLayout",
+      "Yomori.App/ViewModels/WorkspaceHomeSource.cs#CaptureHomeCalendar,WatchHomeChannels"
+    ],
+    "R02": [
+      "Yomori.App/Views/HomePage.xaml.cs#OnHeroStartClicked Yomori.App/Views/MainWindow.CalendarHeader.cs#StartTodayFromHeaderAsync",
+      "Yomori.App/ViewModels/WorkspaceHomeSource.cs#Start Yomori.App/Views/WorkspaceWindow.cs#CheckSlotAsync,StartAsync"
+    ],
+    "R03": [
+      "Yomori.App/Views/MainWindow.xaml.cs#OnPauseClicked,OnResumeClicked,OnCurrentChannelFlyoutOpening",
+      "Yomori.App/ViewModels/WorkspaceHomeSource.cs#Pause,Resume"
+    ],
+    "R04": [
+      "Yomori.App/Views/MainWindow.xaml.cs#OnStopClicked,BeginStopPending,RetryStop Yomori.App/Views/HomePage.xaml.cs#OnHeroStopClicked",
+      "Yomori.App/Views/WorkspaceWindow.cs#StopAsync Yomori.App/Views/WorkspaceWindow.Calendar.cs#StopScriptAsync,StopChannelAsync"
+    ],
+    "R05": [
+      "Yomori.App/Views/MainWindow.xaml.cs#OnRootKeyDown Yomori.App/Views/MainWindow.SkydiveHeader.cs#CancelHeaderDrive",
+      "Yomori.App/Views/WorkspaceSkyConsole.Session.cs#Stop"
+    ],
+    "R06": [
+      "Yomori.App/Views/MainWindow.xaml.cs#OnShutdownPromptRequested,OnCancelShutdownClicked,ScheduleAutoExit",
+      "Yomori.App/Views/WorkspaceWindow.cs#CancelAutoExitAsync"
+    ],
+    "C01": [
+      "Yomori.App/Models/CloseDecision.cs#Decide,PersistFor Yomori.App/Views/MainWindow.xaml.cs#HandleCloseRequestAsync",
+      "Yomori.App/Views/WorkspaceWindow.cs#CloseAsync"
+    ],
+    "C02": [
+      "Yomori.App/Views/MainWindow.xaml.cs#HideToTray,EnsureTray,OnTrayStartStop",
+      "Yomori.App/Views/WorkspaceWindow.cs#CloseAsync"
+    ],
+    "C03": [
+      "Yomori.App/Views/MainWindow.xaml.cs#RequestExit,RunWindowCleanup",
+      "Yomori.App/Views/WorkspaceWindow.cs#CloseAsync Yomori.App/Views/WorkspaceWindow.Graphics.cs#ReleaseDisplays"
+    ],
+    "C04": [
+      "Yomori.App/Views/MainWindow.xaml.cs#ApplyCloseOutcome,BeginRequestExit",
+      "Yomori.App/Views/WorkspaceWindow.cs#ShutdownAsync"
+    ],
+    "C05": [
+      "Yomori.App/Views/MainWindow.xaml.cs#TryFlushAutoSave",
+      "Yomori.App/Views/WorkspaceWindow.Launch.cs#ChooseWorkspaceAsync"
+    ],
+    "T01": [
+      "Yomori.App/Views/TaskWorkspacePage.Library.cs#OnSearch,OnFilter,NewTaskAsync,SaveLibraryAsync,ShowReferencesAsync",
+      "Yomori.App/Views/WorkspaceWindow.cs#SaveTaskAsync,CopyTaskAsync,DeleteAsync Yomori.App/Views/WorkspaceWindow.Pages.cs#WorkspaceTaskActionAsync Yomori.App/Views/TaskWorkspacePage.Workspace.cs#ShowArchived"
+    ],
+    "T02": [
+      "Yomori.App/Views/TaskEditorControl.xaml.cs#OnAddSubtaskClick,MoveEditingSubtask,OnApplyLogPresetClick Yomori.App/Views/TaskEditorControl.ScriptSettings.cs#SaveScriptSettingsDraftAsync",
+      "Yomori.App/Views/WorkspaceWindow.Steps.cs#ChildDialogAsync,ChangeChildAsync,EditLogAsync,ArgumentsAsync,TaskPathsAsync"
+    ],
+    "T03": [
+      "Yomori.App/Views/TaskWorkspacePage.Calendar.cs#SetRule,RestAsync,RestoreAsync Yomori.App/Views/DailyOrchestrationPage.Plan.cs#OnAddSlot,OnEditSlot,DeleteSlotAsync Yomori.App/Views/DailyOrchestrationPage.xaml.cs#SaveAsync",
+      "Yomori.App/Views/WorkspaceWindow.Calendar.cs#ReadRuleAsync,OverrideAsync,MoveSlotAsync,CopySlotAsync,RetimeSlotAsync Yomori.App/Views/WorkspaceWindow.cs#AddSlotAsync"
+    ],
+    "T04": [
+      "Yomori.App/Views/DailyOrchestrationPage.Channels.cs#CommitDragMove,OnMoveEntryToChannel Yomori.App/Views/DailyOrchestrationPage.Plan.cs#OnAddWait,OnFinish",
+      "Yomori.App/Views/WorkspaceWindow.Calendar.cs#QueueFinishAsync,EditEntryAsync Yomori.App/Views/WorkspaceWindow.Reorder.cs#ReorderAsync Yomori.App/Views/WorkspaceWindow.Pages.cs#WorkspaceDayEditAsync Yomori.App/Views/TaskWorkspacePage.Workspace.cs#AcceptDayDrop"
+    ],
+    "T05": [
+      "Yomori.App/Views/TaskWorkspacePage.xaml.cs#OnShortcut Yomori.App/Views/DailyOrchestrationPage.Channels.cs#Undo",
+      "Yomori.App/Views/WorkspaceWindow.cs#UndoAsync"
+    ],
+    "T06": [
+      "Yomori.App/Views/TaskWorkspacePage.Library.cs#ImportAsync,OnBackup,OnRestoreBackup",
+      "Yomori.App/Views/WorkspaceWindow.cs#ImportAsync"
+    ],
+    "T07": [
+      "Yomori.App/Views/TaskEditorControl.xaml.cs#UpdateTimeoutHint,OnDetailTextChanged",
+      "Yomori.App/Views/WorkspaceWindow.Steps.cs#DurationAsync,RemoveWatchdogAsync,StallTaskAsync,PictureTaskAsync,GameCleanupAsync,WaitModeAsync"
+    ],
+    "T08": [
+      "Yomori.App/Views/TaskEditorControl.xaml.cs#OnBrowseSubtaskProfile,BuildGuiImageEditor",
+      "Yomori.App/Views/WorkspaceWindow.Steps.cs#ReplayDialogAsync,ReplayGrantAsync,ArgumentsAsync"
+    ],
+    "T09": [
+      "Yomori.App/Views/TaskEditorControl.SubtaskScreenshot.cs#OnCaptureSubtaskScreenshot,SaveScreenshotPoint Yomori.App/Views/TaskEditorControl.xaml.cs#BuildGuiImageEditor",
+      "Yomori.App/Views/WorkspaceWindow.Steps.cs#ReplayDialogAsync"
+    ],
+    "T10": [
+      "Yomori.App/Views/TaskEditorControl.ScriptCatalog.cs#ShowScriptCatalogAsync,OnChooseScriptDirectory",
+      "Yomori.App/Views/WorkspaceWindow.Packages.cs#SearchAsync,PickProgramAsync,UseEntryAsync"
+    ],
+    "T11": [
+      "Yomori.App/Views/TaskEditorControl.ScriptCatalog.cs#TransferScriptAsync,OnScriptMirrorChyanClick,OnCancelScriptTransfer",
+      "Yomori.App/Views/WorkspaceWindow.Packages.cs#RequestPackageAsync,InstallAsync,CancelTransferAsync"
+    ],
+    "T12": [
+      "Yomori.App/Views/MainWindow.ScriptAdaptations.cs#ScheduleScriptAdaptationChecks Yomori.App/Views/SettingsPage.xaml.cs#OnCheckScriptAdaptation",
+      "—"
+    ],
+    "D01": [
+      "Yomori.App/Views/ChannelsPage.xaml.cs#OnCreate,OnSaveChannelEdits,OnChannelResolutionChanged,OnOpenChannelBridgeFolder",
+      "Yomori.App/Views/ChannelsPage.Workspace.cs#SaveAsync,EditTargetAsync Yomori.App/Views/WorkspaceWindow.Pages.cs#OpenChannelsAsync"
+    ],
+    "D02": [
+      "Yomori.App/Views/ChannelsPage.xaml.cs#CreateLocalUserFlowAsync,OnConfirmAdminGrant,OnSaveChannelCredential,OnClearChannelCredential,OnControlLockChanged Yomori.App/Views/RdpMultiViewPage.Logoff.cs#OnLogoffClicked",
+      "Yomori.App/Views/ChannelsPage.Workspace.cs#EditTargetAsync"
+    ],
+    "D03": [
+      "Yomori.App/Views/ChannelsPage.xaml.cs#OnRemoveChannel",
+      "Yomori.App/Views/WorkspaceWindow.Profile.cs#RemoveConfiguredAsync"
+    ],
+    "D04": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnRefreshChannelReadiness,OnDeployChannelAgent,OnRemoveAgent",
+      "Yomori.App/Views/WorkspaceWindow.cs#InspectAgentAsync"
+    ],
+    "D05": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnRdpRedetect,OnRdpUnlock,OnRdpRestoreRegistry,OnRdpUninstall",
+      "Yomori.App/Views/WorkspaceWindow.Wizard.cs#ShowWorkspaceWizardAsync"
+    ],
+    "S01": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnGeneralBooleanSettingToggled,OnShowEmbeddedRdpFpsToggled,OnUuFixToggled,OnAutoReturnToggled",
+      "Yomori.App/Views/SettingsPage.Workspace.cs#SelectWorkspaceSection Yomori.App/Views/WorkspaceWindow.Profile.cs#AddProfileControls,SavePreferenceAsync"
+    ],
+    "S02": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnExport,OnImport,OnOpenConfigFolder,OnOpenLogFolder",
+      "Yomori.App/Views/WorkspaceWindow.Profile.cs#RenderPreferences"
+    ],
+    "S03": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnUpdateChannelChanged,OnUpdateProxyModeChanged,OnCheckUpdate,OnUpdateInstallerClicked",
+      "Yomori.App/Views/WorkspaceWindow.Packages.cs#DownloadUpdateAsync"
+    ],
+    "S04": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnSaveMirrorChyanCdk,OnSaveGitHubToken",
+      "Yomori.App/Views/WorkspaceWindow.Packages.cs#EditMirrorAsync"
+    ],
+    "S05": [
+      "Yomori.App/Views/SettingsPage.WindowsStartup.cs#OnWindowsStartupToggled",
+      "—"
+    ],
+    "S06": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnTelemetryUploadToggled,OnImportTaskLogModel,OnExternalLogUsage,OnExternalLogPrune",
+      "Yomori.App/Views/WorkspaceWindow.Policy.cs#AddPolicyControls Yomori.App/Views/WorkspaceWindow.Profile.cs#SavePreferenceAsync"
+    ],
+    "S07": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnHangDumpToggled,OnExportDiagnostic",
+      "—"
+    ],
+    "S08": [
+      "Yomori.App/Views/SettingsPage.Extensions.cs#OnPickExtensionDirectory,OnRescanExtensionPreflight",
+      "—"
+    ],
+    "S09": [
+      "Yomori.App/Views/InitWizardDialog.xaml.cs#Start,OnNextClick,OnRetryClick,OnFinishClick",
+      "Yomori.App/Views/WorkspaceWindow.Wizard.cs#ShowWorkspaceWizardAsync"
+    ],
+    "S10": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnMcpEnabledToggled",
+      "Yomori.App/Views/WorkspaceWindow.Policy.cs#AddLaunchPermissions,AdditionalRights,OperationsAsync Yomori.App/Views/WorkspaceProgramSelection.cs#Match"
+    ],
+    "S11": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnMcpEnabledToggled,OnWindowVideoToggled,OnCopyMcpEndpoint",
+      "Yomori.App/Views/WorkspaceWindow.Policy.cs#LimitMcpAsync,RevokeMcpAsync"
+    ],
+    "S12": [
+      "Yomori.App/Views/DailyOrchestrationPage.Plan.cs#OnCalendarModeToggled",
+      "Yomori.App/Views/WorkspaceWindow.Policy.cs#AddLaunchPermissions"
+    ],
+    "S13": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnSectionNavSelectionChanged",
+      "—"
+    ],
+    "G01": [
+      "Yomori.App/Views/ChannelsPage.xaml.cs#OnEmbedConnect Yomori.App/Views/RdpChannelPage.xaml.cs#OnConnectPreviewClicked",
+      "Yomori.App/Views/WorkspaceWindow.cs#OpenDesktopAsync,ConfirmConnectionAsync Yomori.App/Views/WorkspaceWindow.Graphics.cs#ConnectGraphicsAsync,ReattachAsync"
+    ],
+    "G02": [
+      "Yomori.App/Views/RdpChannelPage.xaml.cs#OnConnectPreviewClicked",
+      "Yomori.App/Views/WorkspaceWindow.Graphics.cs#ConnectGraphicsAsync"
+    ],
+    "G03": [
+      "Yomori.App/Views/RdpMultiViewPage.xaml.cs#OnCellPromoteRequested,OnSplitterPointerReleased,OnNextPageClicked Yomori.App/Views/RdpMultiViewPage.Swap.cs#SwapSlots",
+      "Yomori.App/Views/WorkspaceDisplay.cs#Layout Yomori.App/Views/WorkspaceLayout.cs#Fit Yomori.App/Views/WorkspaceWindow.Graphics.cs#JoinBoardAsync"
+    ],
+    "G04": [
+      "Yomori.App/Views/RdpChannelWindow.cs#RdpChannelWindow Yomori.App/Views/RdpMultiViewPage.FullScreen.cs#OnCellFullScreen",
+      "Yomori.App/Views/WorkspaceWindow.cs#PreviewAsync Yomori.App/Views/WorkspacePreviewWindow.cs#Refresh Yomori.App/Views/WorkspaceWindow.Graphics.cs#PopOutAsync,TransferAsync"
+    ],
+    "G05": [
+      "Yomori.App/Views/RdpSurfaceCell.xaml.cs#OnMuteClicked,OnDisconnectClicked",
+      "Yomori.App/Views/WorkspaceTile.cs#RenewAsync,UnmountAsync Yomori.App/Views/WorkspaceWindow.Graphics.cs#HideGraphicsAsync,DisconnectGraphicsAsync,ChangeObservationAsync"
+    ],
+    "G06": [
+      "Yomori.App/Views/RdpSurfaceCell.xaml.cs#OnLockClicked,OnRelativeMouseClicked Yomori.App/Views/MainWindow.xaml.cs#ReleaseWindowedKeysInCurrentPage",
+      "Yomori.App/Views/WorkspaceDisplay.Input.cs#AttachManualControl,SendAsync Yomori.App/Views/WorkspaceTile.cs#ClaimAsync,ReleaseControlAsync"
+    ],
+    "G07": [
+      "Yomori.App/Views/RdpChannelPage.xaml.cs#OnToggleEventsClicked,OnClearExternalLogsClicked",
+      "Yomori.App/Views/WorkspaceWindow.Shots.cs#ShowShotsAsync Yomori.App/Views/WorkspaceWindow.Steps.cs#RenderActivity"
+    ],
+    "K01": [
+      "Yomori.App/Views/SettingsPage.Skydive.cs#SaveSkyConfig,SaveSkyProfile,RefreshVoiceDevicesAsync",
+      "Yomori.App/Views/WorkspaceWindow.Sky.cs#AddSkyPreferences,SelectSkyDeviceAsync Yomori.App/Views/WorkspaceWindow.SkyAccount.cs#EditSkyEngineAsync"
+    ],
+    "K02": [
+      "Yomori.App/Views/SettingsPage.Skydive.cs#ReadSkyAccountAsync,SkyAccountAction",
+      "Yomori.App/Views/WorkspaceWindow.SkyAccount.cs#SkyAccountAsync"
+    ],
+    "K03": [
+      "Yomori.App/Views/MainWindow.SkydiveHeader.cs#StartDriveAsync,RevokeSkydive Yomori.App/Views/MainWindow.SkyAgent.cs#FinishExternal",
+      "Yomori.App/Views/WorkspaceDisplay.Live.cs#AttachLiveConsole,ApproveLiveControlAsync Yomori.App/Views/WorkspaceSkyConsole.cs#Bind Yomori.App/Views/WorkspaceSkyConsole.Session.cs#Submit,Stop Yomori.App/Views/WorkspaceTile.cs#ReviewSkyAsync"
+    ],
+    "K04": [
+      "Yomori.App/Views/MainWindow.SkydiveHeader.cs#ListDriveWindowsAsync",
+      "Yomori.App/Views/WorkspaceTile.cs#InspectSkyAsync"
+    ],
+    "L01": [
+      "Yomori.App/Views/StatsPage.xaml.cs#OnDateClick,OnOpenFolder,OnOpenBridgeFolder",
+      "Yomori.App/ViewModels/WorkspacePageSource.cs#ReadStatsAsync,CaptureStatsTimelineArchiveSources Yomori.App/Views/WorkspaceWindow.cs#RefreshAsync"
+    ],
+    "L02": [
+      "Yomori.App/Views/LogsPage.xaml.cs#OnLevelSegmentedChanged,OnFollowChanged,OnClear,OnUndoClear,OnOpenFolder",
+      "Yomori.App/ViewModels/WorkspacePageSource.cs#AttachLogPage,ClearLogsWithUndo,RestoreClearedLogs,OpenDirectory"
+    ],
+    "L03": [
+      "Yomori.App/Views/StatsPage.ErrorLog.cs#ReadTimelineLogAnalysis,SaveTimelineLogAnalysis,LoadTimelineErrorLogAsync",
+      "Yomori.App/Views/WorkspaceWindow.Findings.cs#ReadFindingsAsync,ReleaseFindingsAsync Yomori.App/ViewModels/WorkspacePageSource.cs#ReleaseUnusedTimeline"
+    ],
+    "L04": [
+      "Yomori.App/Views/MainWindow.xaml.cs#OnNotificationClicked,OnDeleteNotificationClicked,OnMarkAllNotificationsRead,OnClearNotifications",
+      "Yomori.App/Views/WorkspaceWindow.cs#OpenNoticeAsync,ReadNoticeAsync"
+    ],
+    "L05": [
+      "Yomori.App/Views/SettingsPage.xaml.cs#OnGeneralBooleanSettingToggled Yomori.App/Views/MainWindow.xaml.cs#OnVmNotificationsChanged",
+      "Yomori.App/Views/WorkspaceWindow.Profile.cs#RenderPreferences Yomori.App/Views/WorkspaceWindow.cs#WorkspaceWindow"
+    ]
+  }
+}

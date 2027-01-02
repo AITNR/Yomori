@@ -25,8 +25,15 @@ public sealed partial class TaskEditorControl
         SubtaskScreenshotStatus.Text = string.Empty;
         if (draft is null || string.IsNullOrWhiteSpace(draft.ProfilePath)) return;
 
-        var preview = Path.ChangeExtension(draft.ProfilePath, ".preview.png");
-        if (File.Exists(preview))
+        if (draft.ReplayAsset?.Preview is { } bytes)
+        {
+            using var memory = new MemoryStream(bytes, writable: false);
+            using var stream = memory.AsRandomAccessStream();
+            var bitmap = new BitmapImage();
+            bitmap.SetSource(stream);
+            SubtaskScreenshotPreview.Source = bitmap;
+        }
+        else if (GuiProfileArtifactStore.LocalPreview(draft.ProfilePath) is { } preview)
         {
             SubtaskScreenshotPreview.Source = new BitmapImage(new Uri(Path.GetFullPath(preview)));
         }
@@ -197,11 +204,13 @@ public sealed partial class TaskEditorControl
         var index = parent.Subtasks.IndexOf(source);
         if (index < 0 || expected is null || !SameSubtask(parent.Subtasks[index], expected)) return false;
 
+        SubtaskConfig? replacement = null;
         var result = VM.SaveSubtaskScreenshotProfile(snapshot, x, y, diagnosticId, profile =>
         {
             var updated = parent.Subtasks.ToList();
             updated[index] = draft.Clone();
             updated[index].ProfilePath = profile;
+            replacement = updated[index];
             updated[index].Sanitize();
             return SaveSubtasksWithUndo(parent, updated, token: token);
         }, profile =>
@@ -216,13 +225,17 @@ public sealed partial class TaskEditorControl
 
         try
         {
+            if (result.Asset != null && replacement?.ProfilePath == result.ProfilePath)
+                replacement.ReplayAsset = result.Asset;
             draft.ProfilePath = result.ProfilePath;
+            draft.ReplayAsset = result.Asset;
             UpdateSubtaskScreenshotPanel(draft);
         }
         catch (Exception ex)
         {
-            FailureLog.Write("subtask-capture.refresh-saved-marker", ex, diagnosticId);
-            ShowToggleNotice($"截图已保存，无法刷新预览：{ex.Message}", "知道了", null);
+            if (ex is OperationCanceledException) return true;
+            FailureLog.Write("subtask-capture.refresh-saved-marker", level: FailureLog.Level.Warning, localOnly: true, coalesce: true);
+            ShowToggleNotice("标注已加入草稿，无法刷新本地预览。", "知道了", null);
         }
         return true;
     }

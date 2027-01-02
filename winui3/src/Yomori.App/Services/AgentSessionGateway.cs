@@ -406,7 +406,7 @@ public sealed class AgentSessionGateway : IRdpChannelGateway, IConditionalComman
 
     public bool SupportsPause => _server.SupportsPause;
 
-    public bool WritePause(string commandId, bool paused) => _server.SendPause(commandId, paused);
+    public bool WritePause(string commandId, bool paused) => _server.WritePause(commandId, paused);
 
     public bool WriteStop(string commandId, bool emergency) => WriteStop(commandId, emergency, stopScriptOnly: false);
 

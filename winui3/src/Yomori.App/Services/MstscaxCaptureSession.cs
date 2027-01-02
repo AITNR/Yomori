@@ -38,7 +38,7 @@ public sealed class MstscaxCaptureSession : IDisposable
     private const string ChannelTag = "[mstscax-capture]";
 
     private readonly string _channelId;
-    private readonly IMstscaxSurface _surface;
+    private readonly IMstscaxSurface? _surface;
     private readonly DispatcherQueue _dispatcher;
     private readonly Action<string>? _log;
     private static long s_nextSessionInstance;
@@ -96,18 +96,29 @@ public sealed class MstscaxCaptureSession : IDisposable
         _log = log;
     }
 
+    // Viewer-only attachment to an existing cloaked top-level window. Never creates or reconnects an ActiveX session.
+    internal MstscaxCaptureSession(string channelId, IntPtr source, DispatcherQueue dispatcher, Action<string>? log)
+    {
+        if (source == IntPtr.Zero) throw new ArgumentException(nameof(source));
+        _mountLease = new SurfaceMountLease(_surfaceState);
+        _channelId = channelId;
+        _sourceHwnd = source;
+        _dispatcher = dispatcher;
+        _log = log;
+    }
+
     // ---------------- 定向输入透传 ----------------
     //
     // 捕获只负责「看」，输入必须回到宿主进程才有意义（控件在那边）。
     // 会话本身不重新实现坐标换算，直接交给 surface —— 它知道控件客户区尺寸。
 
     public bool SendPointer(string action, string? button, double normalizedX, double normalizedY, int delta,
-        Action<string>? log) => _surface.SendPointer(action, button, normalizedX, normalizedY, delta, log);
+        Action<string>? log) => _surface != null && _surface.SendPointer(action, button, normalizedX, normalizedY, delta, log);
 
     public bool SendKey(int virtualKey, int scanCode, bool down, int modifiers, Action<string>? log)
-        => _surface.SendKey(virtualKey, scanCode, down, modifiers, log);
+        => _surface != null && _surface.SendKey(virtualKey, scanCode, down, modifiers, log);
 
-    public bool SendText(string text, Action<string>? log) => _surface.SendText(text, log);
+    public bool SendText(string text, Action<string>? log) => _surface != null && _surface.SendText(text, log);
 
     /// <summary>捕获是否正在跑（已绑视图且会话已启动）。</summary>
     public bool IsRunning => _session is not null;
@@ -133,14 +144,14 @@ public sealed class MstscaxCaptureSession : IDisposable
     internal bool RequestStallSample(object owner, long nowMs)
     {
         if (_disposed || !IsRunning || _panel is not { IsLoaded: true } ||
-            !_swapChainAttached || _surface.State != MstscaxSurfaceState.Connected) return false;
+            !_swapChainAttached || _surface?.State != MstscaxSurfaceState.Connected) return false;
         (_stallProbe ??= new(_channelId)).Request(owner, _captureRevision, nowMs);
         return true;
     }
 
     internal PreviewStallSample? TakeStallSample(object owner, long nowMs)
         => _context is null || !IsRunning || _panel is not { IsLoaded: true } ||
-            _surface.State != MstscaxSurfaceState.Connected
+            _surface?.State != MstscaxSurfaceState.Connected
                 ? null : _stallProbe?.TryTake(owner, _context, _captureRevision, nowMs);
 
     internal void ReportPreviewStallState(int revision, SurfaceStallState state)
@@ -534,7 +545,7 @@ public sealed class MstscaxCaptureSession : IDisposable
             // Stage the actual frame going to the swap chain. A failed Present goes through
             // Fault/StopCapture and drops the pending sample before the UI can consume it.
             if (_stallProbe is { } probe && _device is { } device)
-                probe.QueueForPresent(frame, device, _context, source, revision);
+                probe.QueueForPresent(frame, static value => value.SystemRelativeTime, device, _context, source, revision);
 
             // 不等待 vsync：UI 线程在这里阻塞会拖慢整个 XAML 树；
             // 帧节奏本来就由捕获源决定，合成器自己会在下一次合成时取最新内容。

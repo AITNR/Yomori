@@ -549,6 +549,7 @@ impl Owner {
     }
     fn switched(&self) -> bool {
         self.pinned.as_ref().is_some_and(|(clock, at)| clock.load(Ordering::Acquire) != *at)
+            || self.target.as_ref().is_some_and(BoundWindow::live_revoked)
     }
     fn expired(&self, now: Instant) -> bool {
         self.closing
@@ -582,6 +583,9 @@ pub(crate) struct Job {
     budget: Duration,
 }
 impl InputState {
+    pub(crate) fn tracking_window_job(&self) -> bool {
+        self.automation.as_ref().is_some_and(|o| o.running && o.pinned.is_some() && o.scope == "sky-r2")
+    }
     pub(crate) fn streaming_source(&self,key:&str)->bool {
         self.automation.as_ref().is_some_and(|o|o.sky() && o.reference==key && !o.expired(Instant::now()))
     }
@@ -908,7 +912,7 @@ impl InputState {
             None
         };
         let budget = plan.budget(c.hold_ms, o.local())?;
-        if o.scope == "sky-r3" {
+        if o.scope == "sky-r3" || frames.bound_window(&o.reference) {
             let snapshot = frames.pinned_clock(&o.reference)?;
             if !o.held.0.is_empty() && o.switched() { return Err("INPUT_TARGET".into()); }
             o.pinned = Some(snapshot);
@@ -1363,6 +1367,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bound_job_tracks_capture_thread_until_release() {
+        let mut state = InputState::default();
+        let id = "a".repeat(32);
+        state.open_automation(&id, "sky-r2", "source").unwrap();
+        assert!(!state.tracking_window_job());
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(4));
+        let owner = state.automation.as_mut().unwrap();
+        owner.running = true;
+        owner.pinned = Some((clock.clone(), 4));
+        assert!(state.tracking_window_job());
+        clock.fetch_add(2, Ordering::AcqRel);
+        assert!(state.automation.as_ref().unwrap().switched());
+        state.stop_automation(Some(&id)).unwrap();
+        assert!(!state.tracking_window_job());
+    }
     #[test]
     fn local_control_requires_matching_source_and_progress() {
         let mut state = InputState::default();

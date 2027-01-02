@@ -109,8 +109,8 @@ internal sealed class DirectFrameSlot : IDisposable
                         throw new Win32Exception(aclError, "无法建立只读帧 ACL");
                     try
                     {
-                        var sa = new RdpD3DRenderer.Win32SecurityAttributes {
-                            nLength = (uint)Marshal.SizeOf<RdpD3DRenderer.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
+                        var sa = new SharedTextureHandle.Win32SecurityAttributes {
+                            nLength = (uint)Marshal.SizeOf<SharedTextureHandle.Win32SecurityAttributes>(), lpSecurityDescriptor = sd };
                         stage = "frame-slot.create-file-mapping";
                         _outputHandle = CreateFileMappingW(new IntPtr(-1), ref sa, 4, 0, (uint)bytes + 16, Resource);
                         var mappingError = Marshal.GetLastPInvokeError();
@@ -160,7 +160,7 @@ internal sealed class DirectFrameSlot : IDisposable
     {
         if (!DirectGpuControlBlock.TryCreateSecurityDescriptorForSid(sid, out var sd, out var error, readOnly))
             throw new Win32Exception(error, "无法建立共享纹理 ACL");
-        try { return new SafeFileHandle(RdpD3DRenderer.CreateNamedTextureHandle(texture, name, sd, readOnly), true); }
+        try { return new SafeFileHandle(SharedTextureHandle.CreateNamedTextureHandle(texture, name, sd, readOnly), true); }
         finally { DirectGpuControlBlock.FreeSecurityDescriptor(sd, _channel); }
     }
 
@@ -200,6 +200,25 @@ internal sealed class DirectFrameSlot : IDisposable
             }
         }
         return true;
+    }
+
+    // For a local subscriber, never expose the producer's writable texture to the encoder.
+    // Hold the reader key until the synchronous encoder has finished using the resource.
+    internal void ConsumeReadOnly(string resource, Action<IntPtr> encode)
+    {
+        const string prefix = @"Local\YomoriRead_";
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (!_buffered || _input != null || !resource.StartsWith(prefix, StringComparison.Ordinal) ||
+            !Guid.TryParseExact(resource.AsSpan(prefix.Length), "N", out var id) || id == Guid.Empty ||
+            resource != prefix + id.ToString("N")) throw new InvalidDataException();
+        using var device = _device.QueryInterface<ID3D11Device1>();
+        using var texture = device.OpenSharedResourceByName<ID3D11Texture2D>(resource, Vortice.Direct3D11.SharedResourceFlags.Read);
+        var desc = texture.Description;
+        if (desc.Width != _description.Width || desc.Height != _description.Height || desc.Format != _description.Format ||
+            desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDescription.Count != 1 ||
+            !desc.MiscFlags.HasFlag(ResourceOptionFlags.SharedKeyedMutex)) throw new InvalidDataException();
+        using var mutex = texture.QueryInterface<IDXGIKeyedMutex>();
+        Transfer("frame-slot.read-only-video", mutex, 1, 0, () => encode(texture.NativePointer));
     }
 
     private int _publishingThread;
@@ -419,7 +438,7 @@ internal sealed class DirectFrameSlot : IDisposable
     }
 
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileMappingW(IntPtr file, ref RdpD3DRenderer.Win32SecurityAttributes security,
+    private static extern SafeFileHandle CreateFileMappingW(IntPtr file, ref SharedTextureHandle.Win32SecurityAttributes security,
         uint protect, uint high, uint low, string name);
     [DllImport("kernel32", SetLastError = true)]
     private static extern IntPtr MapViewOfFile(SafeFileHandle handle, uint access, uint high, uint low, nuint bytes);

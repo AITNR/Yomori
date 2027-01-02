@@ -372,6 +372,8 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
         supports_pause: true,
         conditional_queue_terminal: true,
         raw_log_v1: true,
+        workspace_replay_v1: std::env::args_os().any(|arg| arg == "--workspace-agent"),
+        workspace_cleanup_v1: std::env::args_os().any(|arg| arg == "--workspace-agent"),
     }).map_err(|_| "写线程已退出".to_string())?;
 
     let reply = read_frame_within(&mut reader, HANDSHAKE_TIMEOUT)?.ok_or("握手没有回应")?;
@@ -424,7 +426,12 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
             let mut last_failure = None::<Instant>;
             let mut identity_samples = Vec::<u64>::new();
             loop {
-                let work = mcp_rx.recv_timeout(Duration::from_secs(1));
+                // The foreground hook runs on this thread. While a bound window job is
+                // sleeping between events it still needs timely A -> B -> A notifications.
+                let wait = if owner.window_input.lock().unwrap().tracking_window_job() {
+                    Duration::from_millis(10)
+                } else { Duration::from_secs(1) };
+                let work = mcp_rx.recv_timeout(wait);
                 windows.sync_window_epoch(owner.window_input.lock().unwrap().epoch());
                 windows.expire_capture();
                 let McpWork { call, process_exe, window_input, after_input_sequence, queued, timing_start, diagnostics } = match work {
@@ -493,6 +500,21 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         probes.probe(&mut windows, &call, process_exe.as_deref().unwrap_or_default(), epoch, leased)
                             .unwrap_or_else(|e| desktop::fail_reply(&call.id, e))
                     }
+                    "sky_live_window_check_v1" => {
+                        let (epoch, video_epoch) = {
+                            let state = owner.window_input.lock().unwrap();
+                            (state.epoch(), state.video_epoch())
+                        };
+                        let valid = || {
+                            let state = owner.window_input.lock().unwrap();
+                            !closed.load(Ordering::Acquire) && !abort_mcp.load(Ordering::Acquire)
+                                && !owner.busy.load(Ordering::SeqCst) && !owner.legacy_uncertain.load(Ordering::Acquire)
+                                && state.epoch() == epoch && state.video_epoch() == video_epoch
+                        };
+                        if valid() && probes.live_target(&call, process_exe.as_deref().unwrap_or_default(), epoch, video_epoch).is_ok() && valid() {
+                            desktop::reply_data(call.id, video::LIVE_WINDOW.into())
+                        } else { desktop::fail_reply(&call.id, "SKY_TARGET_NOT_VERIFIED") }
+                    }
                     "sky_select_v1" if matches!(call.button.as_str(), "choose" | "clear") => {
                         match windows.choose_sky_window(&call.key,call.button=="clear") {
                             Ok(data) => desktop::reply_data(call.id,data),
@@ -557,7 +579,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                         }
                     }
                     "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "gpu_v2_confirm" => {
-                        let (epoch,leased,owns)={let s=owner.window_input.lock().unwrap();(s.epoch(),s.capture_leased(),s.owns_lease(&call.button))};
+                        let (epoch,video_epoch,leased,owns)={let s=owner.window_input.lock().unwrap();(s.epoch(),s.video_epoch(),s.capture_leased(),s.owns_lease(&call.button))};
                         windows.sync_window_epoch(epoch);
                         if call.op=="gpu_v2_confirm" {
                             let valid = match windows.sampled_source(&call) {
@@ -598,7 +620,7 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                                 valid(0) && owner.window_input.lock().unwrap().take_zero_read(&call.key,call.delta);
                             let result=if zero {
                                 Ok(desktop::reply_data(call.id.clone(),format!("sky_unwritten_v1:{}",call.delta)))
-                            } else { windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,leased,owns,timing.as_mut(),valid) };
+                            } else { windows.gpu_v2(&call,process_exe.as_deref().unwrap_or_default(),epoch,(&probes,video_epoch),leased,owns,timing.as_mut(),valid) };
                             let result = match result {
                                 Err(e) if e == "SKY_POLL_UNWRITTEN" && adaptive && call.end_x == 1 && valid(0) =>
                                     Ok(desktop::reply_data(call.id.clone(), "sky_poll_unwritten_v1".into())),
@@ -636,6 +658,8 @@ fn once(config: &SessionConfig, shared: &Arc<Shared>) -> Result<String, String> 
                     "window_input_capabilities" if call.text == "sky-receipt-v2" => desktop::reply_data(call.id, "sky-receipt-v2".into()),
                     "window_input_capabilities" if call.text == "sky-sample-v1" => desktop::reply_data(call.id, "sky-sample-v1".into()),
                     "window_input_capabilities" if call.text == "sky-frame-v1" => desktop::reply_data(call.id, "sky-frame-v1".into()),
+                    "window_input_capabilities" if call.text == "sky-bound-window-v1" => desktop::reply_data(call.id, call.text),
+                    "window_input_capabilities" if call.text == video::LIVE_WINDOW => desktop::reply_data(call.id, call.text),
                     "window_input_capabilities" if call.text == "unified_input_v1" => desktop::reply_data(call.id, "unified_input_v1".into()),
                     "window_input_capabilities" if call.text == "mcp-receipt-v1" => desktop::reply_data(call.id, "mcp-receipt-v1".into()),
                     "input_batch_v1" => {
@@ -1207,12 +1231,15 @@ fn read_loop<R: std::io::Read>(
                     None => shared.log.line("收到停止请求，但当前没有在执行的任务。"),
                 }
             }
-            Frame::SetPaused { id, paused } => {
+            Frame::SetPaused { id, paused, pause_revision } => {
                 if let Some(flag) = command_control(shared, &id) {
-                    flag.set_paused(paused);
-                    if paused {if let Some(r)=shared.runner.lock().ok().and_then(|s|s.as_ref().and_then(std::sync::Weak::upgrade)){
-                        r.stall_invalidate(&id);
-                    }}
+                    if flag.set_paused(paused, pause_revision) {
+                        let runner = shared.runner.lock().ok().and_then(|s| s.as_ref().and_then(std::sync::Weak::upgrade));
+                        if let Some(r) = runner {
+                            if paused { r.stall_invalidate(&id); }
+                            r.publish_pause(&id);
+                        }
+                    }
                 } else {
                     shared.log.trace("agent_control_unavailable", &id, 0, 2, 0);
                 }
@@ -1247,7 +1274,7 @@ fn read_loop<R: std::io::Read>(
                 }
                 let normalized = op.trim().to_ascii_lowercase();
                 let video = matches!(normalized.as_str(), "gpu_video_info" | "gpu_video_read" | "gpu_video_stop" | "gpu_video_release" | "gpu_video_start_v1");
-                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "sky_window_check_v1" | "sky_idle_v1" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
+                let requires_window = video || normalized == "window_video_activate_v1" || matches!(normalized.as_str(), "windows_list" | "window_v2_action" | "sky_window_check_v1" | "sky_live_window_check_v1" | "sky_idle_v1" | "gpu_v2_info" | "gpu_v2_read" | "gpu_v2_png" | "window_activate" | "gpu_window_info" | "gpu_window_read");
                 let invalid = if process_exe.is_some() && !requires_window && !matches!(normalized.as_str(), "observe_window" | "gpu_info" | "gpu_read" | "gpu_control" | "gpu_png") { 1 }
                     else if process_exe.is_none() && requires_window { 2 }
                     else if window_input.is_some() && normalized != "window_input" { 3 }
@@ -1770,6 +1797,42 @@ mod tests {
         assert!(matches!(reader.next(), Ok(LineRead::Line(line)) if line == "first"));
         assert!(matches!(reader.next(), Ok(LineRead::Line(line)) if line == "second"));
         assert!(matches!(reader.next(), Err(error) if error.contains("bytes=10") && !error.contains("unfinished")));
+    }
+
+    #[test]
+    fn line_reader_command_at_every_byte_boundary() {
+        // Yield one timeout at the split, including within UTF-8 and between CR and LF.
+        struct Split<'a>(&'a [u8], &'a [u8], bool);
+        impl Read for Split<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.0.is_empty() { return self.0.read(buf); }
+                if !self.2 {
+                    self.2 = true;
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                self.1.read(buf)
+            }
+        }
+        let json = r#"{"type":"command","id":"0f0000000005","tasks":[{"name":"等待","task_kind":"wait","wait_seconds":1}]}"#;
+        for delimiter in ["\n", "\r\n"] {
+            let packet = format!("{json}{delimiter}");
+            for cut in 0..packet.len() {
+                let (prefix, suffix) = packet.as_bytes().split_at(cut);
+                let mut eof = LineReader::new(prefix);
+                if cut == 0 {
+                    assert!(matches!(eof.next(), Ok(LineRead::Closed)));
+                } else {
+                    assert!(matches!(eof.next(), Err(e) if e.contains("未完成的帧") && !e.contains("等待")));
+                }
+                let mut resumed = LineReader::new(Split(prefix, suffix, false));
+                assert!(matches!(resumed.next(), Ok(LineRead::Idle)));
+                let Ok(LineRead::Line(text)) = resumed.next() else { panic!("split {cut}") };
+                assert_eq!(text, json);
+                assert!(matches!(proto::parse_line(&text), Ok(Frame::Command { id, tasks, .. })
+                    if id == "0f0000000005" && tasks.len() == 1));
+                assert!(matches!(resumed.next(), Ok(LineRead::Closed)));
+            }
+        }
     }
 
     #[test]
