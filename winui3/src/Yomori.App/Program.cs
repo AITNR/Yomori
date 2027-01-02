@@ -26,8 +26,7 @@ public static class Program
 {
     internal static Guid? HostWorkspace { get; private set; }
     internal static string? WorkspaceRun { get; private set; }
-    /// <summary>M4 自检通道：--embed-auto <host> <user> <password> 启动时自动连接内嵌预览。
-    /// 状态全走 VM.AppendLog（日志文件），供外部无人值守验收。</summary>
+
     /// <summary>M5/M6 自检：--embed-vm host user password 走正式 VM 连接路径（client_mode=embedded）。</summary>
     public static string[]? EmbedVmArgs { get; private set; }
     public static bool EmbedNoKeys { get; private set; }
@@ -49,7 +48,13 @@ public static class Program
     private static extern int MessageBoxW(IntPtr hWnd, string text, string caption, uint type);
 
     private const uint MB_OK = 0x00000000;
+    private const uint MB_YESNOCANCEL = 0x00000003;
+    private const uint MB_YESNO = 0x00000004;
     private const uint MB_ICONWARNING = 0x00000030;
+    private const uint MB_DEFBUTTON2 = 0x00000100;
+    private const uint MB_DEFBUTTON3 = 0x00000200;
+    private const int IDYES = 6;
+    private const int IDNO = 7;
 
     /// <summary>
     /// 任务栏 / 任务栏分组 / 通知归属用的 AppUserModelID。
@@ -92,8 +97,17 @@ public static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        var stage = "app.configure-startup-logging";
+        var stage = "app.parse-startup";
         try { Run(args, ref stage); }
+        catch (Exception) when (stage is "app.parse-startup" or "app.workspace-launch" or "app.workspace-xaml")
+        {
+            // 此时还未进入旧主控。不要记录参数、异常中的路径或写入旧主控的退出标记。
+            Environment.ExitCode = 1;
+            MessageBoxW(IntPtr.Zero, stage == "app.workspace-xaml"
+                ? "独立工作区界面启动失败。请检查应用组件是否完整，修复后重试。"
+                : "无法完成启动检查。请检查工作区目录权限和应用组件后重试。",
+                "Yomori — 启动失败", MB_OK | MB_ICONWARNING);
+        }
         catch (Exception error)
         {
             FailureLog.Write(stage, error);
@@ -120,16 +134,27 @@ public static class Program
 
     private static void Run(string[] args, ref string stage)
     {
-        if (args is ["--host-workspace", ..])
+        if (args.Length == 0 || args is ["--host-workspace", ..])
         {
-            if (args.Length is not (2 or 4) || !Guid.TryParse(args[1], out var workspace) || workspace == Guid.Empty ||
-                (args.Length == 4 && (args[2] != "--show-run" || !Guid.TryParseExact(args[3], "N", out var run) || run == Guid.Empty)))
+            stage = "app.workspace-launch";
+            Guid workspace;
+            string? run = null;
+            if (args.Length == 0)
+            {
+                if (!StartupRouting.TryResolveDefault(WorkspaceLaunchStore.GetOrCreate, WorkspaceLaunchStore.List,
+                    AskWorkspaceRecovery, out workspace))
+                {
+                    Environment.ExitCode = 1;
+                    return;
+                }
+            }
+            else if (!StartupRouting.TryParseWorkspace(args, out workspace, out run))
             {
                 Environment.ExitCode = 2;
                 return;
             }
             HostWorkspace = workspace;
-            WorkspaceRun = args.Length == 4 ? Guid.ParseExact(args[3], "N").ToString("N") : null;
+            WorkspaceRun = run;
             stage = "app.workspace-xaml";
             Application.Start(_ =>
             {
@@ -139,8 +164,28 @@ public static class Program
             });
             return;
         }
+        // 部署和诊断工具原本会在整组参数中查找开关。只允许独立、完整的调用进入原处理程序。
+        var worker = args is [TaskLogModelWire.WorkerArgument, ..];
+        var installMcp = args is ["--install-mcp-defaults"];
+        var deploy = args.Length == 1 && AgentAutoDeploy.IsInvocation(args);
+        var diagnose = args.Length == 1 && RdpDiagnoseCli.IsInvocation(args);
+        var agent = StartupRouting.IsLegacyAgent(args);
+        var host = StartupRouting.IsRdpHost(args);
+        if (args is ["--legacy-ui"])
+        {
+            if (MessageBoxW(IntPtr.Zero,
+                "旧主控使用原有配置，已启用的日历计划可能自动执行任务。确定要打开旧主控吗？",
+                "Yomori — 打开旧主控", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return;
+        }
+        else if (!worker && !installMcp && !deploy && !diagnose && !agent && !host && !StartupRouting.IsGraphicsProbe(args))
+        {
+            Environment.ExitCode = 2;
+            return;
+        }
+
+        stage = "app.configure-startup-logging";
         FailureLog.Configure(AppPaths.LogDir);
-        if (args is [TaskLogModelWire.WorkerArgument, ..])
+        if (worker)
         {
             stage = "app.log-model-worker";
             Environment.ExitCode = TaskLogModelWorker.Run(args);
@@ -153,14 +198,14 @@ public static class Program
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
         // 旧的登录自启项可能仍指向主控程序。收到旧参数时直接退出。
-        if (IsAgentInvocation(args))
+        if (agent)
         {
             FailureLog.Write("app.legacy-agent-invocation");
             return;
         }
 
         // 安装器专用：不启动 UI、监听器或代理，也不沿开发目录向上查找配置。
-        if (args is ["--install-mcp-defaults"])
+        if (installMcp)
         {
             stage = "app.install-mcp-defaults";
             if (!RdpSessionService.IsElevated)
@@ -182,7 +227,7 @@ public static class Program
         {
             // 安装时自动部署是无人值守的：被拒时只留日志与退出码，绝不弹这个对话框
             // （调用方在安装向导后面，静默安装时连向导都没有，弹出来只会把安装卡住）。
-            if (AgentAutoDeploy.IsInvocation(args))
+            if (deploy)
             {
                 stage = "app.deploy-agent";
                 ExitWithDiagnostics(AgentAutoDeploy.Run(), stage);
@@ -194,14 +239,11 @@ public static class Program
         }
 
         // M5/M6 自检：--embed-vm host user password [--embed-nokeys]
-        for (var i = 0; i < args.Length - 3; i++)
+        var probe = Array.IndexOf(args, "--embed-vm");
+        if (probe >= 0)
         {
-            if (args[i] == "--embed-vm")
-            {
-                EmbedVmArgs = new[] { args[i + 1], args[i + 2], args[i + 3] };
-                EmbedNoKeys = Array.Exists(args, a => a == "--embed-nokeys");
-                break;
-            }
+            EmbedVmArgs = args[(probe + 1)..(probe + 4)];
+            EmbedNoKeys = Array.Exists(args, a => a == "--embed-nokeys");
         }
 
         // 通道宿主（<c>--rdp-host</c>）：一个通道一个进程，承载该通道的 mstscax。
@@ -211,7 +253,7 @@ public static class Program
         //
         // 必须放在单实例闸门之前：宿主要按通道开多个，若走 SingleInstance.TryClaim，
         // 第二个宿主会被交接逻辑叫回主控、根本起不来。
-        if (RdpHostMain.IsInvocation(args))
+        if (host)
         {
             stage = "app.rdp-host";
             ExitWithDiagnostics(RdpHostMain.Run(args), stage);
@@ -225,7 +267,7 @@ public static class Program
         //      更不能因为"用户正开着主控端"就被交接逻辑叫回去；
         //   ③ 自己判管理员权限（见 AgentAutoDeploy.RunCore）—— 走不到下面那段
         //      ReportElevationRefused，否则被拒时会弹一个没人看得见的消息框。
-        if (AgentAutoDeploy.IsInvocation(args))
+        if (deploy)
         {
             stage = "app.deploy-agent";
             ExitWithDiagnostics(AgentAutoDeploy.Run(), stage);
@@ -234,7 +276,7 @@ public static class Program
         // RDP 解锁的无界面诊断（计划书 M4）：只读检测 + 事务账本，退出码即结论。
         // 和 --deploy-agent 一样在单实例之前分流：它是查询任务，不该因为
         // 「用户正开着主控端」就被交接逻辑叫回去，也不需要窗口。
-        if (RdpDiagnoseCli.IsInvocation(args))
+        if (diagnose)
         {
             stage = "app.rdp-diagnose";
             ExitWithDiagnostics(RdpDiagnoseCli.Run(), stage);
@@ -315,17 +357,14 @@ public static class Program
         ExitWithDiagnostics(3, "app.elevation-refused");
     }
 
-    private static bool IsAgentInvocation(string[] args)
+    private static StartupRouting.Answer AskWorkspaceRecovery(string prompt)
     {
-        foreach (var argument in args)
+        return MessageBoxW(IntPtr.Zero, prompt, "Yomori — 默认工作区不可用",
+            MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3) switch
         {
-            if (string.Equals(argument, "--rdp-agent", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
+            IDYES => StartupRouting.Answer.Yes,
+            IDNO => StartupRouting.Answer.No,
+            _ => StartupRouting.Answer.Cancel
+        };
     }
-
 }

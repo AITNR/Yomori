@@ -34,6 +34,8 @@ def _deps(*, target: str, target_entries: dict | None = None) -> dict:
                     "runtime": {"Yomori.dll": {}},
                 },
                 "Yomori.Core/1.0.0": {"runtime": {"Yomori.Core.dll": {}}},
+                **{f"{Path(name).stem}/1.0.0": {"runtime": {name: {}}}
+                   for name in package_release._WORKSPACE_LIBRARIES},
             }
         },
         "libraries": {},
@@ -62,6 +64,7 @@ def _make_verify_app(root: Path, deps: object) -> Path:
         "libcrypto-3-x64.dll", "legacy.dll", "avcodec-1.dll", "avutil-1.dll",
         "swscale-1.dll", "swresample-1.dll", "ycn_rdp.capabilities.json",
         "THIRD-PARTY-NOTICES.txt", "LICENSE.txt",
+        *package_release._WORKSPACE_LIBRARIES, *package_release._WORKSPACE_IMAGES,
     )
     for name in required:
         _touch(app, name)
@@ -253,9 +256,68 @@ def test_rejects_damaged_deps_manifest() -> None:
             raise AssertionError("damaged deps manifest was accepted")
 
 
+def test_workspace_requires_backend_dir() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        for mode in ([], ["--publish-dir", directory], ["--no-zip"]):
+            stderr = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(stderr):
+                    package_release.main(["--build-dir", directory, "--assets", directory,
+                                          "--agent-rust-dir", directory, "--out", str(root / "dist"),
+                                          "--name", "fixture", *mode])
+            except SystemExit as exc:
+                assert exc.code == 2 and "--backend-dir" in stderr.getvalue().splitlines()[-1]
+                assert not (root / "dist").exists()
+            else:
+                raise AssertionError("packaging accepted a missing backend directory argument")
+
+
+def test_workspace_rejects_missing_and_empty_components() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        app = _make_verify_app(Path(directory), _deps(target=TARGET_WIN_X64))
+        for name in (*package_release._WORKSPACE_LIBRARIES, *package_release._WORKSPACE_IMAGES):
+            path = app / name
+            path.unlink()
+            assert name in _verify_fails(app)
+            path.write_bytes(b"")
+            assert name in _verify_fails(app)
+            _touch(app, name)
+        _verify_without_wrapper(app)
+
+
+def test_workspace_requires_active_runtime_records() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        deps = _deps(target=TARGET_WIN_X64)
+        app = _make_verify_app(Path(directory), deps)
+        active = deps["targets"][TARGET_WIN_X64]
+        for name in package_release._WORKSPACE_LIBRARIES:
+            key = f"{Path(name).stem}/1.0.0"
+            deps["targets"][TARGET_ARM64] = {key: active.pop(key)}
+            _write_deps(app, deps)
+            error = _verify_fails(app)
+            assert "Yomori.deps.json" in error and name in error
+            active.update(deps["targets"].pop(TARGET_ARM64))
+
+
+def test_workspace_help_describes_default_launch() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        app = Path(directory)
+        package_release._write_help(app, "2.0.0", "测试包", "2027-01-01")
+        help_text = (app / "使用说明.txt").read_text(encoding="utf-8-sig")
+        for phrase in ("双击 Yomori.exe 进入独立工作区", "离线时点击「启动独立后端」", "Yomori.exe --legacy-ui",
+                       "原有计划可能自动运行", "不会自动启动后端或执行任务"):
+            assert phrase in help_text
+        for old in ("config.json", "会话通道", "通道管理", "Open-Workspace.cmd"):
+            assert old not in help_text
+
+
 def test_workspace_rejects_mixed_product_versions() -> None:
     current = "2.0.0-dev.local+aaaa"
-    versions = {"Yomori.dll": current, "Yomori.Core.dll": current, "server/Yomori.Host.exe": current}
+    versions = dict.fromkeys(("Yomori.exe", "Yomori.dll", "Yomori.Core.dll", *package_release._WORKSPACE_LIBRARIES,
+                              *package_release._WORKSPACE_IMAGES), current)
+    assert {"server/Yomori.Host.exe", "client/Yomori.Control.exe", "Yomori.Client.dll", "Yomori.Contracts.dll",
+            "Yomori.Transport.dll", "Yomori.Shared.Windows.dll"} <= versions.keys()
     package_release._check_workspace_versions(versions)
     for name in versions:
         for wrong in ("", "1.0.0", "2.0.0-dev.local+bbbb"):
@@ -275,6 +337,10 @@ def main() -> int:
         test_rejects_arm64_target_and_resource_or_native_impostors,
         test_pruning_keeps_original_broad_guard_and_uses_current_target_for_core,
         test_rejects_damaged_deps_manifest,
+        test_workspace_requires_backend_dir,
+        test_workspace_rejects_missing_and_empty_components,
+        test_workspace_requires_active_runtime_records,
+        test_workspace_help_describes_default_launch,
         test_workspace_rejects_mixed_product_versions,
     )
     for test in tests:

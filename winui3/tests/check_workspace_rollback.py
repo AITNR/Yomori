@@ -352,6 +352,10 @@ def exercise(scratch, old, new, installed):
             shutil.copyfile(scratch / 'retired-rollback/config.json', target / 'config.json')
         for relative, expected in files.items():
             assert digest(target / relative) == expected, (mode, stage, relative)
+        if installed and stage == 'upgrade':
+            # The installed directory contains the ancestor again after the rollback.
+            from check_workspace_ui import check_default_launch
+            check_default_launch(target)
         if stage == 'rollback':
             assert (target / 'config.json').read_bytes() == b'{"sentinel":"latest"}'
             assert not [p for p in new[2].keys() - files.keys() if (target / p).exists()], 'mixed package files'

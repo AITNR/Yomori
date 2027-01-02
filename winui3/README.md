@@ -1,12 +1,12 @@
 # Yomori · Windows 工程
 
-使用软件请读[会话与任务手册](USER_GUIDE.md)。定位实现从[四层九域](../llmdoc/architecture.mdx)开始。需要查旧版实现时用 Git 历史，不按旧版命令构建当前分支。
+新入口的使用方法见[独立工作区指南](../docs/yomori-host-workspace-guide.md)，旧主控见[会话与任务手册](USER_GUIDE.md)。定位实现从[四层九域](../llmdoc/architecture.mdx)开始。需要查旧版实现时用 Git 历史，不按旧版命令构建当前分支。
 
 ## 一、工程入口
 
 | 目录 | 职责 |
 | --- | --- |
-| [Yomori.App](src/Yomori.App/) | WinUI 3 主控。`App.xaml.cs` 组装共享实例，页面和 MCP 通过用例调用执行能力。 |
+| [Yomori.App](src/Yomori.App/) | WinUI 3 前端。无参启动进入独立工作区，`--legacy-ui` 经确认后才初始化旧主控。 |
 | [Yomori.Core](src/Yomori.Core/) | 不依赖 WinUI 的领域规则。依赖方向是 App → Core。 |
 | [agent-rs](agent-rs/) | 目标会话内的 Rust 代理。传输和执行的约定见[代理协议](docs/agent-protocol.md)。 |
 | [Yomori.RdpNative](src/Yomori.RdpNative/) | FreeRDP 原生桥接。实际使用的二进制由[运行时锁与构建记录](../docs/rdp-runtime-release.md)确定。 |
@@ -31,7 +31,7 @@
 下列是工作流打包阶段的等价参数，供在 **Actions 作业** 内对照已有构建产物，不是本地编译步骤。`$name` 与 `$version` 来自本次作业；自包含构建另加 `--publish-dir ci-publish`。
 
 ```powershell
-python winui3/tools/package_release.py --build-dir ci-build `
+python winui3/tools/package_release.py --build-dir ci-build --backend-dir ci-backend `
   --assets assets --agent-rust-dir winui3/agent-rs/target/release `
   --out dist --name $name --version $version
 ```

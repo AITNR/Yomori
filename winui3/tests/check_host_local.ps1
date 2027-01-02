@@ -28,9 +28,11 @@ try {
         dotnet publish "winui3/$project" -c Release @properties --no-self-contained -o "$out/$folder" *> "$out/$(Split-Path $project -Leaf).log"
         Write-Output "Built $project"
     }
-    dotnet build winui3/src/Yomori.App/Yomori.App.csproj -c Release -r win-x64 -p:PlatformTarget=x64 *> "$out/winui.log"
+    dotnet build winui3/src/Yomori.App/Yomori.App.csproj -c Release -r win-x64 -p:PlatformTarget=x64 -p:Version=$version *> "$out/winui.log"
     Copy-Item -LiteralPath 'winui3/src/Yomori.App/bin/Release/net8.0-windows10.0.19041.0/win-x64' -Destination "$out/ui" -Recurse
-    $entryPoints = Get-Item -LiteralPath "$out/ui/Yomori.dll", "$out/backend/server/Yomori.Host.dll", "$out/backend/client/Yomori.Control.dll"
+    $entryPoints = Get-Item -LiteralPath "$out/ui/Yomori.exe", "$out/ui/Yomori.dll", "$out/ui/Yomori.Core.dll",
+        "$out/ui/Yomori.Client.dll", "$out/ui/Yomori.Contracts.dll", "$out/ui/Yomori.Transport.dll", "$out/ui/Yomori.Shared.Windows.dll",
+        "$out/backend/server/Yomori.Host.dll", "$out/backend/client/Yomori.Control.dll"
     $versions = @($entryPoints.VersionInfo.ProductVersion | Sort-Object -Unique)
     if ($versions.Count -ne 1 -or !$versions[0].EndsWith("+$sha")) {
         throw "Unpaired workspace builds: $versions"
@@ -58,13 +60,11 @@ try {
     & "$out/probe/host/HostSplitChecks.exe" > "$out/probe.log"
     Get-Content "$out/probe.log" -Tail 2
     Get-FileHash -Algorithm SHA256 -LiteralPath $agent,"$out/ui/Yomori.dll","$out/backend/server/Yomori.Host.dll","$out/backend/client/Yomori.Control.dll" | Export-Csv "$out/hashes.csv" -NoTypeInformation
-    # Reopening this shortcut reuses only the isolated workspace for this archive.
-    $id = [guid]::NewGuid().ToString('N')
-    @('@echo off', ('start "" "%~dp0ui\Yomori.exe" --host-workspace ' + $id)) |
-        Set-Content "$out/Open-Workspace.cmd" -Encoding ascii
-    Get-FileHash -Algorithm SHA256 -LiteralPath "$out/ui/Yomori.exe", "$out/ui/Yomori.dll",
+    # Open ui/Yomori.exe directly. The default workspace is bound to this directory.
+    Get-FileHash -Algorithm SHA256 -LiteralPath "$out/ui/Yomori.exe", "$out/ui/Yomori.dll", "$out/ui/Yomori.Core.dll",
+        "$out/ui/Yomori.Client.dll", "$out/ui/Yomori.Contracts.dll", "$out/ui/Yomori.Transport.dll", "$out/ui/Yomori.Shared.Windows.dll",
         "$out/ui/server/Yomori.Host.exe", "$out/ui/server/Yomori.Host.dll",
-        "$out/ui/client/Yomori.Control.exe", "$out/ui/client/Yomori.Control.dll", "$out/Open-Workspace.cmd" |
+        "$out/ui/client/Yomori.Control.exe", "$out/ui/client/Yomori.Control.dll" |
         Export-Csv "$out/workspace-hashes.csv" -NoTypeInformation
     Write-Output "PASS $out"
 } finally { Pop-Location }

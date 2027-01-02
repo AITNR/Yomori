@@ -1,4 +1,6 @@
 """Exercise only the just-verified disposable candidate. No real credentials, tasks or input."""
+from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,121 @@ import subprocess
 import sys
 import time
 import uuid
+
+
+def hosted_scratch():
+    # Also guard callers imported by the installed-package rollback test. Never
+    # redirect LOCALAPPDATA: .NET resolves a Windows known folder independently.
+    if (sys.platform != 'win32' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted'
+            or not os.getenv('GITHUB_REF_NAME', '').startswith('codex/host-split-') or os.getenv('GH_TOKEN') or not __debug__):
+        raise SystemExit('Requires a disposable hosted Windows runner')
+    run, attempt = os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']
+    assert run.isdecimal() and attempt.isdecimal()
+    scratch = Path(os.environ['RUNNER_TEMP']).resolve(strict=True) / f'rollback-{run}-{attempt}'
+    assert scratch.resolve(strict=True) == scratch
+    return scratch
+
+
+# The existing online probe waits for an enabled home button. Offline, wait for
+# the initial connection attempt to finish and invoke only the owned exit button.
+OFFLINE_PROBE = r"""
+using namespace System.Windows.Automation
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$process = Get-Process -Id ([int]$env:YOMORI_UI_PID)
+if ($process.Path -ne $env:YOMORI_UI_EXE) { throw 'Unexpected frontend' }
+$owned = [PropertyCondition]::new([AutomationElement]::ProcessIdProperty, $process.Id)
+$deadline = [DateTime]::UtcNow.AddSeconds(30)
+do {
+    if ($process.HasExited) { throw 'Frontend exited before workspace opened' }
+    foreach ($window in [AutomationElement]::RootElement.FindAll([TreeScope]::Children, $owned)) {
+        if ($window.Current.Name -ne 'Yomori · 独立工作区') { continue }
+        $controls = $window.FindAll([TreeScope]::Descendants, [Condition]::TrueCondition)
+        $names = @($controls | ForEach-Object { $_.Current.Name })
+        if (!($names -match $env:YOMORI_UI_WORKSPACE) -or '选择工作区' -notin $names) { continue }
+        $buttons = $controls | Where-Object {
+            $_.Current.ControlType -eq [ControlType]::Button -and $_.Current.IsEnabled -and $_.Current.ProcessId -eq $process.Id
+        }
+        $launch = @($buttons | Where-Object { $_.Current.Name -eq '启动独立后端' })
+        if ($launch.Count -ne 1) { continue }
+        $close = @($buttons | Where-Object { $_.Current.Name -eq '仅退出界面' })
+        if ($close.Count -ne 1) { throw 'Missing or ambiguous owned exit button' }
+        $close[0].GetCurrentPattern([InvokePattern]::Pattern).Invoke()
+        exit 0
+    }
+    Start-Sleep -Milliseconds 200
+} while ([DateTime]::UtcNow -lt $deadline)
+throw 'Expected offline workspace with default ID and manual launch'
+"""
+
+
+def check_default_launch(root):
+    scratch = hosted_scratch()
+    installed = root == scratch / '工作区 installed'
+    assert installed or root.parent == scratch / 'candidate'
+    app = root / 'Yomori.exe'
+    assert app.resolve(strict=True) == app and app.is_file()
+    data = Path(os.environ['LOCALAPPDATA']) / 'Yomori'
+    key = hashlib.sha256(str(root).upper().encode('utf8')).hexdigest().upper()
+    binding = data / 'WorkspaceLaunch' / key / 'default.id'
+    assert not binding.exists() and binding.resolve() == binding
+
+    with ExitStack() as cleanup:
+        # The installer test already owns a config sentinel. Create only missing
+        # fixtures and remove only those files before the old package is restored.
+        legacy = {}
+        for name in ('config.json', 'init-wizard.json', 'daily_orchestration.json', 'daily_orchestration.v2.json'):
+            path = root / name
+            if installed and name == 'config.json':
+                assert path.read_bytes() == b'{"sentinel":"latest"}'
+            else:
+                with path.open('xb') as stream:
+                    cleanup.callback(path.unlink)
+                    stream.write(b'{"sentinel":"legacy"}')
+            legacy[path] = path.read_bytes(), path.stat().st_mtime_ns
+
+        if not installed:
+            workspace = uuid.uuid4().hex
+            for args in (['--unknown'], ['--legacy-ui', 'extra'], ['--host-workspace'],
+                         ['--host-workspace', '0' * 32], ['--host-workspace', 'not-a-guid'],
+                         ['--host-workspace', workspace, '--show-run'],
+                         ['--host-workspace', workspace, '--show-run', str(uuid.uuid4())],
+                         ['--host-workspace', workspace, '--show-run', '0' * 32],
+                         ['--host-workspace', workspace, 'extra']):
+                rejected = subprocess.run([str(app), *args], cwd=root, timeout=15)
+                assert rejected.returncode == 2 and not binding.exists(), 'Invalid launch did not fail closed'
+
+        for cwd in (root, scratch):
+            ui = subprocess.Popen([str(app)], cwd=cwd)
+            try:
+                deadline = time.monotonic() + 20
+                while not binding.is_file():
+                    assert ui.poll() is None and time.monotonic() < deadline, 'No default binding'
+                    time.sleep(.1)
+                if cwd == root:
+                    workspace = binding.read_bytes().decode('ascii')
+                    assert uuid.UUID(workspace).int and uuid.UUID(workspace).hex == workspace
+                    stamp = binding.stat().st_mtime_ns
+                # Do not forward UIA diagnostics, process paths or the inline script on failure.
+                try:
+                    probe = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', OFFLINE_PROBE],
+                                           env=dict(os.environ, YOMORI_UI_PID=str(ui.pid), YOMORI_UI_EXE=str(app),
+                                                    YOMORI_UI_WORKSPACE=workspace), capture_output=True, timeout=45)
+                except (OSError, subprocess.TimeoutExpired):
+                    raise AssertionError('Offline UI probe unavailable or timed out') from None
+                assert probe.returncode == 0, 'Offline workspace or owned controls unavailable'
+                assert ui.wait(timeout=15) == 0
+            finally:
+                if ui.poll() is None:
+                    ui.kill()
+                    ui.wait(timeout=15)
+            assert binding.read_bytes() == workspace.encode('ascii') and binding.stat().st_mtime_ns == stamp
+            assert not (data / 'HostWorkspaces' / workspace).exists(), 'Unexpected Host startup'
+            assert not list((root / 'logs').rglob('last_run.state')), 'Unexpected legacy startup'
+            for path, before in legacy.items():
+                assert (path.read_bytes(), path.stat().st_mtime_ns) == before, 'Legacy data modified'
+    print('PASS default workspace and restart, offline, no legacy writes', 'installed' if installed else 'portable', flush=True)
+    return binding
 
 
 def exercise(root, worker=None):
@@ -447,13 +564,13 @@ def interrupted_rollback(candidate, scratch, worker):
 
 
 if __name__ == '__main__':
-    if (sys.platform != 'win32' or os.getenv('GITHUB_ACTIONS') != 'true' or os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted'
-            or not os.environ['GITHUB_REF_NAME'].startswith('codex/host-split-') or os.getenv('GH_TOKEN') or not __debug__):
-        raise SystemExit('Requires a disposable hosted Windows runner')
-    scratch = Path(os.environ['RUNNER_TEMP']).resolve() / ('rollback-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
+    scratch = hosted_scratch()
     app, = (scratch / 'candidate').glob('*/Yomori.exe')
     assert app.resolve().is_relative_to(scratch / 'candidate')
+    binding = check_default_launch(app.parent)
+    before = binding.read_bytes(), binding.stat().st_mtime_ns
     exercise(app.parent)
     exercise(app.parent, scratch.parent / 'ui-worker')
+    assert (binding.read_bytes(), binding.stat().st_mtime_ns) == before, 'Explicit launch changed the default'
     reject_mixed_package(app.parent, scratch)
     interrupted_rollback(app.parent, scratch, scratch.parent / 'ui-worker')

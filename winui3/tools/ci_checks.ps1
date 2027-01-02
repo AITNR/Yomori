@@ -18,6 +18,7 @@ foreach ($name in 'yomori-minimind3-q4_0-preview-20261213.zip', 'yomori-vulkan-i
 foreach ($project in @(
     'DailyOrchestrationChecks', 'RunnerMemoryChecks', 'DiagnosticChecks', 'HomeBannerPickerChecks',
     'Yomori.LogChecks', 'DecodeChecks', 'ProcessHelperChecks', 'NotificationChecks', 'AgentWindowChecks',
+    'WorkspaceLaunchStoreChecks', 'StartupRoutingChecks',
     'WorkspaceFrameReaderChecks', 'WorkspaceDelegationChecks', 'WorkspaceSkyConsoleChecks',
     'WorkspaceLiveControlChecks', 'WorkspaceLiveWindowChecks', 'WorkspaceDesktopChecks',
     'HostLiveControlChecks', 'WorkspaceMirrorCredentialChecks'

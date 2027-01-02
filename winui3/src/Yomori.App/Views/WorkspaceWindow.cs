@@ -70,6 +70,7 @@ internal sealed partial class WorkspaceWindow : Window
         Content = new ScrollViewer { Content = body };
         body.Children.Add(Text(26, "独立工作区"));
         body.Children.Add(Text(13, $"{id:N}  ·  使用单独的任务和日历。关闭此窗口后，后台仍会继续运行。"));
+        AddWorkspaceSelector(body);
         body.Children.Add(_state);
         body.Children.Add(_message);
         body.Children.Add(_cancelExit);

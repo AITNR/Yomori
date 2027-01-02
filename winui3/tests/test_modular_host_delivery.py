@@ -29,12 +29,32 @@ def require(condition, code):
         raise Failed(code)
 
 
+def check_workspace_entry(run):
+    # Check whole branches: a return in the other arm must not mask a fallthrough.
+    first, *later = statements(run)
+    require(first.startswith('if (args.Length == 0 || args is ["--host-workspace", ..]) {') and
+            first.endswith('}') and 'FailureLog.Configure(AppPaths.LogDir);' in later, 'workspace-entry')
+    body = statements(first.split('{', 1)[1][:-1])
+    require(body[:3] == ['stage = "app.workspace-launch";', 'Guid workspace;', 'string? run = null;'] and
+            body[3:5] == [
+                'if (args.Length == 0) { if (!StartupRouting.TryResolveDefault(WorkspaceLaunchStore.GetOrCreate, '
+                'WorkspaceLaunchStore.List, AskWorkspaceRecovery, out workspace)) { Environment.ExitCode = 1; return; } }',
+                'else if (!StartupRouting.TryParseWorkspace(args, out workspace, out run)) '
+                '{ Environment.ExitCode = 2; return; }'], 'workspace-argument')
+    require(len(body) == 10 and body[5:8] == ['HostWorkspace = workspace;', 'WorkspaceRun = run;',
+                                             'stage = "app.workspace-xaml";'] and
+            body[8].startswith('Application.Start(') and 'new App();' in body[8] and
+            body[9] == 'return;', 'workspace-xaml')
+
+
 def check_entries():
     app = SRC / 'Yomori.App'
-    run = statements(method(read_csharp(app / 'Program.cs'), 'Run'))[0]
-    require(run.startswith('if (args is ["--host-workspace", ..]) {') and
-            'workspace == Guid.Empty' in run and 'HostWorkspace = workspace;' in run and
-            run.endswith('return; }'), 'workspace-argument')
+    check_workspace_entry(method(read_csharp(app / 'Program.cs'), 'Run'))
+    parser = method(read_csharp(app / 'StartupRouting.cs'), 'TryParseWorkspace')
+    require('args.Length is not (2 or 4)' in parser and 'workspace == Guid.Empty' in parser and
+            'args[2] != "--show-run"' in parser and 'args[3].Length != 32' in parser and
+            'Guid.TryParseExact(args[3], "N", out var id)' in parser and 'id == Guid.Empty' in parser and
+            'run = id.ToString("N");' in parser and 'WorkspaceLaunchStore' not in parser, 'workspace-run')
     launch = read_csharp(app / 'App.xaml.cs').split('void OnLaunched(', 1)[1].split('\n    }', 1)[0]
     branches = statements(launch.split('{', 1)[1])
     require(branches[0].startswith('if (Program.HostWorkspace is Guid workspace) {') and
@@ -101,7 +121,7 @@ def check_versions():
         doc = path.read_text('utf-8')
         versions = re.findall(r'^Host 管道协议 `([^`]+)`，配套 Rust 代理 `([^`]+)`。', doc, re.M)
         require(versions == [('.'.join(pairs[0]), version)], code + '-version')
-        require(all(name in doc for name in ('--host-workspace', 'server', 'client',
+        require(all(name in doc for name in ('--host-workspace', '--show-run', '--legacy-ui', 'server', 'client',
                                               'Yomori.Host.exe', 'Yomori.Control.exe')), code + '-entry')
 
 
@@ -274,6 +294,23 @@ class HostDeliveryTests(unittest.TestCase):
     def test_current_sources(self):
         code, report = preflight([])
         self.assertEqual(code, 0, report)
+
+    def test_default_and_explicit_entry_reject_wrong_binding_or_fallthrough(self):
+        run = method(read_csharp(SRC / 'Yomori.App/Program.cs'), 'Run')
+        for original, broken in (
+                ('args.Length == 0 || ', ''),
+                ('stage = "app.workspace-launch";', ''),
+                ('WorkspaceLaunchStore.GetOrCreate,', 'WorkspaceLaunchStore.GetOrCreate(),'),
+                ('WorkspaceLaunchStore.List,', 'Other.List,'),
+                ('Environment.ExitCode = 1; return;', 'Environment.ExitCode = 1;'),
+                ('Environment.ExitCode = 2; return;', 'Environment.ExitCode = 2;'),
+                ('HostWorkspace = workspace;', 'WorkspaceLaunchStore.SetDefault(workspace); HostWorkspace = workspace;'),
+                ('WorkspaceRun = run;', 'WorkspaceRun = null;'),
+                ('new App(); }); return;', 'new App(); });')):
+            with self.subTest(original=original):
+                self.assertIn(original, run)
+                with self.assertRaisesRegex(Failed, 'workspace-'):
+                    check_workspace_entry(run.replace(original, broken, 1))
 
     def test_contract_drift_requires_updated_documentation(self):
         with patch(__name__ + '.read_csharp', return_value='const int Major = 0, Minor = 0, MaxBytes = 1;'):

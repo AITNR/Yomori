@@ -9,7 +9,7 @@
    也只在 build 输出里。缺了它们，程序要么起不来、要么页面打不开 ——
    所以打包 = publish 输出（自包含时，带 .NET 运行时）+ build 输出（补齐运行期文件）。
 2. **绝不能把仓库根的 `config.json` 打进包**：那是使用者本机的真实配置
-   （目标账户名、桥目录等）。程序首次运行会自己生成默认配置。
+   （目标账户名、桥目录等）。独立工作区不自动导入旧配置。
 3. 应用图标等资源在**仓库根** `assets/`，必须与 exe 同级落地 ——
    `AppPaths.ResolveBaseDir()` 就是靠"同级有 assets/ 或 config.json"回溯定位程序根目录的。
 4. **第三方组件的许可证副本必须随包发**。包里实际分发着 FreeRDP / WinPR / OpenSSL 的
@@ -22,10 +22,11 @@
 
     # 框架依赖（体积小，需要目标机器装 .NET 8 运行时）
     python winui3/tools/package_release.py --build-dir <build 输出> \
-        --assets assets --out dist --name Yomori-winui3-2.1.0-x64 ...
+        --backend-dir ci-backend \
+        --assets assets --agent-rust-dir winui3/agent-rs/target/release --out dist --name Yomori-winui3-2.1.0-x64 ...
 
     # 自包含（解压即用）
-    python winui3/tools/package_release.py --build-dir <build 输出> --publish-dir <publish 输出> ...
+    python winui3/tools/package_release.py --build-dir <build 输出> --publish-dir <publish 输出> --backend-dir ci-backend ...
 
 打包完成后会做**自检**：关键文件缺任何一个就非零退出（宁可 CI 红，也别发出一个跑不起来的包）。
 """
@@ -383,6 +384,15 @@ def _verify(
         problems.append("Yomori.deps.json（缺少 Yomori.Core.dll 依赖记录）")
     if not _deps_project_depends_on(app_dir, "Yomori", "Yomori.Core"):
         problems.append("Yomori.deps.json（Yomori 主项目未依赖 Yomori.Core）")
+    deps = _read_deps(app_dir)
+    for name in _WORKSPACE_LIBRARIES:
+        assets = _deps_root_asset_names(deps, library_prefix=f"{Path(name).stem}/", sections=("runtime",))
+        if name.lower() not in assets:
+            problems.append(f"Yomori.deps.json（当前目标缺少 {name} 运行依赖记录）")
+    for name in (*_WORKSPACE_LIBRARIES, *_WORKSPACE_IMAGES):
+        path = app_dir / name
+        if not path.is_file() or not path.stat().st_size:
+            problems.append(f"{name}（独立工作区组件缺失或为空）")
     need("Yomori.pri", "XAML 资源索引 —— 缺了界面打不开")
     need("Yomori.runtimeconfig.json", ".NET 运行时配置")
     need("ycn_rdp.dll", "内嵌 RDP 原生层")
@@ -511,11 +521,13 @@ Yomori · WinUI 3 版
 ────────────────────────────────────────
 怎么用
 ────────────────────────────────────────
-1. 解压到一个**固定目录**（不要放在临时目录里，日志与统计会写在它旁边）；
-2. 双击 Yomori.exe —— 首次运行会自动生成 config.json（默认配置）；
-3. 要接远程会话，先在左侧菜单「会话通道 → 通道管理…」里配置通道：
-   目标主机 / 目标账户 / 保存凭据 / 部署会话代理 / 重新预检。
-   详细步骤见仓库里的 winui3/USER_GUIDE.md。
+1. 绿色版请先完整解压到固定目录。双击 Yomori.exe 进入独立工作区。
+2. 首次打开会建立空工作区。同一 Windows 用户在原目录升级后会沿用原编号。
+   换目录后，可用「选择工作区」指定已有编号，下次打开时生效。
+3. 界面会尝试连接当前工作区的后端。离线时点击「启动独立后端」，按需授权。
+   打开界面不会自动启动后端或执行任务。
+4. 旧配置和任务不会自动导入。需要旧主控时，在程序目录运行 Yomori.exe --legacy-ui。
+   进入旧主控后，原有计划可能自动运行。
 
 ────────────────────────────────────────
 这个包是什么
@@ -523,12 +535,12 @@ Yomori · WinUI 3 版
 {package_kind}
 
 目录约定：
-  Yomori.exe       主控端（界面）
+  Yomori.exe       独立工作区界面
+  server/          配套后端 Yomori.Host.exe
+  client/          配套控制工具 Yomori.Control.exe
   agent-rust/      Rust 会话代理（目标账户登录后启动）
   assets/          应用图标等资源（删掉会导致程序找不到自己的根目录）
-  logs/            运行日志（首次运行后生成）
-  runtime_stats/   耗时统计（首次运行后生成）
-  config.json      你的配置，**不随包发布**（首次运行自动生成）
+  工作区数据保存在当前用户的 %LOCALAPPDATA%/Yomori/HostWorkspaces/ 下。
 
 ────────────────────────────────────────
 注意
@@ -699,14 +711,33 @@ def _check_workspace_versions(versions: dict[str, str]) -> None:
             raise SystemExit(f"工作区组件版本不一致：{name} 为 {value!r}，前端为 {expected!r}，请在独立目录重新构建。")
 
 
+_WORKSPACE_IMAGES = ("server/Yomori.Host.exe", "client/Yomori.Control.exe")
+_WORKSPACE_LIBRARIES = ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll", "Yomori.Shared.Windows.dll")
+
+
+def _stage_workspace(app: Path, backend: Path) -> int:
+    for name in _WORKSPACE_IMAGES:
+        source = backend / name
+        if source.resolve() != source or not source.is_file() or source.stat().st_size < 1024:
+            raise SystemExit(f"独立工作区组件缺失或无效：{name}")
+        target = app / name
+        if target.parent.exists():
+            raise SystemExit(f"工作区暂存目录已有文件，请使用干净的构建输出：{target.parent}")
+        target.parent.mkdir()
+        shutil.copyfile(source, target)
+    _verify_workspace_versions(app)
+    return len(_WORKSPACE_IMAGES)
+
+
 def _verify_workspace_versions(app: Path) -> None:
     # A concurrent build can replace a DLL without changing its deps.json entry.
     # Read version resources from staged files without loading any assemblies.
-    names = ("Yomori.dll", "Yomori.Core.dll", "Yomori.Client.dll", "Yomori.Contracts.dll",
-             "Yomori.Transport.dll", "Yomori.Shared.Windows.dll", "server/Yomori.Host.exe", "client/Yomori.Control.exe")
+    names = ("Yomori.exe", "Yomori.dll", "Yomori.Core.dll", *_WORKSPACE_LIBRARIES, *_WORKSPACE_IMAGES)
     script = ("$ErrorActionPreference='Stop'; $versions=@{}; foreach($name in @('" + "','".join(names) +
-              "')) { $versions[$name]=(Get-Item -LiteralPath $name).VersionInfo.ProductVersion }; "
-              "$versions | ConvertTo-Json -Compress")
+              "')) { $info=(Get-Item -LiteralPath $name).VersionInfo; "
+              "if ($info.OriginalFilename -cne ([IO.Path]::GetFileNameWithoutExtension($name) + '.dll')) "
+              "{ throw ('Wrong workspace image: ' + $name) }; "
+              "$versions[$name]=$info.ProductVersion }; $versions | ConvertTo-Json -Compress")
     result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], cwd=app,
                             stdout=subprocess.PIPE, check=True, timeout=30)
     versions = json.loads(result.stdout)
@@ -720,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="收拢 WinUI 3 发布包")
     parser.add_argument("--build-dir", required=True, help="dotnet build 的输出目录")
-    parser.add_argument("--backend-dir", type=Path, help="同版本独立工作区后端与客户端发布目录")
+    parser.add_argument("--backend-dir", type=Path, required=True, help="同版本独立工作区后端与客户端发布目录")
     parser.add_argument("--publish-dir", help="dotnet publish 的输出目录（自包含时给）")
     parser.add_argument("--vc-redist", type=Path, help="离线提供发布锁指定的微软 x64 CRT VSIX，默认从微软下载")
     parser.add_argument("--assets", required=True, help="仓库根的 assets 目录")
@@ -757,6 +788,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    backend_dir = args.backend_dir.resolve()
     build_dir = Path(args.build_dir).resolve()
     publish_dir = Path(args.publish_dir).resolve() if args.publish_dir else None
     agent_rust_dir = Path(args.agent_rust_dir).resolve() if args.agent_rust_dir else None
@@ -773,7 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         else Path(__file__).resolve().parents[2] / "LICENSE"
     )
 
-    for path, label in ((build_dir, "build 输出"), (assets_dir, "assets")):
+    for path, label in ((build_dir, "build 输出"), (assets_dir, "assets"), (backend_dir, "独立工作区后端")):
         if not path.is_dir():
             raise SystemExit(f"{label}目录不存在：{path}")
 
@@ -802,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if app_dir.resolve() != app_dir:
         raise SystemExit(f"打包输出 app 目录解析到其他位置：{app_dir} → {app_dir.resolve()}")
-    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir):
+    for input_dir in (build_dir, publish_dir, assets_dir, agent_rust_dir, backend_dir):
         if input_dir is not None and (input_dir.is_relative_to(app_dir) or app_dir.is_relative_to(input_dir)):
             raise SystemExit(f"打包输入与输出 app 目录重叠：{input_dir}，{app_dir}")
     if app_dir.exists():
@@ -874,18 +906,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 收尾裁剪：AI/ML/Widgets 载荷 + 用不到的语言目录（必须在 build / publish 都铺完之后）
     pruned_files, pruned_dirs = _prune_unused(app_dir)
-    if args.backend_dir:
-        for folder, binary in (("server", "Yomori.Host.exe"), ("client", "Yomori.Control.exe")):
-            source = args.backend_dir / folder / binary
-            if not source.is_file() or source.stat().st_size < 1024:
-                raise SystemExit(f"独立工作区组件缺失或无效：{source}")
-            (app_dir / folder).mkdir(exist_ok=True)
-            shutil.copyfile(source, app_dir / folder / binary)
-            copied += 1
-        for assembly in ("Yomori.Client.dll", "Yomori.Contracts.dll", "Yomori.Transport.dll", "Yomori.Shared.Windows.dll"):
-            if not (app_dir / assembly).is_file():
-                raise SystemExit(f"前端缺少配套客户端依赖：{assembly}")
-        _verify_workspace_versions(app_dir)
+    copied += _stage_workspace(app_dir, backend_dir)
     # 两份输出合并完再铺 CRT，防止构建环境中的旧版 DLL 覆盖锁定版本。
     import vc_runtime
     crt_version = vc_runtime.stage(app_dir, args.vc_redist)

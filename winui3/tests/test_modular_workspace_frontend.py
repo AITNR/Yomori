@@ -36,14 +36,76 @@ class WorkspaceFrontend(unittest.TestCase):
 
     def test_workspace_does_not_fall_through_to_local_application(self):
         program = read_csharp(APP / "Program.cs")
-        self.ordered(method(program, "Run"), 'if (args is ["--host-workspace", ..])',
-                     'Environment.ExitCode = 2;', 'return;', 'HostWorkspace = workspace;',
-                     'Application.Start(', 'return;', 'FailureLog.Configure(AppPaths.LogDir)')
-        launch = read_csharp(APP / "App.xaml.cs").split("protected override void OnLaunched", 1)[1]
+        run = method(program, 'Run')
+        self.ordered(run, 'if (args.Length == 0 || args is ["--host-workspace", ..])',
+                     'stage = "app.workspace-launch";', 'if (args.Length == 0)',
+                     'if (!StartupRouting.TryResolveDefault(WorkspaceLaunchStore.GetOrCreate, WorkspaceLaunchStore.List,',
+                     'AskWorkspaceRecovery, out workspace)', 'Environment.ExitCode = 1; return;',
+                     'else if (!StartupRouting.TryParseWorkspace(args, out workspace, out run))',
+                     'Environment.ExitCode = 2; return;', 'HostWorkspace = workspace;', 'WorkspaceRun = run;',
+                     'stage = "app.workspace-xaml";', 'Application.Start(', 'new App();', 'return; }',
+                     'FailureLog.Configure(AppPaths.LogDir)', 'SingleInstance.TryClaim()', 'CrashLog.BeginPrimaryRun()')
+        self.assertNotIn('SetDefault(', program)
+        self.assertNotRegex(run.split('var worker =', 1)[0], r'\b(?:AppPaths|CrashLog|SingleInstance|ConfigManager|Process)\b')
+        self.ordered(method(program, 'Main'), 'Run(args, ref stage)', '"app.workspace-launch" or "app.workspace-xaml"',
+                     'Environment.ExitCode = 1;', 'MessageBoxW(', 'catch (Exception error)', 'CrashLog.MarkStartupFailure()')
+        app = read_csharp(APP / 'App.xaml.cs')
+        self.ordered(method(app, 'App'), 'InitializeComponent();', 'if (Program.HostWorkspace.HasValue) return;',
+                     'UnhandledException +=', 'CrashLog.Install()')
+        launch = app.split('protected override void OnLaunched', 1)[1]
         self.ordered(launch, 'if (Program.HostWorkspace is Guid workspace)',
-                     'new WorkspaceWindow(workspace)', 'Home = _workspaceWindow.Home;', 'return;',
+                     'new WorkspaceWindow(workspace)', 'Home = _workspaceWindow.Home;', '_workspaceWindow.Activate();', 'return;',
                      'new InitWizardState(', 'new ViewModels.MainViewModel(')
         self.assertNotRegex(launch.split('return;', 1)[0], r'\b(?:MainViewModel|InitWizardState|ConfigSaveCoordinator)\b')
+        self.assertIn('_selectedRun = Program.WorkspaceRun;', self.window)
+        self.assertIn('if (_selectedRun != null) await ShowRunAsync(', method(self.window, 'RefreshAsync'))
+
+    def test_legacy_ui_requires_confirmation_and_dedicated_modes_keep_their_handlers(self):
+        run = method(read_csharp(APP / 'Program.cs'), 'Run')
+        self.ordered(run, 'args is [TaskLogModelWire.WorkerArgument, ..]', 'args is ["--install-mcp-defaults"]',
+                     'args.Length == 1 && AgentAutoDeploy.IsInvocation(args)',
+                     'args.Length == 1 && RdpDiagnoseCli.IsInvocation(args)',
+                     'StartupRouting.IsLegacyAgent(args)', 'StartupRouting.IsRdpHost(args)',
+                     'if (args is ["--legacy-ui"])', 'MessageBoxW(', 'MB_DEFBUTTON2) != IDYES) return;',
+                     'else if (!worker && !installMcp && !deploy && !diagnose && !agent && !host && !StartupRouting.IsGraphicsProbe(args))',
+                     'Environment.ExitCode = 2; return;', 'FailureLog.Configure(AppPaths.LogDir)',
+                     'if (worker)', 'TaskLogModelWorker.Run(args)', 'return;', 'if (agent)', 'return;',
+                     'if (installMcp)', 'TryInstallMcpDefaults()', 'return;', 'CrashLog.Install()',
+                     'if (!RdpSessionService.IsElevated)', 'if (deploy)', 'ExitWithDiagnostics(AgentAutoDeploy.Run(), stage)',
+                     'ReportElevationRefused()', '"--embed-vm"', '"--embed-nokeys"',
+                     'if (host)', 'ExitWithDiagnostics(RdpHostMain.Run(args), stage)',
+                     'if (deploy)', 'ExitWithDiagnostics(AgentAutoDeploy.Run(), stage)',
+                     'if (diagnose)', 'ExitWithDiagnostics(RdpDiagnoseCli.Run(), stage)',
+                     'SingleInstance.TryClaim()', 'Application.Start(')
+
+    def test_workspace_selection_requires_confirmation_and_only_sets_the_next_default(self):
+        selector = view('WorkspaceWindow.Launch')
+        self.assertIn('AddWorkspaceSelector(body);', method(self.window, 'WorkspaceWindow'))
+        self.assertIn('ButtonFor("选择工作区",', method(selector, 'AddWorkspaceSelector'))
+        self.ordered(method(selector, 'ChooseWorkspaceAsync'), 'WorkspaceLaunchStore.List', 'SelectedIndex = -1',
+                     'PrimaryButtonText = "设为默认"', 'CloseButtonText = "取消"', 'DefaultButton = ContentDialogButton.Close',
+                     'IsPrimaryButtonEnabled = false', 'await dialog.ShowAsync() != ContentDialogResult.Primary',
+                     'return;', 'if (selected == Guid.Empty) return;', 'WorkspaceLaunchStore.SetDefault(selected)')
+        self.assertNotRegex(selector, r'\b(?:LaunchAsync|SendAsync|RefreshAsync|StartAsync)\b|\b_id\s*=')
+
+    def test_opening_a_workspace_neither_launches_the_host_nor_grants_permissions(self):
+        constructor = method(self.window, 'WorkspaceWindow')
+        self.ordered(constructor, '_id = id;', '_client = new(id, _server);',
+                     'ButtonFor("启动独立后端", LaunchAsync)', '_ = GuardAsync(RefreshAsync);')
+        self.assertNotRegex(method(self.window, 'RefreshAsync'), r'\b(?:Process|LaunchAsync|StartAsync)\b')
+        launch = method(self.window, 'LaunchAsync')
+        code = ' '.join((self.window, view('WorkspaceWindow.Policy'), view('WorkspaceWindow.Graphics')))
+        for flag, switch in [('local', '_allow'), ('agent', '_agent'), ('agent-replay', '_agentReplay'),
+                             ('shots', '_shots'), ('agent-repair', '_repairAccess'), ('session-finish', '_finishAccess'),
+                             ('replay', '_replayAccess'), ('auto-connect', '_autoConnectAccess'),
+                             ('graphics', '_graphics'), ('input', '_manualAccess'), ('desktop', '_desktop')]:
+            with self.subTest(permission=flag):
+                declaration, = re.findall(rf'ToggleSwitch {switch}\s*=\s*new\(\)\s*\{{([^}}]*)\}}', code)
+                self.assertNotIn('IsOn', declaration)
+                for assignment in re.findall(rf'\b{switch}\.IsOn\s*=\s*([^;]+);', code):
+                    self.assertRegex(assignment, r'^(?:_\w+\.IsOn\s*=\s*)*false$')
+                self.assertEqual(launch.count(f'"--allow-{flag}"'), 1)
+                self.assertRegex(launch, rf'if \([^)]*\b{switch}\.IsOn\) start\.ArgumentList\.Add\("--allow-{flag}"\);')
 
     def test_all_workspace_partials_exclude_local_business_owners_and_writes(self):
         # Each domain lists examples of local execution or data ownership. Do not

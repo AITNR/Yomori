@@ -29,6 +29,8 @@ Yomori 是面向 Windows 的二游脚本统合管理器。它把任务库、日�
 
 下方固定下载链接和[发布说明](https://github.com/AITNR/Yomori/releases/tag/v2.6.0)对应 **v2.6.0**。当前分支的功能可能与该发行版不同，请按所用版本核对[更新日志](winui3/CHANGELOG.md)。
 
+> **前后端分离测试版**可直接双击 `Yomori.exe` 打开[独立工作区](docs/yomori-host-workspace-guide.md)。旧主控配置不会自动迁入。下文的升级、首次启动和快速上手步骤适用于旧主控，使用测试版的 `--legacy-ui` 兼容入口须先确认原计划可能运行。
+
 ![画面页：主画面与侧栏缩略画面](docs/images/screenshot-multiview.png)
 
 ### 任务库和编排

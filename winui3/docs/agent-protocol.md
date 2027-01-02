@@ -1,12 +1,15 @@
 # Yomori 主控端与会话代理通讯协议 v1
 
-## 独立工作区与默认生产入口
+## 默认工作区与旧主控兼容入口
 
-Host 管道协议 `1.78`，配套 Rust 代理 `3.2.38`。管道版本来自 [Protocol.cs](../src/Yomori.Contracts/Protocol.cs)，代理发布版本来自 [Cargo.toml](../agent-rs/Cargo.toml)。两者分别控制本机工作区通信和代理配套关系。本文标题中的 v1 指主控端与会话代理的通信协议。普通启动仍使用原 WinUI 主窗口，既有代理连接无需经过工作区管道。
+Host 管道协议 `1.78`，配套 Rust 代理 `3.2.38`。管道版本来自 [Protocol.cs](../src/Yomori.Contracts/Protocol.cs)，代理发布版本来自 [Cargo.toml](../agent-rs/Cargo.toml)。两者分别控制本机工作区通信和代理配套关系。本文标题中的 v1 指主控端与会话代理的通信协议。桌面入口变更不改变会话代理协议。
 
 ### 工作区本机管道
 
-- [工作区前端](../../docs/yomori-host-workspace-guide.md)通过 `Yomori.exe --host-workspace <GUID>` 进入。独立运行时，`server/Yomori.Host.exe --workspace <GUID>` 与 `client/Yomori.Control.exe <GUID> snapshot` 不需要启动前端。管道名按当前用户、Windows 会话、后台目录和工作区编号区分。双方在握手前核对对端进程路径、会话、用户及完整性级别。
+- 无参启动 `Yomori.exe` 默认打开[工作区前端](../../docs/yomori-host-workspace-guide.md)。按当前 Windows 用户和程序目录保存默认编号。首次无记录时分配新编号，同目录重开或覆盖升级沿用原编号。「选择工作区」中确认「设为默认」仅影响下次无参启动。默认记录损坏时，启动提示中的临时选择不覆盖原记录。
+- `Yomori.exe --host-workspace <GUID>` 仅为本次指定工作区，可追加 `--show-run <32位运行编号>` 定位通知对应的批次。两者均不改写默认记录。打开前端只尝试接入同编号后台，不自动启动后台、增加授权或迁移旧配置。
+- `Yomori.exe --legacy-ui` 须用户明确确认后才进入旧主控。旧主控沿用原配置和代理连接，原计划可能执行。工作区启动或握手失败时不回退到旧主控。
+- 独立运行时，`server/Yomori.Host.exe --workspace <GUID>` 与 `client/Yomori.Control.exe <GUID> snapshot` 不需要启动前端。管道名按当前用户、Windows 会话、后台目录和工作区编号区分。双方在握手前核对对端进程路径、会话、用户及完整性级别。
 - 每条消息以四字节小端正整数标记 UTF-8 JSON 的字节数，上限 1 MiB。`Hello` 与 `Welcome` 的工作区、主次版本、构建标识必须一致，且后台必须支持客户端要求的能力。能力不匹配或版本不一致时拒绝业务请求。客户端还核对后台进程和非空代次。`Request` 绑定代次，`Reply` 必须匹配请求编号和后台代次。写入结果未知时按原操作查询，不能自动重发。
 
 ### 工作区脚本下载凭据
