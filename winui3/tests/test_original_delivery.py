@@ -348,6 +348,9 @@ foreach ($extra in 'other/Yomori.exe','Views/WorkspaceWindow.xbf','HostProgramFi
         self.assertIn('test_original_*.py', ci)
         self.assertIn('test_original_*.py', split)
         self.assertIn('test_original_delivery.py', build)
+        package_job = build.split('\n  package:', 1)[1]
+        before_payloads = package_job[:package_job.index('./winui3/tests/verify_skydive_payloads.ps1')]
+        self.assertIn("dotnet-version: '8.0.x'", before_payloads)
         self.assertIn('/DVerifyOriginalDesktop=1', build)
         self.assertEqual(build.count('-HeadSha $env:GITHUB_SHA'), 2)
         self.assertIn('busy-registered-host', build)
@@ -356,7 +359,10 @@ foreach ($extra in 'other/Yomori.exe','Views/WorkspaceWindow.xbf','HostProgramFi
         self.assertLess(package.index('check_original_delivery.py verify'), package.index('check_workspace_rollback.py verify'))
         self.assertIn('rollback=blocked', package)
         report = package.split('\n  rollback:', 1)[1]
-        self.assertIn('if: ${{ !cancelled() }}', report)
+        job, steps = report.split('\n    steps:', 1)
+        self.assertIn('needs: [desktop, candidate]', job)
+        self.assertIn("if: ${{ !cancelled() && needs.desktop.result == 'success' }}", job)
+        self.assertIn('if: ${{ !cancelled() }}', steps)
         self.assertIn('check_original_delivery.py report', report)
         self.assertIn('path: ${{ runner.temp }}/original-rollback.json', report)
         self.assertIn("$code -eq 2 -and $record.role -cne 'previous'", package)

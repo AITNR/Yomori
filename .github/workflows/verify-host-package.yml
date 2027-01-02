@@ -195,7 +195,8 @@ jobs:
     # in this separate report proves cold rollback for the current candidate.
     name: 冷回退独立验收报告 · ${{ needs.candidate.outputs.rollback || 'failed' }}
     needs: [desktop, candidate]
-    if: ${{ !cancelled() }}
+    # No package exists after a failed build. Still report candidate failures once the build succeeds.
+    if: ${{ !cancelled() && needs.desktop.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

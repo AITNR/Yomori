@@ -20,7 +20,7 @@
       <Fixture>$(TargetDir)observation fixture/</Fixture>
     </PropertyGroup>
     <ItemGroup>
-      <FixtureFiles Include="$(TargetDir)*.dll;$(TargetDir)WebObservationPipeChecks.*.json" />
+      <FixtureFiles Include="$(TargetDir)*.dll;$(TargetDir)WebObservationPipeChecks.*.json;$(TargetDir)$(AssemblyName).pdb" />
     </ItemGroup>
     <MakeDir Directories="$(Fixture)server" />
     <Copy SourceFiles="@(FixtureFiles)" DestinationFolder="$(Fixture)web/" />

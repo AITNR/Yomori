@@ -115,6 +115,11 @@ jobs:
         with:
           python-version: '3.12'
 
+      # 载荷校验使用 .NET 8 SDK 的 HostModel 和 apphost 模板。
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
       - name: 校验 CI 与打包静态约定
         shell: pwsh
         run: |
@@ -158,10 +163,6 @@ jobs:
           }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "本次版本：$v"
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
 
       - name: 检查 WinUI 日志路径覆盖
         shell: pwsh

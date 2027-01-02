@@ -417,6 +417,15 @@ def count():
 
 
 def close():
+    # Wait for the last task to settle. A recovery hold keeps Maintenance true
+    # across restarts, so let prepare-shutdown decide whether exit is allowed.
+    deadline = time.monotonic() + 15
+    while True:
+        view = call("snapshot")["Snapshot"]
+        if view["Active"] is None:
+            break
+        assert time.monotonic() < deadline, ("prepare-shutdown", "busy")
+        time.sleep(.1)
     call("prepare-shutdown")
     call("shutdown")
     assert process.wait(10) == 0

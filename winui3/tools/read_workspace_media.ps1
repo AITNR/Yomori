@@ -3,10 +3,7 @@
 param([string] $Directory = '.', [switch] $AsObject)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$sdk = dotnet --list-sdks | Select-String '^([0-9.]+) \[(.+)\]$' | Select-Object -Last 1
-if (!$sdk) { throw 'A .NET SDK is required to inspect workspace bundles.' }
-$groups = $sdk.Matches[0].Groups
-[void][Reflection.Assembly]::LoadFrom((Join-Path (Join-Path $groups[2].Value 'sdk') $groups[1].Value 'Microsoft.NET.HostModel.dll'))
+& (Join-Path $PSScriptRoot 'import_workspace_hostmodel.ps1')
 
 function Read-BundleIndex([string] $Path) {
     [long]$header = 0

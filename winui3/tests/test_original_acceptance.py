@@ -603,7 +603,8 @@ class Candidate(unittest.TestCase):
         from OriginalFaultRecovery import __main__ as driver
 
         source = dict(headSha=SHA, runId=81, attempt=2)
-        work = self.data.parent / 'writer'
+        # Match the driver's canonical scratch path even when Windows TEMP uses an 8.3 alias.
+        work = self.data.parent.resolve(strict=True) / 'writer'
         work.mkdir()
         (work / 'manifest.json').write_bytes(encode(dict(source=source)))
         # Exercise the actual JSON writer, without starting any scenario or touching a real workspace.
@@ -612,7 +613,7 @@ class Candidate(unittest.TestCase):
         self.enterContext(patch.object(driver, 'known_base', return_value=work))
         self.enterContext(patch.object(driver.scenarios, 'execute', side_effect=lambda action, *_:
                                        self.faults[action + '.json']['observations']))
-        self.enterContext(redirect_stdout(io.StringIO()))
+        log = self.enterContext(redirect_stdout(io.StringIO()))
         for state, ancestor in [('blocked', None), ('passed', self.ancestor)]:
             out = work / state
             out.mkdir()
@@ -620,7 +621,8 @@ class Candidate(unittest.TestCase):
             if ancestor:
                 (work / 'ancestor.zip').write_bytes((self.data / 'ancestor-backend.zip').read_bytes())
             for scenario in faults.SCENARIOS:
-                self.assertEqual(driver.run_case(scenario, work, source, SHA, out), 0)
+                self.assertEqual(driver.run_case(scenario, work, source, SHA, out), 0,
+                                 f'{state}/{scenario}: {log.getvalue()}')
             reports = {path.name: path.read_bytes() for path in out.iterdir()}
             self.assertEqual(json.loads(reports['ack_recovery.json'])['status'], state)
             self.upload('original-fault-recovery', reports)

@@ -60,10 +60,20 @@ internal static partial class PipeChecks
         }
         catch (Exception ex)
         {
-            // Do not print messages or command arguments. Include only fixture methods/line numbers.
+            // Report only known rejection categories and fixture locations, never raw messages or arguments.
+            var reason = ex switch
+            {
+                UnauthorizedAccessException { Message: "web-start-image" } => "launch-image",
+                UnauthorizedAccessException { Message: "web-user-session" } => "user-or-session",
+                UnauthorizedAccessException { Message: "web-integrity" } => "token-integrity",
+                UnauthorizedAccessException { Message: "web-token" or "web-token-info" or "peer-token-size" or "peer-token-info" } => "token-query",
+                UnauthorizedAccessException { Message: "web-image" or "web-pid" or "web-exited" or "bridge-handle" or "bridge-pid" } => "pipe-peer",
+                System.ComponentModel.Win32Exception native => $"win32-{native.NativeErrorCode}",
+                _ => "other"
+            };
             var trace = new StackTrace(ex, true).GetFrames().Where(f => f.GetMethod()?.Module == typeof(PipeChecks).Module);
-            Console.Error.WriteLine($"FAIL {ex.GetType().Name} after {_checks} checks " +
-                string.Join(",", trace.Select(f => f.GetFileLineNumber())));
+            Console.Error.WriteLine($"FAIL {ex.GetType().Name} after {_checks} checks reason={reason} " +
+                string.Join(",", trace.Select(f => Path.GetFileName(f.GetFileName()) + ":" + f.GetFileLineNumber())));
             return 1;
         }
     }

@@ -54,7 +54,7 @@ class BackendSingleInstance(unittest.TestCase):
         self.mode = "daily" if ident == self.main else None
         self.scopes, self.records, self.history = [], [], []
         self.due = None
-        self.automatic = self.stopping = self.rest_day = False
+        self.automatic = self.maintenance = self.stopping = self.rest_day = False
 
     def start_host(self, command, *, client, workspace_root, worker, programs):
         self.assertIsNone(self.owner, "the previous Host must exit before another is started")
@@ -105,13 +105,13 @@ class BackendSingleInstance(unittest.TestCase):
             self.assertGreaterEqual(self.now, self.due + timedelta(seconds=3 if self.mode == "rest" else 0),
                                     "Control must remain disconnected through the scheduled tick")
         if method == "snapshot":
-            return dict(Snapshot=dict(Revision=0, Active=None, Automatic=self.automatic, Today=[],
+            return dict(Snapshot=dict(Revision=0, Active=None, Maintenance=self.maintenance, Automatic=self.automatic, Today=[],
                                       TodayScope=self.scopes[-1] if self.scopes else "daily",
                                       Profile=dict(Version="v", Policy=dict(HostPid=self.owner.pid))))
         if method == "history":
             return dict(History=self.history)
         if method == "prepare-shutdown":
-            self.stopping = True
+            self.maintenance = self.stopping = True
         else:
             self.assertEqual(method, "shutdown")
             self.assertTrue(self.stopping)
@@ -156,6 +156,14 @@ class BackendSingleInstance(unittest.TestCase):
         self.env["call"] = lambda _: dict(Snapshot=dict(initial, Profile=dict(Policy=dict(HostPid=9999))))
         with self.assertRaises(AssertionError):
             self.env["check_session_exclusion"](initial)
+
+    def test_close_preserves_recovery_hold(self):
+        self.maintenance = True
+        before = self.now
+        self.env["close"]()
+        self.assertEqual(self.now, before)
+        self.assertTrue(self.maintenance)
+        self.assertIsNone(self.owner)
 
     def test_serial_wall_clock_precedence_across_midnight(self):
         doc = self.env["unattended_rules"]("task")
