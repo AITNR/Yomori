@@ -34,6 +34,17 @@ class JournalSandbox(unittest.TestCase):
         self.assertIn('return (CredentialReadStatus.Missing, "", "");', fixture)
         self.assertEqual(fixture.count('=> Forbidden();'), 2)
 
+    def test_probe_keeps_production_cases_mandatory(self):
+        entry = (HERE / 'Program.cs').read_text(encoding='utf-8-sig')
+        cases = entry.split('var cases =', 1)[1].split('int failed', 1)[0]
+        for name in ('PinnedReplacement', 'SealedEnvelope', 'ChangedIdentity', 'InterruptedIsolation',
+                     'TransactionSupport'):
+            self.assertIn(f'(nameof({name}), f => f.{name}())', cases)
+        self.assertIn('if (failed != 0) return 1;', entry)
+        self.assertIn('foreach (bool commit in new[] { false, true })', entry)
+        self.assertIn('File.Move(other, path, overwrite: true)', entry)
+        self.assertIn('Snapshot(Config) == before && Snapshot(Stage) == staged', entry)
+
     def test_windows_actions_only(self):
         entry = (HERE / 'Program.cs').read_text(encoding='utf-8-sig')
         main = entry.split('private static int Main', 1)[1].split('if (args.Length == 0)', 1)[0]

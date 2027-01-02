@@ -31,13 +31,15 @@ internal sealed class Program(Guid id)
             Workspace.CheckPath(temp!);
             if (args.Length == 0)
             {
+                Console.WriteLine($"Runner file system: {new DriveInfo(Path.GetPathRoot(temp!)!).DriveFormat}");
                 // Collect independent evidence even if this runner rejects pinned replacement.
                 var cases = new (string Name, Action<Program> Test)[]
                 {
                     (nameof(PinnedReplacement), f => f.PinnedReplacement()),
                     (nameof(SealedEnvelope), f => f.SealedEnvelope()),
                     (nameof(ChangedIdentity), f => f.ChangedIdentity()),
-                    (nameof(InterruptedIsolation), f => f.InterruptedIsolation())
+                    (nameof(InterruptedIsolation), f => f.InterruptedIsolation()),
+                    (nameof(TransactionSupport), f => f.TransactionSupport())
                 };
                 int failed = 0;
                 foreach (var (name, test) in cases)
@@ -69,7 +71,7 @@ internal sealed class Program(Guid id)
         var frames = new StackTrace(error, true).GetFrames();
         var caller = frames.FirstOrDefault(f => f.GetMethod()?.DeclaringType == typeof(Program) &&
             f.GetMethod()?.Name is not (nameof(Reject) or nameof(Check)));
-        Console.Error.WriteLine($"Proxy journal failure: {error.GetType().Name} in {frames.FirstOrDefault()?.GetMethod()?.Name} " +
+        Console.Error.WriteLine($"Proxy journal failure: {error.GetType().Name} 0x{error.HResult:X8} in {frames.FirstOrDefault()?.GetMethod()?.Name} " +
             $"at {caller?.GetMethod()?.Name}:{caller?.GetFileLineNumber()}");
     }
 
@@ -209,6 +211,44 @@ internal sealed class Program(Guid id)
         Check(!Journal.Exists(Stage) && Snapshot(Config) == staged, "published name resolves to source");
         VerifyBytes(Config, Next);
         return journal;
+    }
+
+    // This runner probe is independent of the four required production cases.
+    private void TransactionSupport()
+    {
+        File.WriteAllBytes(Stage, ConfigBytes(Next));
+        var before = Snapshot(Config);
+        var staged = Snapshot(Stage);
+        foreach (bool commit in new[] { false, true })
+        {
+            using (var change = new ProxyFileReplacement(Stage, Config))
+            {
+                Check(Evidence.Capture(change.Source) == staged && Evidence.Capture(change.Target) == before,
+                    "transaction pinned both files");
+                foreach (string path in new[] { Stage, Config })
+                {
+                    Reject<IOException>(() => File.Open(path, FileMode.Open, FileAccess.Write,
+                        FileShare.ReadWrite | FileShare.Delete).Dispose());
+                    Reject<IOException>(() => File.Delete(path));
+                    Reject<IOException>(() => File.Move(path, path + ".moved"));
+                    var other = path + ".other";
+                    File.WriteAllBytes(other, [4, 5, 6]);
+                    Reject<IOException>(() => File.Move(other, path, overwrite: true));
+                    File.Delete(other);
+                }
+                Reject<IOException>(() => Journal.Open(Stage, writable: false).Dispose());
+                Reject<IOException>(() => Journal.Open(Config, writable: true).Dispose());
+                using (var reader = File.Open(Stage, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                    Check(Evidence.Capture(reader) == staged, "compatible stage reader outside transaction");
+                Check(Snapshot(Config) == before, "read outside transaction");
+                Journal.Rename(change.Source, Config, replacePinnedConfig: true);
+                Check(Content(change.Target).SequenceEqual(ConfigBytes(Old)) && Evidence.Capture(change.Source) == staged,
+                    "both handles valid before commit");
+                if (commit) change.Commit();
+            }
+            if (commit) Check(!Journal.Exists(Stage) && Snapshot(Config) == staged, "committed replacement");
+            else Check(Snapshot(Config) == before && Snapshot(Stage) == staged, "rollback preserves both files");
+        }
     }
 
     private void PinnedReplacement()

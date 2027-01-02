@@ -2949,6 +2949,10 @@ try:
         def rule(scope):
             return call("calendar-rule", Scope=scope)["Calendar"]
 
+        # This imported workspace has its own notification settings. Test batch-only
+        # delivery here, independent of the default for a stopped local task.
+        profile = set_task_notifications(local=False, remote=False)
+        assert not profile["ChannelNotices"] and snap()["Settings"]["Notifications"]
         day = snap()["TodayKey"]
         week = f"week-{datetime.fromisoformat(day).weekday()}"
         assert not rule(day)["Defined"] and not rule(week)["Defined"]
@@ -3143,7 +3147,9 @@ try:
             status(packet["id"], "done", "completed")
             final = until(lambda: call("history")["History"][0], lambda r: r["State"] == "stopped")
             assert [c["State"] for c in final["Channels"]] == ["stopped", "completed"]
-            assert len(call("notices")["Notices"]) == 1 and len(receipt.read_text().splitlines()) == 1
+            notice, = call("notices")["Notices"]
+            assert notice["Batch"] == parallel["Batch"] and notice["Title"] == "批次已停止"
+            assert len(receipt.read_text().splitlines()) == 1
             shots = call("shots", Target=parallel["Batch"])["Shots"]
             assert shots == [dict(Channel="test", Stage="before_kill", Size=len(base64.b64decode(pixel)))], shots
             part = dict(Target=parallel["Batch"], Channel="test", Name="before_kill")
