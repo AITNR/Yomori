@@ -73,6 +73,29 @@ window.present = (stamp, rapid = false) => {
   })
 }
 window.frozen = 0
+// The fixture has no live media stream. Present marked frames while a desktop
+// prompt is pending so the real 350 ms freshness timer behaves like playback.
+const keepBase = 0x40000000
+let keepStamp = keepBase, keepTimer, keepInFlight
+window.keepFresh = async on => {
+  if (!on) {
+    clearInterval(keepTimer)
+    keepTimer = undefined
+    if (keepInFlight) await keepInFlight
+    return
+  }
+  if (keepTimer) return
+  const tick = () => {
+    if (keepInFlight) return
+    try {
+      keepInFlight = window.present(keepStamp++)
+        .catch(() => {})
+        .finally(() => { keepInFlight = undefined })
+    } catch { /* The next tick retries until the receiver is ready. */ }
+  }
+  tick()
+  keepTimer = setInterval(tick, 100)
+}
 createApp({ render: () => h(ObservationVideo, {
   channelId: channel, revoked: new AbortController().signal, inputEnabled: true,
   onFreezeInput: () => window.frozen++,

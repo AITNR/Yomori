@@ -10,6 +10,9 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 
+KEEP_FRESH_BASE = 0x40000000
+
+
 class Failure(Exception):
     pass
 
@@ -69,6 +72,10 @@ class Browser:
             body = json.loads(raw)
             kind = message_type(body)
             require(kind != 'unknown', 'unknown browser message')
+            stamp = body.get('rtpTimestamp')
+            if kind == 'frame' and isinstance(stamp, int) and stamp >= KEEP_FRESH_BASE:
+                self.messages.popleft()  # Local keepalive frame, never sent to the server.
+                continue
             if kind != 'heartbeat':
                 return body
             require(self.ready_at is not None and body == {'type': 'heartbeat'}, 'invalid browser heartbeat')
@@ -77,6 +84,10 @@ class Browser:
             self.receive('heartbeat')
             self.heartbeats += 1
             report(f'PASS heartbeat round trip, ready +{(time.monotonic() - self.ready_at) * 1000:.0f} ms')
+
+    def keep_frames(self, enabled):
+        # Real streaming keeps fresh frames arriving while the desktop decides.
+        self.page.evaluate('enabled => window.keepFresh(enabled)', enabled)
 
     def quiet(self):
         # Flush the Playwright route before checking for unwanted controller writes.
@@ -192,6 +203,7 @@ class Browser:
         body = self.forward('inputRequest')
         require((body['rtpTimestamp'], body['mode'], body['key'], body['shift']) ==
                 (self.stamp, 'left', 0, False), 'request intent or frame')
+        self.keep_frames(True)
         require('等待主控电脑确认' in self.status.inner_text(), 'pending UI')
         self.video.evaluate('''el => {
           window.oldPress = new PointerEvent('pointerdown', {isPrimary:true, button:0, buttons:1,
@@ -202,12 +214,14 @@ class Browser:
         if deny:
             rpc('deny')
             self.receive('inputDenied')
+            self.keep_frames(False)
             self.stopped(True)
             require('未批准' in self.status.inner_text(), 'denial lost')
             rpc('idle')
             report('PASS pending gesture ignored, LAN denial, no delivery')
             return
         rpc('approve')
+        self.keep_frames(False)
         self.operation = self.receive('inputApproved')['operation']
         self.wait(lambda: '等待新画面' in self.status.inner_text(), 'approval requires new frame')
         self.video.evaluate('el => el.dispatchEvent(new PointerEvent("pointerdown", window.oldPress))')
